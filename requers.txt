@@ -1,8 +1,0 @@
-rasterio
-numpy
-pandas
-shapely
-pyproj
-geopandas
-jsonschema
-pytest

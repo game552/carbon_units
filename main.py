@@ -1,6 +1,6 @@
-from carbon_units import *
+from scripts.carbon_units import *
 
-table = load_baseline_table(r"C:\Users\brooo\PycharmProjects\bd\data\methodology\baseline.csv")
+table = load_baseline_table(r"/app/data\methodology\baseline.csv")
 print(verify_table(table) or "таблица согласована с формулами")
 
 parts = [Part("RU_TVER_01", area_ha=40, y_start=2023, y_end=2026),

@@ -205,7 +205,7 @@ def verify_table(table: BaselineTable, tol: float = 1e-6) -> List[str]:
     return issues
 
 
-# ======================= Расчёт единиц =======================
+
 
 @dataclass
 class Result:
