@@ -1,0 +1,326 @@
+{
+  "calc_id": "3f2b8c1e-9a4d-4e6f-8b2a-1c5d7e9f0a12",
+  "status": "ok",
+  "status_reason": null,
+  "input": {
+    "aoi_ids": [
+      "RU_TVER_01",
+      "RU_VOLOGDA_02",
+      "RU_MORDOVIA_03",
+      "RU_MORDOVIA_04"
+    ],
+    "area_ha": 2751.5,
+    "year_start": 2019,
+    "year_end": 2029,
+    "geometry": {
+      "type": "Polygon",
+      "coordinates": [
+        [
+          [
+            30.0,
+            56.0
+          ],
+          [
+            40.0,
+            56.0
+          ],
+          [
+            40.0,
+            60.0
+          ],
+          [
+            30.0,
+            60.0
+          ],
+          [
+            30.0,
+            56.0
+          ]
+        ]
+      ]
+    }
+  },
+  "stock": {
+    "current_tc_ha": 69.19563,
+    "year": 2024,
+    "pool": "AGB",
+    "total_tc": 190391.777,
+    "by_aoi": [
+      {
+        "aoi_id": "RU_TVER_01",
+        "current_tc_ha": 86.845863,
+        "area_ha": 1200.5,
+        "total_tc": 104258.458
+      },
+      {
+        "aoi_id": "RU_VOLOGDA_02",
+        "current_tc_ha": 75.194481,
+        "area_ha": 980.25,
+        "total_tc": 73709.39
+      },
+      {
+        "aoi_id": "RU_MORDOVIA_03",
+        "current_tc_ha": 24.013378,
+        "area_ha": 450.0,
+        "total_tc": 10806.02
+      },
+      {
+        "aoi_id": "RU_MORDOVIA_04",
+        "current_tc_ha": 13.398832,
+        "area_ha": 120.75,
+        "total_tc": 1617.909
+      }
+    ]
+  },
+  "uncertainty": {
+    "lower": -800.0,
+    "upper": -600.0,
+    "label": "сценарный",
+    "is_scenario": true,
+    "unit": "т CO2-экв."
+  },
+  "units": {
+    "agb": "т C",
+    "stock": "т C/га",
+    "emissions": "т CO2-экв.",
+    "area": "га",
+    "unit": "потенциальная единица",
+    "potential_units": 25529,
+    "buffer_t_co2e": 4505.202,
+    "r_adj_t_co2e": 30034.682
+  },
+  "yearly": {
+    "points": [
+      {
+        "year": 2019,
+        "stock_tc_ha": 70.649979,
+        "delta_tc_ha": 0.0,
+        "emissions_t_co2e": -0.0
+      },
+      {
+        "year": 2020,
+        "stock_tc_ha": 70.359109,
+        "delta_tc_ha": -0.29087,
+        "emissions_t_co2e": 2934.535
+      },
+      {
+        "year": 2021,
+        "stock_tc_ha": 70.068239,
+        "delta_tc_ha": -0.29087,
+        "emissions_t_co2e": 2934.535
+      },
+      {
+        "year": 2022,
+        "stock_tc_ha": 69.77737,
+        "delta_tc_ha": -0.29087,
+        "emissions_t_co2e": 2934.535
+      },
+      {
+        "year": 2023,
+        "stock_tc_ha": 69.4865,
+        "delta_tc_ha": -0.29087,
+        "emissions_t_co2e": 2934.535
+      },
+      {
+        "year": 2024,
+        "stock_tc_ha": 69.19563,
+        "delta_tc_ha": -0.29087,
+        "emissions_t_co2e": 2934.535
+      },
+      {
+        "year": 2025,
+        "stock_tc_ha": 68.904761,
+        "delta_tc_ha": -0.29087,
+        "emissions_t_co2e": 2934.535
+      },
+      {
+        "year": 2026,
+        "stock_tc_ha": 68.613891,
+        "delta_tc_ha": -0.29087,
+        "emissions_t_co2e": 2934.535
+      },
+      {
+        "year": 2027,
+        "stock_tc_ha": 68.323022,
+        "delta_tc_ha": -0.29087,
+        "emissions_t_co2e": 2934.535
+      },
+      {
+        "year": 2028,
+        "stock_tc_ha": 68.032152,
+        "delta_tc_ha": -0.29087,
+        "emissions_t_co2e": 2934.535
+      },
+      {
+        "year": 2029,
+        "stock_tc_ha": 67.741282,
+        "delta_tc_ha": -0.29087,
+        "emissions_t_co2e": 2934.535
+      }
+    ],
+    "cumulative_delta_tc_ha": -2.908696,
+    "cumulative_emissions_t_co2e": 29345.352
+  },
+  "changes_geojson": {
+    "type": "FeatureCollection",
+    "features": [
+      {
+        "type": "Feature",
+        "geometry": {
+          "type": "Polygon",
+          "coordinates": [
+            [
+              [
+                33.1,
+                57.2
+              ],
+              [
+                33.4,
+                57.2
+              ],
+              [
+                33.4,
+                57.4
+              ],
+              [
+                33.1,
+                57.4
+              ],
+              [
+                33.1,
+                57.2
+              ]
+            ]
+          ]
+        },
+        "properties": {
+          "area_ha": 12.5,
+          "date_min": "2020-06-01",
+          "date_max": "2021-09-15",
+          "delta_c_tc": -18.4,
+          "share_of_total": 0.42,
+          "cause_status": "confirmed",
+          "evidence": [
+            "вырубка подтверждена снимками Sentinel-2",
+            "изменение SCL-классов"
+          ]
+        }
+      },
+      {
+        "type": "Feature",
+        "geometry": {
+          "type": "Polygon",
+          "coordinates": [
+            [
+              [
+                39.2,
+                58.1
+              ],
+              [
+                39.5,
+                58.1
+              ],
+              [
+                39.5,
+                58.3
+              ],
+              [
+                39.2,
+                58.3
+              ],
+              [
+                39.2,
+                58.1
+              ]
+            ]
+          ]
+        },
+        "properties": {
+          "area_ha": 8.0,
+          "date_min": "2021-05-10",
+          "date_max": "2022-08-20",
+          "delta_c_tc": -9.7,
+          "share_of_total": 0.35,
+          "cause_status": "not_established",
+          "evidence": [
+            "частичное облачное покрытие",
+            "причина не подтверждена"
+          ]
+        }
+      },
+      {
+        "type": "Feature",
+        "geometry": {
+          "type": "Polygon",
+          "coordinates": [
+            [
+              [
+                44.0,
+                54.2
+              ],
+              [
+                44.3,
+                54.2
+              ],
+              [
+                44.3,
+                54.4
+              ],
+              [
+                44.0,
+                54.4
+              ],
+              [
+                44.0,
+                54.2
+              ]
+            ]
+          ]
+        },
+        "properties": {
+          "area_ha": 5.5,
+          "date_min": "2022-07-01",
+          "date_max": "2023-10-05",
+          "delta_c_tc": -4.1,
+          "share_of_total": 0.23,
+          "cause_status": "confirmed",
+          "evidence": [
+            "пожар подтверждён по MODIS-термоточкам"
+          ]
+        }
+      }
+    ]
+  },
+  "sources": [
+    {
+      "name": "ESA CCI Biomass",
+      "version": "v7.0",
+      "sha256": "a3f1c9d2e4b5a6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
+      "date": "2024-06-01",
+      "uri": "https://climate.esa.int/en/projects/biomass/"
+    },
+    {
+      "name": "Sentinel-2 L2A",
+      "version": "2024-08",
+      "sha256": "b4e2d0c1f3a5b7d9081a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
+      "date": "2024-08-15",
+      "uri": "https://dataspace.copernicus.eu/"
+    }
+  ],
+  "dates": {
+    "computed_at": "2026-11-18T12:00:00Z",
+    "history_start_year": 2015,
+    "history_end_year": 2019,
+    "scenario_end_year": 2029
+  },
+  "params": {
+    "c_to_co2": 3.6666666667,
+    "unc_threshold": 0.1,
+    "buffer_share": 0.15,
+    "issue_share": 0.85,
+    "price_low": 500.0,
+    "price_base": 1500.0,
+    "price_high": 4000.0
+  },
+  "schema_version": "1.0"
+}

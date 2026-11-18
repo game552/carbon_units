@@ -60,9 +60,9 @@ obj/
 *.dll
 *.so
 *.dylib
-
-
-
+agent_env_project-master/
+.opencode/
+AGENTS.md
 # ===== Python =====
 __pycache__/
 *.py[cod]
@@ -91,3 +91,7 @@ docker-compose.override.yml
 *.json
 *.tif
 *.geojson
+
+# ===== Контракт API: JSON-файлы, которые должны попадать в git =====
+!app/api/schemas/report.schema.json
+!tests/fixtures/sample_report.json

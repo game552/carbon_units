@@ -1,5 +1,302 @@
-import rasterio
-import numpy as np
+"""Геометрия полигонов и AOI: площади в равновеликой проекции.
 
-with rasterio.open(r'/data/RU_TVER_01/CCI_Biomass_2015.tif') as src:
-    data = src.read()
+Модуль чистый: при импорте ничего не читает и не открывает файлов, все
+операции выполняются по переданным объектам.
+
+Выбор равновеликой проекции
+--------------------------
+Для честного сравнения площадей географические координаты (EPSG:4326)
+нужно перепроецировать в равновеликую проекцию — иначе один и тот же
+квадрат в градусах даёт разную площадь в метрах на разных широтах.
+
+По умолчанию берём коническую равновеликую LAEA (Lambert Azimuthal Equal
+Area) с начальным меридианом и широтой начала в центроиде полигона. Это
+локальная равновеликая проекция: искажения формы минимальны рядом с
+участком, а площадь сохраняется точно. На масштабе лесного участка
+(единицы–сотни км) этого достаточно.
+
+Для крупных/глобальных полигонов (размах > 90° по долготе или > 60° по
+широте) локальная LAEA некорректна, поэтому используется глобальная
+равновеликая EPSG:6933 (WGS 84 / NSIDC EASE-Grid 2.0 Global).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any, Mapping
+
+import numpy as np
+import shapely
+from pyproj import CRS, Transformer
+from rasterio.transform import Affine
+from rasterio.windows import from_bounds
+from shapely.geometry import shape as geojson_shape
+from shapely.geometry.base import BaseGeometry
+
+# Площадь одного гектара в квадратных метрах.
+_M2_PER_HA = 1e4
+
+# Глобальная равновеликая проекция — запасной вариант для крупных полигонов.
+_GLOBAL_EQUAL_AREA = CRS.from_epsg(6933)
+
+# Порог, после которого локальная LAEA не подходит.
+_MAX_LOCAL_LON_SPAN = 90.0
+_MAX_LOCAL_LAT_SPAN = 60.0
+
+# Поддерживаемые типы GeoJSON-геометрий.
+_GEOJSON_GEOMETRY_TYPES = {
+    "Polygon",
+    "MultiPolygon",
+    "LineString",
+    "MultiLineString",
+    "Point",
+    "MultiPoint",
+    "GeometryCollection",
+}
+
+
+def load_polygon(
+    source: Mapping[str, Any] | str | os.PathLike[str] | BaseGeometry,
+    *,
+    feature_id: str | None = None,
+) -> BaseGeometry:
+    """Загружает полигон из GeoJSON (dict, Feature, Polygon/MultiPolygon) или файла.
+
+    Поддерживаются:
+    * готовая ``shapely``-геометрия (возвращается как есть);
+    * GeoJSON-геометрия (``Polygon``/``MultiPolygon``);
+    * ``Feature`` (берётся поле ``geometry``);
+    * ``FeatureCollection`` — выбор по ``feature_id`` (сверяется с ``id``
+      и свойствами ``request_id``/``aoi_id``) либо единственная фича;
+    * путь к ``.geojson``-файлу (читается в UTF-8).
+
+    Координаты предполагаются в EPSG:4326 (широта/долгота).
+    """
+    if isinstance(source, BaseGeometry):
+        return source
+
+    if isinstance(source, (str, os.PathLike)):
+        data = json.loads(Path(source).read_text(encoding="utf-8"))
+        return load_polygon(data, feature_id=feature_id)
+
+    if not isinstance(source, Mapping):
+        raise TypeError(f"ожидался GeoJSON dict, путь или shapely-геометрия, получено {type(source)!r}")
+
+    geometry_type = source.get("type")
+    if geometry_type == "FeatureCollection":
+        features = list(source.get("features", []))
+        if not features:
+            raise ValueError("FeatureCollection не содержит фич")
+        feature = _select_feature(features, feature_id)
+        return load_polygon(feature)
+    if geometry_type == "Feature":
+        geometry = source.get("geometry")
+        if geometry is None:
+            raise ValueError("у Feature отсутствует geometry")
+        return load_polygon(geometry)
+    if geometry_type in _GEOJSON_GEOMETRY_TYPES:
+        return geojson_shape(source)
+
+    raise ValueError(f"неподдерживаемый тип GeoJSON: {geometry_type!r}")
+
+
+def _select_feature(
+    features: list[Mapping[str, Any]], feature_id: str | None
+) -> Mapping[str, Any]:
+    """Выбирает фичу из FeatureCollection по id или как единственную."""
+    if feature_id is None:
+        if len(features) != 1:
+            raise ValueError(
+                "в FeatureCollection несколько фич — укажите feature_id"
+            )
+        return features[0]
+
+    for feature in features:
+        properties = feature.get("properties") or {}
+        candidates = {
+            feature.get("id"),
+            properties.get("request_id"),
+            properties.get("aoi_id"),
+        }
+        if feature_id in candidates:
+            return feature
+
+    raise KeyError(f"фича {feature_id!r} не найдена в FeatureCollection")
+
+
+def equal_area_crs(geometry: BaseGeometry) -> CRS:
+    """Подбирает равновеликую проекцию для геометрии в EPSG:4326.
+
+    Для локальных полигонов — LAEA с центроидом в роли начала координат;
+    для крупных/глобальных — глобальная EPSG:6933.
+    """
+    minx, miny, maxx, maxy = geometry.bounds
+    if (maxx - minx) > _MAX_LOCAL_LON_SPAN or (maxy - miny) > _MAX_LOCAL_LAT_SPAN:
+        return _GLOBAL_EQUAL_AREA
+
+    centroid = geometry.centroid
+    return CRS.from_proj4(
+        f"+proj=laea +lat_0={centroid.y} +lon_0={centroid.x} "
+        "+datum=WGS84 +units=m +no_defs"
+    )
+
+
+def _transform_geometry(geometry: BaseGeometry, target: CRS, source_crs: CRS | None = None) -> BaseGeometry:
+    """Перепроецирует shapely-геометрию из ``source_crs`` в ``target``."""
+    source_crs = source_crs if source_crs is not None else CRS.from_epsg(4326)
+    transformer = Transformer.from_crs(source_crs, target, always_xy=True)
+
+    def _apply(coords: np.ndarray) -> np.ndarray:
+        x, y = transformer.transform(coords[:, 0], coords[:, 1])
+        return np.column_stack([x, y])
+
+    return shapely.transform(geometry, _apply)
+
+
+def polygon_area_ha(polygon: BaseGeometry) -> float:
+    """Площадь полигона в гектарах после перепроекции из EPSG:4326 в равновеликую."""
+    equal_area = equal_area_crs(polygon)
+    projected = _transform_geometry(polygon, equal_area)
+    return float(projected.area) / _M2_PER_HA
+
+
+def intersect_area_ha(a: BaseGeometry, b: BaseGeometry) -> float:
+    """Площадь пересечения двух полигонов (EPSG:4326) в гектарах."""
+    intersection = shapely.intersection(a, b)
+    if intersection.is_empty:
+        return 0.0
+    return polygon_area_ha(intersection)
+
+
+def pixel_areas_ha(
+    transform: Affine,
+    shape: tuple[int, int],
+    polygon: BaseGeometry,
+    *,
+    raster_crs: CRS | str = "EPSG:4326",
+) -> np.ndarray:
+    """Площадь пересечения каждого пикселя растра с полигоном, в гектарах.
+
+    Возвращает массив формы ``shape``: для каждого пикселя — доля его
+    площади, попавшая внутрь полигона, в гектарах. Пиксели вне полигона
+    равны нулю. Пиксели строятся по ``transform``/``shape`` и
+    перепроецируются в равновеликую проекцию полигона; растр при этом не
+    читается. ``polygon`` задан в ``raster_crs``.
+    """
+    height, width = shape
+    out = np.zeros((height, width), dtype=float)
+
+    if polygon.is_empty:
+        return out
+
+    raster_crs = CRS.from_user_input(raster_crs)
+
+    # Полигон и равновеликая проекция: LAEA выбираем по центроиду в EPSG:4326.
+    if raster_crs.equals(CRS.from_epsg(4326)):
+        polygon_lonlat = polygon
+    else:
+        polygon_lonlat = _transform_geometry(polygon, CRS.from_epsg(4326), raster_crs)
+
+    equal_area = equal_area_crs(polygon_lonlat)
+    polygon_eq = _transform_geometry(polygon_lonlat, equal_area)
+
+    # Полигон в CRS растра — для отбора пикселей-кандидатов.
+    if raster_crs.equals(CRS.from_epsg(4326)):
+        polygon_raster = polygon
+    else:
+        polygon_raster = _transform_geometry(polygon_lonlat, raster_crs)
+
+    window = _candidate_window(transform, shape, polygon_raster.bounds)
+    if window is None:
+        return out
+    row_off, col_off, rows, cols = window
+
+    pixel_polygons_eq = _pixel_polygons_eq(
+        transform, row_off, col_off, rows, cols, raster_crs, equal_area
+    )
+    intersections = shapely.intersection(pixel_polygons_eq, polygon_eq)
+    areas = shapely.area(intersections).reshape(rows, cols) / _M2_PER_HA
+
+    out[row_off : row_off + rows, col_off : col_off + cols] = areas
+    return out
+
+
+def _candidate_window(
+    transform: Affine,
+    shape: tuple[int, int],
+    bounds: tuple[float, float, float, float],
+) -> tuple[int, int, int, int] | None:
+    """Окно пикселей-кандидатов, пересекающихся с bbox полигона (в CRS растра)."""
+    height, width = shape
+    raw = from_bounds(*bounds, transform=transform)
+    row_off = max(0, int(np.floor(raw.row_off)))
+    col_off = max(0, int(np.floor(raw.col_off)))
+    row_end = min(height, int(np.ceil(raw.row_off + raw.height)))
+    col_end = min(width, int(np.ceil(raw.col_off + raw.width)))
+    if row_end <= row_off or col_end <= col_off:
+        return None
+    return row_off, col_off, row_end - row_off, col_end - col_off
+
+
+def _pixel_polygons_eq(
+    transform: Affine,
+    row_off: int,
+    col_off: int,
+    rows: int,
+    cols: int,
+    raster_crs: CRS,
+    equal_area: CRS,
+) -> shapely.Geometry:
+    """Строит пиксельные полигоны окна, перепроецированные в равновеликую."""
+    row_index, col_index = np.meshgrid(
+        np.arange(row_off, row_off + rows),
+        np.arange(col_off, col_off + cols),
+        indexing="ij",
+    )
+    col_index = col_index.ravel()
+    row_index = row_index.ravel()
+
+    # Четыре угла пикселя через аффинное преобразование; форма (4, N).
+    corner_offsets = [(0, 0), (1, 0), (1, 1), (0, 1)]
+    xs = np.empty((len(corner_offsets), col_index.size))
+    ys = np.empty_like(xs)
+    for index, (dc, dr) in enumerate(corner_offsets):
+        col = col_index + dc
+        row = row_index + dr
+        xs[index] = transform.c + transform.a * col + transform.b * row
+        ys[index] = transform.f + transform.d * col + transform.e * row
+
+    source = raster_crs
+    if not source.equals(equal_area):
+        transformer = Transformer.from_crs(source, equal_area, always_xy=True)
+        xs, ys = transformer.transform(xs, ys)
+
+    # (4, N, 2) → (N, 4, 2): по одной замкнутой четвёрке углов на пиксель.
+    coords = np.stack([xs, ys], axis=-1).transpose(1, 0, 2)
+    return shapely.polygons(coords)
+
+
+def split_by_aoi(
+    query_polygon: BaseGeometry,
+    aoi_geometries: Mapping[str, BaseGeometry],
+) -> list[dict[str, Any]]:
+    """Разбивает запрос по участкам AOI.
+
+    Возвращает список частей вида ``{"aoi_id", "area_ha", "geometry"}`` для
+    каждого AOI с ненулевым пересечением. ``geometry`` — пересечение в тех же
+    координатах, что и входные полигоны (обычно EPSG:4326).
+    """
+    parts: list[dict[str, Any]] = []
+    for aoi_id, aoi_geometry in aoi_geometries.items():
+        intersection = shapely.intersection(query_polygon, aoi_geometry)
+        if intersection.is_empty:
+            continue
+        area_ha = polygon_area_ha(intersection)
+        if area_ha <= 0.0:
+            continue
+        parts.append(
+            {"aoi_id": aoi_id, "area_ha": area_ha, "geometry": intersection}
+        )
+    return parts

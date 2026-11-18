@@ -1,0 +1,658 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "AoiStock": {
+      "additionalProperties": false,
+      "description": "Запас по одному участку на отчётный год.",
+      "properties": {
+        "aoi_id": {
+          "title": "Aoi Id",
+          "type": "string"
+        },
+        "current_tc_ha": {
+          "minimum": 0,
+          "title": "Current Tc Ha",
+          "type": "number"
+        },
+        "area_ha": {
+          "exclusiveMinimum": 0,
+          "title": "Area Ha",
+          "type": "number"
+        },
+        "total_tc": {
+          "minimum": 0,
+          "title": "Total Tc",
+          "type": "number"
+        }
+      },
+      "required": [
+        "aoi_id",
+        "current_tc_ha",
+        "area_ha",
+        "total_tc"
+      ],
+      "title": "AoiStock",
+      "type": "object"
+    },
+    "CauseStatus": {
+      "description": "Установленность причины изменения запаса.",
+      "enum": [
+        "confirmed",
+        "not_established"
+      ],
+      "title": "CauseStatus",
+      "type": "string"
+    },
+    "ChangeFeature": {
+      "additionalProperties": false,
+      "description": "GeoJSON Feature с атрибутами изменения.",
+      "properties": {
+        "type": {
+          "const": "Feature",
+          "default": "Feature",
+          "title": "Type",
+          "type": "string"
+        },
+        "geometry": {
+          "$ref": "#/$defs/GeoJsonGeometry"
+        },
+        "properties": {
+          "$ref": "#/$defs/ChangeProperties"
+        }
+      },
+      "required": [
+        "geometry",
+        "properties"
+      ],
+      "title": "ChangeFeature",
+      "type": "object"
+    },
+    "ChangeProperties": {
+      "additionalProperties": false,
+      "description": "Атрибуты одного изменения в GeoJSON FeatureCollection.",
+      "properties": {
+        "area_ha": {
+          "exclusiveMinimum": 0,
+          "title": "Area Ha",
+          "type": "number"
+        },
+        "date_min": {
+          "format": "date",
+          "title": "Date Min",
+          "type": "string"
+        },
+        "date_max": {
+          "format": "date",
+          "title": "Date Max",
+          "type": "string"
+        },
+        "delta_c_tc": {
+          "title": "Delta C Tc",
+          "type": "number"
+        },
+        "share_of_total": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Share Of Total",
+          "type": "number"
+        },
+        "cause_status": {
+          "$ref": "#/$defs/CauseStatus"
+        },
+        "evidence": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Evidence",
+          "type": "array"
+        }
+      },
+      "required": [
+        "area_ha",
+        "date_min",
+        "date_max",
+        "delta_c_tc",
+        "share_of_total",
+        "cause_status"
+      ],
+      "title": "ChangeProperties",
+      "type": "object"
+    },
+    "ChangesFeatureCollection": {
+      "additionalProperties": false,
+      "description": "GeoJSON FeatureCollection изменений.",
+      "properties": {
+        "type": {
+          "const": "FeatureCollection",
+          "default": "FeatureCollection",
+          "title": "Type",
+          "type": "string"
+        },
+        "features": {
+          "items": {
+            "$ref": "#/$defs/ChangeFeature"
+          },
+          "title": "Features",
+          "type": "array"
+        }
+      },
+      "title": "ChangesFeatureCollection",
+      "type": "object"
+    },
+    "DatesInfo": {
+      "additionalProperties": false,
+      "description": "Ключевые даты и годы расчёта.",
+      "properties": {
+        "computed_at": {
+          "format": "date-time",
+          "title": "Computed At",
+          "type": "string"
+        },
+        "history_start_year": {
+          "title": "History Start Year",
+          "type": "integer"
+        },
+        "history_end_year": {
+          "title": "History End Year",
+          "type": "integer"
+        },
+        "scenario_end_year": {
+          "title": "Scenario End Year",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "computed_at",
+        "history_start_year",
+        "history_end_year",
+        "scenario_end_year"
+      ],
+      "title": "DatesInfo",
+      "type": "object"
+    },
+    "GeoJsonGeometry": {
+      "additionalProperties": false,
+      "description": "Геометрия GeoJSON (полигон или мультиполигон).",
+      "properties": {
+        "type": {
+          "enum": [
+            "Polygon",
+            "MultiPolygon"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "coordinates": {
+          "items": {},
+          "title": "Coordinates",
+          "type": "array"
+        }
+      },
+      "required": [
+        "type",
+        "coordinates"
+      ],
+      "title": "GeoJsonGeometry",
+      "type": "object"
+    },
+    "InputInfo": {
+      "additionalProperties": false,
+      "description": "Входные данные расчёта: участки, площадь, годы, полигон.",
+      "properties": {
+        "aoi_ids": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Aoi Ids",
+          "type": "array"
+        },
+        "area_ha": {
+          "exclusiveMinimum": 0,
+          "title": "Area Ha",
+          "type": "number"
+        },
+        "year_start": {
+          "title": "Year Start",
+          "type": "integer"
+        },
+        "year_end": {
+          "title": "Year End",
+          "type": "integer"
+        },
+        "geometry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GeoJsonGeometry"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "aoi_ids",
+        "area_ha",
+        "year_start",
+        "year_end"
+      ],
+      "title": "InputInfo",
+      "type": "object"
+    },
+    "ParamsInfo": {
+      "additionalProperties": false,
+      "description": "Параметры расчёта (синхронны с parameters.csv).",
+      "properties": {
+        "c_to_co2": {
+          "exclusiveMinimum": 0,
+          "title": "C To Co2",
+          "type": "number"
+        },
+        "unc_threshold": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Unc Threshold",
+          "type": "number"
+        },
+        "buffer_share": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Buffer Share",
+          "type": "number"
+        },
+        "issue_share": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Issue Share",
+          "type": "number"
+        },
+        "price_low": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Price Low"
+        },
+        "price_base": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Price Base"
+        },
+        "price_high": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Price High"
+        }
+      },
+      "required": [
+        "c_to_co2",
+        "unc_threshold",
+        "buffer_share",
+        "issue_share"
+      ],
+      "title": "ParamsInfo",
+      "type": "object"
+    },
+    "ReportStatus": {
+      "description": "Итоговый статус расчёта.",
+      "enum": [
+        "ok",
+        "partial",
+        "failed"
+      ],
+      "title": "ReportStatus",
+      "type": "string"
+    },
+    "SourceInfo": {
+      "additionalProperties": false,
+      "description": "Источник данных: имя, версия, sha256 и дата.",
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "version": {
+          "title": "Version",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "date": {
+          "format": "date",
+          "title": "Date",
+          "type": "string"
+        },
+        "uri": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Uri"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "sha256",
+        "date"
+      ],
+      "title": "SourceInfo",
+      "type": "object"
+    },
+    "StockInfo": {
+      "additionalProperties": false,
+      "description": "Текущая масса на отчётный год (по умолчанию 2024) в т C/га.",
+      "properties": {
+        "current_tc_ha": {
+          "minimum": 0,
+          "title": "Current Tc Ha",
+          "type": "number"
+        },
+        "year": {
+          "default": 2024,
+          "title": "Year",
+          "type": "integer"
+        },
+        "pool": {
+          "default": "AGB",
+          "title": "Pool",
+          "type": "string"
+        },
+        "total_tc": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Total Tc"
+        },
+        "by_aoi": {
+          "items": {
+            "$ref": "#/$defs/AoiStock"
+          },
+          "title": "By Aoi",
+          "type": "array"
+        }
+      },
+      "required": [
+        "current_tc_ha"
+      ],
+      "title": "StockInfo",
+      "type": "object"
+    },
+    "UncertaintyInfo": {
+      "additionalProperties": false,
+      "description": "Диапазон [lower, upper] для E и признак сценарности.",
+      "properties": {
+        "lower": {
+          "title": "Lower",
+          "type": "number"
+        },
+        "upper": {
+          "title": "Upper",
+          "type": "number"
+        },
+        "label": {
+          "default": "сценарный",
+          "title": "Label",
+          "type": "string"
+        },
+        "is_scenario": {
+          "default": true,
+          "title": "Is Scenario",
+          "type": "boolean"
+        },
+        "unit": {
+          "default": "т CO2-экв.",
+          "title": "Unit",
+          "type": "string"
+        }
+      },
+      "required": [
+        "lower",
+        "upper"
+      ],
+      "title": "UncertaintyInfo",
+      "type": "object"
+    },
+    "UnitsInfo": {
+      "additionalProperties": false,
+      "description": "Единицы измерения и результат в потенциальных единицах.",
+      "properties": {
+        "agb": {
+          "default": "т C",
+          "title": "Agb",
+          "type": "string"
+        },
+        "stock": {
+          "default": "т C/га",
+          "title": "Stock",
+          "type": "string"
+        },
+        "emissions": {
+          "default": "т CO2-экв.",
+          "title": "Emissions",
+          "type": "string"
+        },
+        "area": {
+          "default": "га",
+          "title": "Area",
+          "type": "string"
+        },
+        "unit": {
+          "default": "потенциальная единица",
+          "title": "Unit",
+          "type": "string"
+        },
+        "potential_units": {
+          "minimum": 0,
+          "title": "Potential Units",
+          "type": "integer"
+        },
+        "buffer_t_co2e": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Buffer T Co2E"
+        },
+        "r_adj_t_co2e": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "R Adj T Co2E"
+        }
+      },
+      "required": [
+        "potential_units"
+      ],
+      "title": "UnitsInfo",
+      "type": "object"
+    },
+    "YearlyPoint": {
+      "additionalProperties": false,
+      "description": "Значения одного года годового ряда.",
+      "properties": {
+        "year": {
+          "title": "Year",
+          "type": "integer"
+        },
+        "stock_tc_ha": {
+          "minimum": 0,
+          "title": "Stock Tc Ha",
+          "type": "number"
+        },
+        "delta_tc_ha": {
+          "title": "Delta Tc Ha",
+          "type": "number"
+        },
+        "emissions_t_co2e": {
+          "title": "Emissions T Co2E",
+          "type": "number"
+        }
+      },
+      "required": [
+        "year",
+        "stock_tc_ha",
+        "delta_tc_ha",
+        "emissions_t_co2e"
+      ],
+      "title": "YearlyPoint",
+      "type": "object"
+    },
+    "YearlySeries": {
+      "additionalProperties": false,
+      "description": "Годовой ряд и отдельно накопленное изменение (не смешиваются).",
+      "properties": {
+        "points": {
+          "items": {
+            "$ref": "#/$defs/YearlyPoint"
+          },
+          "minItems": 1,
+          "title": "Points",
+          "type": "array"
+        },
+        "cumulative_delta_tc_ha": {
+          "title": "Cumulative Delta Tc Ha",
+          "type": "number"
+        },
+        "cumulative_emissions_t_co2e": {
+          "title": "Cumulative Emissions T Co2E",
+          "type": "number"
+        }
+      },
+      "required": [
+        "points",
+        "cumulative_delta_tc_ha",
+        "cumulative_emissions_t_co2e"
+      ],
+      "title": "YearlySeries",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Корневой отчёт о расчёте потенциальных углеродных единиц.",
+  "properties": {
+    "calc_id": {
+      "format": "uuid",
+      "title": "Calc Id",
+      "type": "string"
+    },
+    "status": {
+      "$ref": "#/$defs/ReportStatus"
+    },
+    "status_reason": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Status Reason"
+    },
+    "input": {
+      "$ref": "#/$defs/InputInfo"
+    },
+    "stock": {
+      "$ref": "#/$defs/StockInfo"
+    },
+    "uncertainty": {
+      "$ref": "#/$defs/UncertaintyInfo"
+    },
+    "units": {
+      "$ref": "#/$defs/UnitsInfo"
+    },
+    "yearly": {
+      "$ref": "#/$defs/YearlySeries"
+    },
+    "changes_geojson": {
+      "$ref": "#/$defs/ChangesFeatureCollection"
+    },
+    "sources": {
+      "items": {
+        "$ref": "#/$defs/SourceInfo"
+      },
+      "minItems": 1,
+      "title": "Sources",
+      "type": "array"
+    },
+    "dates": {
+      "$ref": "#/$defs/DatesInfo"
+    },
+    "params": {
+      "$ref": "#/$defs/ParamsInfo"
+    },
+    "schema_version": {
+      "pattern": "^\\d+\\.\\d+$",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "calc_id",
+    "status",
+    "input",
+    "stock",
+    "uncertainty",
+    "units",
+    "yearly",
+    "changes_geojson",
+    "sources",
+    "dates",
+    "params",
+    "schema_version"
+  ],
+  "title": "Report",
+  "type": "object"
+}

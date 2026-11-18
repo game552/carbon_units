@@ -1,0 +1,18 @@
+# Зависимости проекта (Python 3.14). Версии зафиксированы по фактически установленным в .venv.
+# Установка: .venv/Scripts/python.exe -m pip install -r requirements.txt
+
+# --- Runtime ---
+fastapi==0.163.2
+uvicorn[standard]==0.54.0
+pydantic==2.14.3
+sqlalchemy==2.1.9
+alembic==1.20.1
+pyproj==3.8.0
+shapely==2.2.0
+rasterio==1.5.2
+pandas==3.1.0
+numpy==2.5.4
+
+# --- Dev / тесты ---
+pytest==9.2.0
+httpx==0.28.1

@@ -35,6 +35,9 @@ class Params:
     c_to_co2: float = 44 / 12        # т C -> т CO2-экв.
     unc_threshold: float = 0.10      # порог вычета за неопределённость
     buffer_share: float = 0.15       # доля резерва
+    cf_agb: float = 0.47             # доля углерода в сухой биомассе, т C/т
+    unc_stop_ratio: float = 1.0      # порог H/R, при котором единиц нет
+    lk: float = 0.0                  # утечка по умолчанию, т CO2-экв.
 
     @property
     def issue_share(self) -> float:
@@ -96,15 +99,25 @@ class BaselineTable:
         return rs[0].year_start, rs[-1].year_end
 
     def stock(self, aoi: str, pool: str, year: int) -> float:
-        """Сценарный запас на начало года `year`, т C/га (прямо из таблицы)."""
-        for r in self.rows(aoi, pool):
+        """Сценарный запас на начало года `year`, т C/га (прямо из таблицы).
+
+        Сначала ищем строку, начинающуюся в `year` (берём `stock_start`),
+        затем строку, заканчивающуюся в `year` (берём `stock_end`). Если год
+        внутри покрытия, но ни одна строка его не покрывает (разрыв годов),
+        это ошибка данных, а не повод вернуть устаревшее значение.
+        """
+        rows = self.rows(aoi, pool)
+        for r in rows:
             if r.year_start == year:
                 return r.stock_start
+        for r in rows:
             if r.year_end == year:
-                last = r.stock_end
+                return r.stock_end
         lo, hi = self.coverage(aoi, pool)
         if lo <= year <= hi:
-            return last
+            raise BaselineError(
+                f"Год {year} не покрыт ни одной строкой таблицы для "
+                f"{aoi}/{pool} ({lo}–{hi})")
         raise BaselineError(
             f"Год {year} вне покрытия таблицы для {aoi}/{pool} ({lo}–{hi})")
 
@@ -128,7 +141,41 @@ def load_baseline_table(path: str, cols: CsvColumns = CsvColumns(),
     return table
 
 
+def series(table: BaselineTable, aoi: str, pool: str,
+           y0: int, y1: int) -> Dict[int, float]:
+    """Запасы на начало года для каждого года из [y0, y1], т C/га.
+
+    Ключи идут по возрастанию лет. Год `y1` включается, если он покрыт
+    таблицей (например, конечный `year_end` последней строки). Выход за
+    покрытие или `y1 < y0` — `BaselineError`.
+    """
+    if y1 < y0:
+        raise BaselineError(
+            f"Конечный год ряда {y1} меньше начального {y0} для {aoi}/{pool}")
+    lo, hi = table.coverage(aoi, pool)
+    if y0 < lo or y1 > hi:
+        raise BaselineError(
+            f"Ряд {y0}–{y1} выходит за покрытие таблицы для {aoi}/{pool} "
+            f"({lo}–{hi})")
+    return {year: table.stock(aoi, pool, year) for year in range(y0, y1 + 1)}
+
+
 # ======================= Формулы базовой линии =======================
+
+def c_from_biomass(b: float, cf: float = 0.47) -> float:
+    """Запас углерода, т C/га, из сухой биомассы `b`, т/га (доля `cf`)."""
+    return b * cf
+
+
+def e_from_delta_c(delta_c: float, area_ha: float) -> float:
+    """Выбросы, т CO2-экв., из изменения запаса `delta_c`, т C/га, на площади."""
+    return -delta_c * area_ha * (44 / 12)
+
+
+def e_per_ha_per_year(e: float, area_ha: float, dt: float) -> float:
+    """Удельные выбросы, т CO2-экв./(га·год), за `dt` лет на площади."""
+    return e / (area_ha * dt)
+
 
 def trend(c_hist_start: float, c_hist_end: float,
           hist_start: int, hist_end: int) -> float:
@@ -257,7 +304,7 @@ def calc_units(A, dt, E_base, E_proj, LK, L, U, p: Params = Params()) -> Result:
         return Result(0, R=R, H=H, note="R ≤ 0, H/R не вычисляется")
 
     hr = H / R
-    if hr >= 1:
+    if hr >= p.unc_stop_ratio:
         return Result(0, R=R, H=H, HR=hr, note="H/R ≥ 1")
 
     unc = min(1.0, max(0.0, hr - p.unc_threshold))
@@ -281,7 +328,7 @@ def run_case(case: dict, baseline_path: Optional[str] = None) -> Result:
 
     area = case.get("A", sum(x.area_ha for x in parts))
     return calc_units(area, case.get("dt"), e_base, case.get("E_proj"),
-                      case.get("LK", 0.0), case.get("L"), case.get("U"), p)
+                      case.get("LK", p.lk), case.get("L"), case.get("U"), p)
 
 
 def main() -> None:

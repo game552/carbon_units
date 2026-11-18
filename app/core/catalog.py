@@ -1,0 +1,249 @@
+"""Каталог файлов данных и проверка провенанса по SHA-256 (срез S6).
+
+Модуль читает ``app/data/file_catalog.csv`` и сверяет фактические файлы
+с записями каталога: наличие, размер и SHA-256. Никаких сетевых вызовов и
+side effect'ов на импорте нет — всё выполняется по явному вызову функций.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Iterable
+
+import pandas as pd
+
+# Имя файла каталога внутри каталога данных.
+CATALOG_FILENAME = "file_catalog.csv"
+# Колонки, без которых проверка провенанса невозможна.
+REQUIRED_COLUMNS = ("relative_path", "aoi_id", "size_bytes", "sha256")
+# Размер чанка при потоковом чтении файла (1 МиБ).
+DEFAULT_CHUNK_SIZE = 1024 * 1024
+# Каталог данных по умолчанию: app/core/catalog.py -> app/data.
+DEFAULT_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+
+
+class CheckStatus(str, Enum):
+    """Статус проверки одной записи каталога."""
+
+    OK = "ok"
+    MISSING = "missing"
+    SIZE_MISMATCH = "size_mismatch"
+    SHA_MISMATCH = "sha_mismatch"
+    INVALID_PATH = "invalid_path"
+
+
+@dataclass(frozen=True)
+class FileCheck:
+    """Результат проверки провенанса одного файла."""
+
+    relative_path: str
+    aoi_id: str | None
+    status: CheckStatus
+    expected_size: int
+    actual_size: int | None
+    expected_sha256: str
+    actual_sha256: str | None
+
+    @property
+    def ok(self) -> bool:
+        """Файл прошёл проверку."""
+        return self.status is CheckStatus.OK
+
+
+@dataclass(frozen=True)
+class CatalogReport:
+    """Агрегированный результат проверки каталога (одного AOI или всех записей)."""
+
+    aoi_id: str | None
+    checks: tuple[FileCheck, ...]
+
+    @property
+    def total(self) -> int:
+        """Сколько записей проверено."""
+        return len(self.checks)
+
+    @property
+    def ok_count(self) -> int:
+        """Сколько записей прошло проверку."""
+        return sum(1 for check in self.checks if check.ok)
+
+    @property
+    def failed_count(self) -> int:
+        """Сколько записей не прошло проверку."""
+        return self.total - self.ok_count
+
+    @property
+    def ok(self) -> bool:
+        """Все проверенные записи в порядке (пустой набор считается успешным)."""
+        return self.failed_count == 0
+
+    @property
+    def by_status(self) -> dict[str, int]:
+        """Количество записей по каждому статусу."""
+        counts = {status.value: 0 for status in CheckStatus}
+        for check in self.checks:
+            counts[check.status.value] += 1
+        # Нулевые статусы не нужны потребителю агрегата.
+        return {status: count for status, count in counts.items() if count}
+
+
+def _resolve_data_dir(data_dir: str | Path | None) -> Path:
+    """Приводит каталог данных к ``Path`` (по умолчанию ``app/data``)."""
+    return Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
+
+
+def load_catalog(catalog_path: str | Path | None = None) -> pd.DataFrame:
+    """Загружает каталог файлов из CSV (``utf-8-sig``) и проверяет колонки."""
+    path = (
+        Path(catalog_path)
+        if catalog_path is not None
+        else DEFAULT_DATA_DIR / CATALOG_FILENAME
+    )
+    catalog = pd.read_csv(path, encoding="utf-8-sig")
+
+    missing = [column for column in REQUIRED_COLUMNS if column not in catalog.columns]
+    if missing:
+        raise ValueError(f"в каталоге {path} нет обязательных колонок: {missing}")
+
+    return catalog
+
+
+def available_aois(catalog: pd.DataFrame) -> list[str]:
+    """Возвращает отсортированный список AOI (записи без AOI отбрасываются)."""
+    return sorted(catalog["aoi_id"].dropna().astype(str).unique().tolist())
+
+
+def select_aoi(catalog: pd.DataFrame, aoi_id: str) -> pd.DataFrame:
+    """Оставляет в каталоге записи выбранного AOI.
+
+    Бросает ``ValueError``, если такого AOI в каталоге нет.
+    """
+    selected = catalog[catalog["aoi_id"] == aoi_id]
+    if selected.empty:
+        raise ValueError(f"AOI {aoi_id!r} отсутствует в каталоге файлов")
+    return selected
+
+
+def sha256_file(path: str | Path, chunk_size: int = DEFAULT_CHUNK_SIZE) -> str:
+    """Считает SHA-256 файла потоково, не загружая его целиком в память."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size должен быть положительным")
+
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(chunk_size), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_file(
+    relative_path: str,
+    *,
+    expected_size: int,
+    expected_sha256: str,
+    data_dir: str | Path | None = None,
+    aoi_id: str | None = None,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+) -> FileCheck:
+    """Проверяет один файл по наличию, размеру и SHA-256."""
+    expected_size = int(expected_size)
+    expected_sha256 = str(expected_sha256)
+    base = _resolve_data_dir(data_dir)
+    # Путь обязан оставаться внутри каталога данных: защита от обхода каталога.
+    path = (base / relative_path).resolve()
+
+    if not path.is_relative_to(base.resolve()):
+        return FileCheck(
+            relative_path=relative_path,
+            aoi_id=aoi_id,
+            status=CheckStatus.INVALID_PATH,
+            expected_size=expected_size,
+            actual_size=None,
+            expected_sha256=expected_sha256,
+            actual_sha256=None,
+        )
+
+    if not path.is_file():
+        return FileCheck(
+            relative_path=relative_path,
+            aoi_id=aoi_id,
+            status=CheckStatus.MISSING,
+            expected_size=expected_size,
+            actual_size=None,
+            expected_sha256=expected_sha256,
+            actual_sha256=None,
+        )
+
+    actual_size = path.stat().st_size
+    if actual_size != expected_size:
+        return FileCheck(
+            relative_path=relative_path,
+            aoi_id=aoi_id,
+            status=CheckStatus.SIZE_MISMATCH,
+            expected_size=expected_size,
+            actual_size=actual_size,
+            expected_sha256=expected_sha256,
+            actual_sha256=None,
+        )
+
+    actual_sha256 = sha256_file(path, chunk_size=chunk_size)
+    status = (
+        CheckStatus.OK
+        if actual_sha256 == expected_sha256.lower()
+        else CheckStatus.SHA_MISMATCH
+    )
+    return FileCheck(
+        relative_path=relative_path,
+        aoi_id=aoi_id,
+        status=status,
+        expected_size=expected_size,
+        actual_size=actual_size,
+        expected_sha256=expected_sha256,
+        actual_sha256=actual_sha256,
+    )
+
+
+def _iter_record_checks(
+    records: Iterable[dict[str, object]],
+    data_dir: Path,
+    chunk_size: int,
+) -> tuple[FileCheck, ...]:
+    """Проверяет последовательность записей каталога."""
+    checks = []
+    for record in records:
+        aoi_raw = record.get("aoi_id")
+        check = verify_file(
+            str(record["relative_path"]),
+            expected_size=record["size_bytes"],
+            expected_sha256=str(record["sha256"]),
+            data_dir=data_dir,
+            aoi_id=None if pd.isna(aoi_raw) else str(aoi_raw),
+            chunk_size=chunk_size,
+        )
+        checks.append(check)
+    return tuple(checks)
+
+
+def verify_catalog(
+    aoi_id: str | None = None,
+    *,
+    catalog: pd.DataFrame | None = None,
+    catalog_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+) -> CatalogReport:
+    """Проверяет провенанс записей выбранного AOI (или всех записей каталога).
+
+    ``catalog`` позволяет переиспользовать уже загруженную таблицу; иначе
+    каталог читается из ``catalog_path`` (по умолчанию ``app/data/file_catalog.csv``).
+    Файлы ищутся от корня ``data_dir`` по полю ``relative_path``.
+    """
+    table = catalog if catalog is not None else load_catalog(catalog_path)
+    selected = table if aoi_id is None else select_aoi(table, aoi_id)
+    base = _resolve_data_dir(data_dir)
+
+    checks = _iter_record_checks(selected.to_dict("records"), base, chunk_size)
+    return CatalogReport(aoi_id=aoi_id, checks=checks)
