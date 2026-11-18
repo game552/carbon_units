@@ -10,10 +10,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# Rasterio/pyproj/shapely ставятся из manylinux-wheel'ов и несут GDAL/PROJ/GEOS
-# внутри; из системных пакетов нужен только libgomp1 (OpenMP для numpy/rasterio).
+# libgomp1 — OpenMP для numpy/rasterio; libexpat1 — системная зависимость
+# GDAL в wheel'е rasterio 1.5 (без неё import rasterio падает с ImportError).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgomp1 \
+    && apt-get install -y --no-install-recommends libgomp1 libexpat1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

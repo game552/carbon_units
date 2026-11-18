@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -238,6 +238,46 @@ def find_by_input_hash(input_hash: str, session: Session | None = None) -> str |
                 models.CalcResult.input_hash == input_hash
             )
         )
+
+
+def list_calcs(
+    limit: int = 50,
+    offset: int = 0,
+    status: str | None = None,
+    session: Session | None = None,
+) -> tuple[list[dict], int]:
+    """Страница истории расчётов и общее число записей.
+
+    Новые записи сверху (``created_at DESC``, затем ``calc_id``), чтобы
+    порядок был стабильным при одинаковых метках времени. ``status``
+    фильтрует по ``ok|partial|failed``; недопустимый статус — ``ValueError``.
+    """
+    if limit <= 0:
+        raise ValueError("limit должен быть положительным")
+    if offset < 0:
+        raise ValueError("offset не может быть отрицательным")
+    if status is not None and status not in ALLOWED_STATUSES:
+        raise ValueError(f"недопустимый статус: {status!r}")
+
+    with _session_scope(session, write=False) as (sess, _owned):
+        stmt = select(models.CalcResult)
+        count_stmt = select(func.count()).select_from(models.CalcResult)
+        if status is not None:
+            stmt = stmt.where(models.CalcResult.status == status)
+            count_stmt = count_stmt.where(models.CalcResult.status == status)
+        stmt = (
+            stmt.order_by(
+                models.CalcResult.created_at.desc(),
+                models.CalcResult.calc_id.desc(),
+            )
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = sess.scalars(stmt).all()
+        total = sess.scalar(count_stmt) or 0
+
+    items = [_calc_row_to_dict(row) for row in rows]
+    return [item for item in items if item is not None], int(total)
 
 
 def _calc_row_to_dict(row: models.CalcResult | None) -> dict | None:

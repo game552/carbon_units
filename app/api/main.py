@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from fastapi import FastAPI
 
-from app.api.routes import calculate, health
+from app.api.routes import calculate, health, history
 
 app = FastAPI(
     title="Потенциальные углеродные единицы — API",
@@ -22,3 +22,4 @@ app = FastAPI(
 
 app.include_router(health.router)
 app.include_router(calculate.router)
+app.include_router(history.router)

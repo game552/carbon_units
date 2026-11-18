@@ -15,6 +15,8 @@
   Формулы методики — в `scripts/carbon_units.py`.
 - **`app/db`** — SQLAlchemy-модели, репозиторий и сессии; миграции Alembic.
   URL БД берётся из `DATABASE_URL`, по умолчанию — `var/app.db`.
+- **`web`** — SPA на React + TypeScript + Vite: история расчётов, форма нового
+  расчёта и отчёт. В dev-режиме Vite проксирует `/api` на `127.0.0.1:8000`.
 
 ## Локальный запуск
 
@@ -30,6 +32,17 @@ mkdir -p var
 Схема БД создаётся миграцией в `var/app.db` (каталог `var` нужно создать
 заранее — Alembic не делает этого сам). Документация API доступна на
 `http://127.0.0.1:8000/docs`.
+
+## Веб-интерфейс
+
+```bash
+cd web
+npm install
+npm run dev
+```
+
+Открыть `http://127.0.0.1:5173` — API должен быть запущен на `:8000`.
+Без API интерфейс покажет демо-данные из `web/src/mocks`. Сборка: `npm run build`.
 
 ## Тесты
 
@@ -90,6 +103,8 @@ curl http://127.0.0.1:8000/health
 | `GET` | `/health` | Проверка живости: `{"status": "ok"}` |
 | `POST` | `/calculate` | Расчёт отчёта и сохранение в БД |
 | `GET` | `/calc/{calc_id}` | Сохранённый отчёт по UUID |
+| `GET` | `/calcs` | История расчётов: `limit`, `offset`, `status` |
+| `GET` | `/aoi` | Доступные участки AOI и их площадь |
 
 Формат запроса — `app/api/schemas/request.py`, ответа —
 `app/api/schemas/report.py`; описание контракта — `docs/api_contract.md`.

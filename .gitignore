@@ -100,3 +100,9 @@ app/data/cache/
 # ===== Контракт API: JSON-файлы, которые должны попадать в git =====
 !app/api/schemas/report.schema.json
 !tests/fixtures/sample_report.json
+
+# ===== Фронтенд: конфиги и фикстуры не должны отсекаться правилом *.json =====
+!web/package.json
+!web/package-lock.json
+!web/tsconfig.json
+!web/src/mocks/sample_report.json
