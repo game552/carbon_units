@@ -1,7 +1,7 @@
 {
   "calc_id": "3f2b8c1e-9a4d-4e6f-8b2a-1c5d7e9f0a12",
-  "status": "ok",
-  "status_reason": null,
+  "status": "partial",
+  "status_reason": "прогноз за пределами наблюдений CCI (2024): тренд 2019–2024 экстраполирован на 2029 год, значения сценарные",
   "input": {
     "aoi_ids": [
       "RU_TVER_01",
@@ -166,33 +166,7 @@
     "features": [
       {
         "type": "Feature",
-        "geometry": {
-          "type": "Polygon",
-          "coordinates": [
-            [
-              [
-                33.1,
-                57.2
-              ],
-              [
-                33.4,
-                57.2
-              ],
-              [
-                33.4,
-                57.4
-              ],
-              [
-                33.1,
-                57.4
-              ],
-              [
-                33.1,
-                57.2
-              ]
-            ]
-          ]
-        },
+        "geometry": null,
         "properties": {
           "area_ha": 12.5,
           "date_min": "2020-06-01",
@@ -208,33 +182,7 @@
       },
       {
         "type": "Feature",
-        "geometry": {
-          "type": "Polygon",
-          "coordinates": [
-            [
-              [
-                39.2,
-                58.1
-              ],
-              [
-                39.5,
-                58.1
-              ],
-              [
-                39.5,
-                58.3
-              ],
-              [
-                39.2,
-                58.3
-              ],
-              [
-                39.2,
-                58.1
-              ]
-            ]
-          ]
-        },
+        "geometry": null,
         "properties": {
           "area_ha": 8.0,
           "date_min": "2021-05-10",
@@ -250,33 +198,7 @@
       },
       {
         "type": "Feature",
-        "geometry": {
-          "type": "Polygon",
-          "coordinates": [
-            [
-              [
-                44.0,
-                54.2
-              ],
-              [
-                44.3,
-                54.2
-              ],
-              [
-                44.3,
-                54.4
-              ],
-              [
-                44.0,
-                54.4
-              ],
-              [
-                44.0,
-                54.2
-              ]
-            ]
-          ]
-        },
+        "geometry": null,
         "properties": {
           "area_ha": 5.5,
           "date_min": "2022-07-01",
@@ -320,7 +242,10 @@
     "issue_share": 0.85,
     "price_low": 500.0,
     "price_base": 1500.0,
-    "price_high": 4000.0
+    "price_high": 4000.0,
+    "cf_agb": 0.47,
+    "unc_stop_ratio": 1.0,
+    "lk": 0.0
   },
-  "schema_version": "1.0"
+  "schema_version": "1.1"
 }

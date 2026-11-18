@@ -45,7 +45,7 @@
     },
     "ChangeFeature": {
       "additionalProperties": false,
-      "description": "GeoJSON Feature с атрибутами изменения.",
+      "description": "GeoJSON Feature с атрибутами изменения.\n\n``geometry`` необязательна: если источники дают только атрибуты события\n(площадь, даты, ΔC), геометрия остаётся ``None``. Площадь события и все\nпрочие величины — в ``properties``; подменять геометрию всей части запроса\nнельзя, иначе карта будет вводить в заблуждение.",
       "properties": {
         "type": {
           "const": "Feature",
@@ -54,14 +54,21 @@
           "type": "string"
         },
         "geometry": {
-          "$ref": "#/$defs/GeoJsonGeometry"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GeoJsonGeometry"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "properties": {
           "$ref": "#/$defs/ChangeProperties"
         }
       },
       "required": [
-        "geometry",
         "properties"
       ],
       "title": "ChangeFeature",
@@ -268,6 +275,21 @@
           "title": "Issue Share",
           "type": "number"
         },
+        "cf_agb": {
+          "exclusiveMinimum": 0,
+          "title": "Cf Agb",
+          "type": "number"
+        },
+        "unc_stop_ratio": {
+          "minimum": 0,
+          "title": "Unc Stop Ratio",
+          "type": "number"
+        },
+        "lk": {
+          "minimum": 0,
+          "title": "Lk",
+          "type": "number"
+        },
         "price_low": {
           "anyOf": [
             {
@@ -312,7 +334,10 @@
         "c_to_co2",
         "unc_threshold",
         "buffer_share",
-        "issue_share"
+        "issue_share",
+        "cf_agb",
+        "unc_stop_ratio",
+        "lk"
       ],
       "title": "ParamsInfo",
       "type": "object"
@@ -373,12 +398,19 @@
     },
     "StockInfo": {
       "additionalProperties": false,
-      "description": "Текущая масса на отчётный год (по умолчанию 2024) в т C/га.",
+      "description": "Текущая масса на отчётный год (по умолчанию 2024) в т C/га.\n\n``current_tc_ha`` равен ``None``, если наблюдаемых данных нет: нулевой\nзапас в этом случае был бы фиктивной величиной, а не измерением.",
       "properties": {
         "current_tc_ha": {
-          "minimum": 0,
-          "title": "Current Tc Ha",
-          "type": "number"
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Current Tc Ha"
         },
         "year": {
           "default": 2024,
@@ -550,13 +582,12 @@
     },
     "YearlySeries": {
       "additionalProperties": false,
-      "description": "Годовой ряд и отдельно накопленное изменение (не смешиваются).",
+      "description": "Годовой ряд и отдельно накопленное изменение (не смешиваются).\n\n``points`` может быть пустым, если наблюдений нет: подставлять фиктивные\nнулевые годы запрещено.",
       "properties": {
         "points": {
           "items": {
             "$ref": "#/$defs/YearlyPoint"
           },
-          "minItems": 1,
           "title": "Points",
           "type": "array"
         },
@@ -570,7 +601,6 @@
         }
       },
       "required": [
-        "points",
         "cumulative_delta_tc_ha",
         "cumulative_emissions_t_co2e"
       ],

@@ -1,0 +1,42 @@
+# Контекст сборки Docker: только то, что нужно образу API.
+# Тесты исключены: они запускаются локально и в CI, а не внутри рантайм-образа.
+.git
+.gitignore
+.github
+.idea
+.opencode
+.vscode
+.venv
+venv
+__pycache__
+**/__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# Вендоренный репозиторий конфигов агента не относится к приложению.
+agent_env_project-master
+
+# Данные не входят в образ: в compose они монтируются read-only.
+app/data
+
+# Рантайм-БД и локальные артефакты.
+var
+*.db
+*.sqlite
+*.sqlite3
+*.log
+tmp
+temp
+
+# Документация, демо-скрипт и локальная конфигурация не нужны в образе.
+docs
+README.md
+AGENTS.md
+main.py
+eniworment.yml
+opencode.json
+tests
+.env
+.env.*

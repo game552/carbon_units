@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -55,6 +56,21 @@ _GEOJSON_GEOMETRY_TYPES = {
     "MultiPoint",
     "GeometryCollection",
 }
+
+# Допустимые идентификаторы AOI: используются как имя каталога в путях.
+_AOI_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def validate_aoi_id(aoi_id: str) -> str:
+    """Проверяет ``aoi_id`` перед подстановкой в путь (защита от обхода каталога).
+
+    Разрешены только буквы латиницы, цифры, ``_`` и ``-``; иначе ``ValueError``.
+    """
+    if not isinstance(aoi_id, str) or not _AOI_ID_RE.fullmatch(aoi_id):
+        raise ValueError(
+            f"недопустимый aoi_id {aoi_id!r}: разрешены A-Z, a-z, 0-9, '_' и '-'"
+        )
+    return aoi_id
 
 
 def load_polygon(

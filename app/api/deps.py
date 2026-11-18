@@ -1,34 +1,28 @@
-"""Зависимости API: in-memory хранилище отчётов (срез S2).
+"""Зависимости API: сессия SQLAlchemy для слоя персистентности (срез S10).
 
-Хранилище — обычный словарь в памяти процесса: оно нужно только для
-каркаса и тестов, пока не подключены БД (срез S9/S10). После перезапуска
-отчёты исчезают.
-
-Ограничения: хранилище пригодно только для одного процесса/воркера — при
-нескольких воркерах у каждого будет своя копия. Eviction (вытеснения) нет:
-записи живут до перезапуска или явной очистки.
+FastAPI-зависимость :func:`get_session` открывает сессию от фабрики по
+умолчанию и коммитит её после успешной обработки запроса. В тестах
+зависимость подменяется фабрикой поверх in-memory SQLite, поэтому боевая
+БД (``var/app.db``) не создаётся.
 """
 
 from __future__ import annotations
 
-from uuid import UUID
+from collections.abc import Iterator
 
-from app.api.schemas.report import Report
+from sqlalchemy.orm import Session
 
-# Отчёты по calc_id; ключ — идентификатор расчёта.
-_REPORTS: dict[UUID, Report] = {}
-
-
-def save_report(report: Report) -> None:
-    """Сохраняет отчёт по его ``calc_id``."""
-    _REPORTS[report.calc_id] = report
+from app.db.session import get_default_session_factory
 
 
-def get_report(calc_id: UUID) -> Report | None:
-    """Возвращает сохранённый отчёт или ``None``, если его нет."""
-    return _REPORTS.get(calc_id)
-
-
-def clear_reports() -> None:
-    """Очищает хранилище (используется в тестах)."""
-    _REPORTS.clear()
+def get_session() -> Iterator[Session]:
+    """Сессия БД на время запроса: commit при успехе, rollback при ошибке."""
+    session = get_default_session_factory()()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()

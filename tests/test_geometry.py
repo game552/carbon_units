@@ -40,6 +40,7 @@ def _load_aoi_geometries(data_dir: Path) -> dict[str, Polygon]:
     return result
 
 
+@pytest.mark.requires_data
 def test_check_transfer_01_area(data_dir: Path) -> None:
     """CHECK_TRANSFER_01 из sample_requests.geojson даёт эталонную площадь."""
     polygon = load_polygon(
@@ -49,6 +50,7 @@ def test_check_transfer_01_area(data_dir: Path) -> None:
     assert actual == pytest.approx(EXPECTED_TRANSFER_HA, rel=REL_TOL)
 
 
+@pytest.mark.requires_data
 def test_cci_pixel_area_is_about_half_hectare(data_dir: Path) -> None:
     """Пиксель CCI на широтах ~59° имеет площадь ≈ 0.5 га.
 
@@ -82,6 +84,7 @@ def test_cci_pixel_area_is_about_half_hectare(data_dir: Path) -> None:
     assert areas[1:-1, 1:-1].min() > 0.0
 
 
+@pytest.mark.requires_data
 def test_split_by_aoi_matches_union_intersection(data_dir: Path) -> None:
     """Сумма площадей частей равна площади пересечения с объединением AOI."""
     query = load_polygon(
@@ -99,6 +102,7 @@ def test_split_by_aoi_matches_union_intersection(data_dir: Path) -> None:
     assert total == pytest.approx(expected, rel=REL_TOL)
 
 
+@pytest.mark.requires_data
 def test_split_ignores_non_intersecting_aoi(data_dir: Path) -> None:
     """Участки без пересечения не попадают в результат."""
     query = load_polygon(

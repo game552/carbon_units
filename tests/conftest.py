@@ -7,6 +7,38 @@ from pathlib import Path
 
 import pytest
 
+# Опорный файл данных: если его нет, значит клон «чистый» (данные не в git).
+_DATA_ANCHOR = Path(__file__).resolve().parents[1] / "app" / "data" / "areas.geojson"
+
+# Маркер для тестов, которым нужны реальные данные из ``app/data``.
+# Такие тесты пропускаются на чистом клоне; логика пропуска — в хуке ниже.
+requires_data = pytest.mark.skipif(
+    not _DATA_ANCHOR.is_file(),
+    reason="нет app/data/areas.geojson — данные не входят в git",
+)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Регистрирует маркер ``requires_data`` (без предупреждений pytest)."""
+    config.addinivalue_line(
+        "markers",
+        "requires_data: тест требует реальные данные app/data и пропускается без них",
+    )
+
+
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    """Пропускает помеченные тесты, если данных в ``app/data`` нет."""
+    if _DATA_ANCHOR.is_file():
+        return
+    skip = pytest.mark.skip(
+        reason="нет app/data/areas.geojson — данные не входят в git"
+    )
+    for item in items:
+        if "requires_data" in item.keywords:
+            item.add_marker(skip)
+
 
 @pytest.fixture(scope="session")
 def repo_root() -> Path:

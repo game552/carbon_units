@@ -26,12 +26,14 @@ from scripts.carbon_units import (
 )
 
 
+@pytest.mark.requires_data
 def test_verify_table_clean(baseline_path) -> None:
     """baseline.csv согласован с формулами: расхождений нет."""
     table = load_baseline_table(str(baseline_path))
     assert verify_table(table) == []
 
 
+@pytest.mark.requires_data
 def test_series_covers_reference_horizon(baseline_path) -> None:
     """Годовой ряд RU_TVER_01/AGB покрывает 2019–2029 и упорядочен по годам."""
     table = load_baseline_table(str(baseline_path))
@@ -42,6 +44,7 @@ def test_series_covers_reference_horizon(baseline_path) -> None:
     assert row[2029] == pytest.approx(table.stock("RU_TVER_01", "AGB", 2029))
 
 
+@pytest.mark.requires_data
 def test_series_bounds_validated(baseline_path) -> None:
     """Неверные границы ряда и выход за покрытие — BaselineError."""
     table = load_baseline_table(str(baseline_path))
@@ -53,6 +56,7 @@ def test_series_bounds_validated(baseline_path) -> None:
         series(table, "RU_TVER_01", "AGB", 2019, 2030)
 
 
+@pytest.mark.requires_data
 def test_stock_at_year_end_boundary(baseline_path) -> None:
     """Запас на конечный год покрытия берётся из stock_end последней строки."""
     table = load_baseline_table(str(baseline_path))
@@ -75,6 +79,7 @@ def test_stock_gap_raises_baseline_error() -> None:
         table.stock("A", "AGB", 2025)
 
 
+@pytest.mark.requires_data
 def test_params_sync_with_code(params_path) -> None:
     """parameters.csv читается и совпадает с Params из scripts/carbon_units.py."""
     params = load_params(str(params_path))
@@ -90,6 +95,7 @@ def test_params_sync_with_code(params_path) -> None:
     assert check_sync() == []
 
 
+@pytest.mark.requires_data
 def test_check_sync_detects_new_field_mismatch(params_path) -> None:
     """Расхождение CF_AGB/UNC_stop_ratio/LK между CSV и кодом ловится check_sync."""
     params = load_params(str(params_path))
@@ -102,6 +108,7 @@ def test_check_sync_detects_new_field_mismatch(params_path) -> None:
     assert any(issue.startswith("lk:") for issue in issues)
 
 
+@pytest.mark.requires_data
 def test_baseline_emissions_matches_formula(baseline_path) -> None:
     """E_base по таблице совпадает с расчётом по формулам g/c_base для всех AOI."""
     table = load_baseline_table(str(baseline_path))
@@ -113,6 +120,7 @@ def test_baseline_emissions_matches_formula(baseline_path) -> None:
             baseline_emissions_formula(parts, table), abs=0.01)
 
 
+@pytest.mark.requires_data
 def test_baseline_emissions_reference_value(baseline_path) -> None:
     """Числовой эталон E_base для RU_TVER_01 на окне 2023–2026."""
     table = load_baseline_table(str(baseline_path))

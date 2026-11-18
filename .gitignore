@@ -84,6 +84,8 @@ htmlcov/
 docker-compose.override.yml
 
 # ===== Базы данных =====
+# Рантайм-каталог БД по умолчанию (var/app.db) — не коммитится.
+var/
 *.sqlite
 *.sqlite3
 *.db
@@ -91,6 +93,9 @@ docker-compose.override.yml
 *.json
 *.tif
 *.geojson
+
+# Файловый кэш источников данных (S11) — не коммитится.
+app/data/cache/
 
 # ===== Контракт API: JSON-файлы, которые должны попадать в git =====
 !app/api/schemas/report.schema.json

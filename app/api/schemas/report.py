@@ -7,7 +7,8 @@
 - все величины — в единицах, явно перечисленных в ``UnitsInfo``;
 - ``extra="forbid"``: неизвестные поля отвергаются, чтобы контракт не
   «расползался» молча;
-- ``status_reason`` допускает ``None`` только при ``status == "ok"``;
+- ``status_reason`` обязателен при ``status != "ok"``; при ``status == "ok"``
+  он может быть ``None`` или содержать причину (например, почему ``Q = 0``);
 - ``schema_version`` меняется только по согласованию (см. docs/api_contract.md).
 """
 
@@ -21,7 +22,11 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # Версия JSON-контракта. Меняется только по согласованию с Андреем.
-SCHEMA_VERSION = "1.0"
+# 1.1: status_reason допустим при status="ok"; geometry у ChangeFeature
+# необязательна (площадь события — в properties); stock.current_tc_ha может
+# быть null при отсутствии данных; YearlySeries.points может быть пустым;
+# в ParamsInfo добавлены cf_agb/unc_stop_ratio/lk.
+SCHEMA_VERSION = "1.1"
 
 # Ссылка на мета-схему, которую кладём в сгенерированный JSON Schema.
 JSON_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
@@ -85,9 +90,13 @@ class AoiStock(_StrictModel):
 
 
 class StockInfo(_StrictModel):
-    """Текущая масса на отчётный год (по умолчанию 2024) в т C/га."""
+    """Текущая масса на отчётный год (по умолчанию 2024) в т C/га.
 
-    current_tc_ha: float = Field(ge=0)
+    ``current_tc_ha`` равен ``None``, если наблюдаемых данных нет: нулевой
+    запас в этом случае был бы фиктивной величиной, а не измерением.
+    """
+
+    current_tc_ha: float | None = Field(ge=0)
     year: int = 2024
     pool: str = "AGB"
     total_tc: float | None = Field(default=None, ge=0)
@@ -133,9 +142,13 @@ class YearlyPoint(_StrictModel):
 
 
 class YearlySeries(_StrictModel):
-    """Годовой ряд и отдельно накопленное изменение (не смешиваются)."""
+    """Годовой ряд и отдельно накопленное изменение (не смешиваются).
 
-    points: list[YearlyPoint] = Field(min_length=1)
+    ``points`` может быть пустым, если наблюдений нет: подставлять фиктивные
+    нулевые годы запрещено.
+    """
+
+    points: list[YearlyPoint] = Field(default_factory=list)
     cumulative_delta_tc_ha: float
     cumulative_emissions_t_co2e: float
 
@@ -166,10 +179,16 @@ class ChangeProperties(_StrictModel):
 
 
 class ChangeFeature(_StrictModel):
-    """GeoJSON Feature с атрибутами изменения."""
+    """GeoJSON Feature с атрибутами изменения.
+
+    ``geometry`` необязательна: если источники дают только атрибуты события
+    (площадь, даты, ΔC), геометрия остаётся ``None``. Площадь события и все
+    прочие величины — в ``properties``; подменять геометрию всей части запроса
+    нельзя, иначе карта будет вводить в заблуждение.
+    """
 
     type: Literal["Feature"] = "Feature"
-    geometry: GeoJsonGeometry
+    geometry: GeoJsonGeometry | None = None
     properties: ChangeProperties
 
 
@@ -206,6 +225,9 @@ class ParamsInfo(_StrictModel):
     unc_threshold: float = Field(ge=0, le=1)
     buffer_share: float = Field(ge=0, le=1)
     issue_share: float = Field(ge=0, le=1)
+    cf_agb: float = Field(gt=0)
+    unc_stop_ratio: float = Field(ge=0)
+    lk: float = Field(ge=0)
     price_low: float | None = Field(default=None, ge=0)
     price_base: float | None = Field(default=None, ge=0)
     price_high: float | None = Field(default=None, ge=0)
@@ -231,6 +253,7 @@ class Report(_StrictModel):
     @model_validator(mode="after")
     def _check_status_reason(self) -> "Report":
         # Причина обязательна для любого статуса, кроме «ok».
+        # При «ok» причина допустима: например, данные полные, но Q = 0.
         if self.status is not ReportStatus.OK and not (
             self.status_reason and self.status_reason.strip()
         ):

@@ -1,32 +1,61 @@
-"""Тесты каркаса API (срез S2): health, заглушка расчёта, OpenAPI.
+"""Базовые тесты API: health, расчёт и строгость валидации запроса.
 
-Реальный расчёт здесь не проверяется — по плану среза ядро подключается
-позже. Тесты фиксируют форму ответа и строгость валидации запроса.
+После среза S10 ``POST /calculate`` вызывает реальный сервис и пишет отчёт
+в БД. Тесты работают с in-memory SQLite через подмену зависимости сессии,
+поэтому боевая БД не создаётся. Проверки формы ответа не зависят от
+наличия ``app/data``: без данных сервис честно возвращает ``failed``.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Iterator
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
-from app.api.deps import clear_reports
+from app.api.deps import get_session
 from app.api.main import app
 from app.api.schemas.report import Report, report_json_schema
+from app.db.base import Base
 
-# Валидатор подмножества JSON Schema живёт в тестах контракта,
-# чтобы не дублировать его и не требовать пакета ``jsonschema``.
+# Валидатор подмножества JSON Schema живёт в тестах контракта.
 from test_contract import validate_json
 
 
 @pytest.fixture()
-def client() -> TestClient:
-    """Клиент с чистым in-memory хранилищем отчётов."""
-    clear_reports()
-    return TestClient(app)
+def client() -> Iterator[TestClient]:
+    """Клиент с in-memory БД (боевая БД не создаётся)."""
+    engine = create_engine(
+        "sqlite://",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+
+    def override_session() -> Iterator[Session]:
+        session = factory()
+        try:
+            yield session
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_session] = override_session
+    try:
+        with TestClient(app) as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.pop(get_session, None)
+        engine.dispose()
 
 
 @pytest.fixture()
@@ -61,15 +90,13 @@ def test_calculate_returns_valid_report(client: TestClient, valid_payload: dict[
     report = Report.model_validate(body)
     validate_json(body, report_json_schema())
 
-    assert report.status.value == "partial"
-    assert "расчётное ядро ещё не подключено" in (report.status_reason or "")
     assert report.input.year_start == 2019
     assert report.input.year_end == 2029
     assert report.input.aoi_ids == ["RU_TVER_01", "RU_VOLOGDA_02"]
 
 
 def test_calculate_without_aoi_ids(client: TestClient, valid_payload: dict[str, Any]) -> None:
-    """aoi_ids опционален: заглушка подставляет идентификатор по умолчанию."""
+    """aoi_ids опционален: отчёт всё равно содержит непустой список AOI."""
     payload = {key: value for key, value in valid_payload.items() if key != "aoi_ids"}
     response = client.post("/calculate", json=payload)
     assert response.status_code == 200
@@ -115,7 +142,7 @@ def test_invalid_payload_returns_422(
 
 
 def test_openapi_is_available(client: TestClient) -> None:
-    """Схема OpenAPI доступна и содержит все маршруты каркаса."""
+    """Схема OpenAPI доступна и содержит маршруты расчёта."""
     response = client.get("/openapi.json")
     assert response.status_code == 200
 

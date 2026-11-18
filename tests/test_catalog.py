@@ -56,6 +56,7 @@ def _copy_with_same_size(src: Path, dst: Path) -> bytearray:
 
 # ----------------------- загрузка и выбор AOI -----------------------
 
+@pytest.mark.requires_data
 def test_catalog_loads_all_records(catalog: pd.DataFrame) -> None:
     """Каталог читается целиком и содержит обязательные для проверки колонки."""
     assert len(catalog) == 177
@@ -66,11 +67,13 @@ def test_catalog_loads_all_records(catalog: pd.DataFrame) -> None:
     assert catalog["sha256"].notna().all()
 
 
+@pytest.mark.requires_data
 def test_available_aois(catalog: pd.DataFrame) -> None:
     """Список AOI совпадает с заявленным набором (служебные записи без AOI отброшены)."""
     assert available_aois(catalog) == EXPECTED_AOIS
 
 
+@pytest.mark.requires_data
 def test_select_aoi_switches_scope(catalog: pd.DataFrame) -> None:
     """Выбор AOI оставляет только его записи и отвергает неизвестный AOI."""
     for aoi_id in EXPECTED_AOIS:
@@ -84,12 +87,14 @@ def test_select_aoi_switches_scope(catalog: pd.DataFrame) -> None:
 
 # ----------------------- позитивные проверки -----------------------
 
+@pytest.mark.requires_data
 def test_sha256_file(catalog_row: pd.Series, data_dir: Path) -> None:
     """Потоковый расчёт SHA-256 одного файла совпадает с каталогом."""
     path = data_dir / str(catalog_row["relative_path"])
     assert sha256_file(path) == catalog_row["sha256"]
 
 
+@pytest.mark.requires_data
 @pytest.mark.parametrize("aoi_id", EXPECTED_AOIS)
 def test_each_aoi_catalog_records_ok(aoi_id: str, catalog: pd.DataFrame,
                                      data_dir: Path) -> None:
@@ -104,6 +109,7 @@ def test_each_aoi_catalog_records_ok(aoi_id: str, catalog: pd.DataFrame,
     assert all(check.status is CheckStatus.OK for check in report.checks)
 
 
+@pytest.mark.requires_data
 def test_subdirectories_are_checked(catalog: pd.DataFrame, data_dir: Path) -> None:
     """Записи из подкаталогов Sentinel2/ и MODIS/ реально проверяются и проходят."""
     report = verify_catalog("RU_MORDOVIA_03", catalog=catalog, data_dir=data_dir)
@@ -115,6 +121,7 @@ def test_subdirectories_are_checked(catalog: pd.DataFrame, data_dir: Path) -> No
     assert report.ok
 
 
+@pytest.mark.requires_data
 def test_all_aois_catalog_records_ok(catalog: pd.DataFrame, data_dir: Path) -> None:
     """Без выбора AOI проверяются все записи каталога, включая общие файлы."""
     report = verify_catalog(catalog=catalog, data_dir=data_dir)
@@ -127,6 +134,7 @@ def test_all_aois_catalog_records_ok(catalog: pd.DataFrame, data_dir: Path) -> N
 
 # ----------------------- негативные проверки -----------------------
 
+@pytest.mark.requires_data
 def test_corrupted_copy_sha_mismatch(catalog_row: pd.Series, data_dir: Path,
                                      tmp_path: Path) -> None:
     """Порча одного байта в копии файла даёт статус sha_mismatch."""
@@ -151,6 +159,7 @@ def test_corrupted_copy_sha_mismatch(catalog_row: pd.Series, data_dir: Path,
     assert check.actual_sha256 != catalog_row["sha256"]
 
 
+@pytest.mark.requires_data
 def test_corrupted_copy_reported_by_catalog(catalog: pd.DataFrame, data_dir: Path,
                                             tmp_path: Path) -> None:
     """Проверка по каталогу сообщает sha_mismatch для испорченной копии."""
@@ -169,6 +178,7 @@ def test_corrupted_copy_reported_by_catalog(catalog: pd.DataFrame, data_dir: Pat
     assert report.checks[0].status is CheckStatus.SHA_MISMATCH
 
 
+@pytest.mark.requires_data
 def test_missing_file(catalog_row: pd.Series, tmp_path: Path) -> None:
     """Отсутствующий файл получает статус missing без чтения SHA-256."""
     check = verify_file(
@@ -183,6 +193,7 @@ def test_missing_file(catalog_row: pd.Series, tmp_path: Path) -> None:
     assert check.actual_sha256 is None
 
 
+@pytest.mark.requires_data
 def test_size_mismatch(catalog_row: pd.Series, data_dir: Path, tmp_path: Path) -> None:
     """Файл другого размера получает статус size_mismatch до расчёта SHA-256."""
     relative_path = str(catalog_row["relative_path"])

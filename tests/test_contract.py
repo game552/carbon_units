@@ -136,8 +136,10 @@ def schema() -> dict[str, Any]:
 def test_sample_validates_with_model(sample: dict[str, Any]) -> None:
     """Образец проходит валидацию корневой Pydantic-моделью."""
     report = Report.model_validate(sample)
-    assert report.schema_version == "1.0"
-    assert report.status.value == "ok"
+    assert report.schema_version == "1.1"
+    # Образец — сценарный прогноз до 2029: статус partial и причина прогноза.
+    assert report.status.value == "partial"
+    assert "CCI" in (report.status_reason or "")
     assert len(report.input.aoi_ids) == 4
 
 
@@ -223,6 +225,30 @@ def test_status_reason_none_allowed_only_for_ok(sample: dict[str, Any]) -> None:
         fixed = copy.deepcopy(broken)
         fixed["status_reason"] = "нет данных по части участков"
         assert Report.model_validate(fixed).status_reason
+
+
+def test_status_reason_allowed_for_ok(sample: dict[str, Any]) -> None:
+    """При ok причина допустима: контракт объясняет, почему Q = 0."""
+    candidate = copy.deepcopy(sample)
+    candidate["status"] = "ok"
+    candidate["status_reason"] = "R ≤ 0, H/R не вычисляется"
+    report = Report.model_validate(candidate)
+    assert report.status.value == "ok"
+    assert "R ≤ 0" in report.status_reason
+
+
+def test_change_feature_geometry_optional(sample: dict[str, Any]) -> None:
+    """Геометрия изменения необязательна: площадь брать из properties."""
+    report = Report.model_validate(sample)
+    assert report.changes_geojson.features
+    assert all(feature.geometry is None for feature in report.changes_geojson.features)
+
+    # Пустой yearly.points допустим, когда наблюдений нет.
+    empty = copy.deepcopy(sample)
+    empty["yearly"]["points"] = []
+    empty["yearly"]["cumulative_delta_tc_ha"] = 0.0
+    empty["yearly"]["cumulative_emissions_t_co2e"] = 0.0
+    assert Report.model_validate(empty).yearly.points == []
 
 
 def test_uncertainty_range_order(sample: dict[str, Any]) -> None:
