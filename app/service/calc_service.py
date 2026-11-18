@@ -20,7 +20,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from functools import lru_cache
@@ -39,6 +41,7 @@ from app.api.schemas.report import (
     ChangeProperties,
     DatesInfo,
     InputInfo,
+    MethodologyInfo,
     ParamsInfo,
     Report,
     ReportStatus,
@@ -54,6 +57,7 @@ from app.core.baseline import BaselineError, load_baseline_table
 from app.core.catalog import load_catalog, sha256_file
 from app.core.changes import changes_features
 from app.core.geometry import load_polygon, polygon_area_ha, split_by_aoi
+from app.core.methodology import area_warnings, methodology_info
 from app.core.params import load_params
 from app.core.report import build_stock_info, build_yearly_series
 from app.core.stock import (
@@ -105,6 +109,8 @@ OBSERVED_HORIZON_YEARS = CCI_LAST_YEAR - CCI_FIRST_YEAR
 
 # Единица выбросов в отчёте.
 EMISSIONS_UNIT = "т CO2-экв."
+
+logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------
@@ -216,9 +222,11 @@ def _params_info(methodology: Any, params: Params) -> ParamsInfo:
             methodology, "unc_stop_ratio", params.unc_stop_ratio
         ),
         lk=getattr(methodology, "lk", params.lk),
-        price_low=getattr(methodology, "price_low", None),
-        price_base=getattr(methodology, "price_base", None),
-        price_high=getattr(methodology, "price_high", None),
+        # Цены проходят ту же проверку, что и при расчёте стоимости:
+        # отрицательная/NaN цена в CSV не должна ронять отчёт 500-й ошибкой.
+        price_low=_price_or_none(getattr(methodology, "price_low", None)),
+        price_base=_price_or_none(getattr(methodology, "price_base", None)),
+        price_high=_price_or_none(getattr(methodology, "price_high", None)),
     )
 
 
@@ -274,9 +282,11 @@ def _build_sources(
     """Источники расчёта: SHA-256 и версии из каталога файлов.
 
     Для каждого AOI берутся граничные годы CCI (2019 и 2024), плюс строки
-    ``baseline.csv`` и ``parameters.csv``. При отсутствии каталога хеши
-    считаются по самим файлам методики, чтобы контракт (минимум один
-    источник) оставался выполнимым.
+    ``baseline.csv`` и ``parameters.csv``. Файлы методики попадают в
+    ``sources`` всегда: сначала используется запись каталога, а если её нет
+    (или хеш в ней некорректен) — SHA-256 считается по самому файлу. Это
+    сохраняет провенанс методики даже для каталога только с AOI-строками.
+    Записи дедуплицируются, чтобы один файл не задваивался.
     """
     try:
         catalog = _catalog_index(
@@ -299,14 +309,14 @@ def _build_sources(
         sha256: Any,
         when: Any,
         uri: Any = None,
-    ) -> None:
+    ) -> bool:
         digest = str(sha256 or "").lower()
         if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
-            return
+            return False
         entry_date = _parse_date(when, fallback_date)
         key = (name, str(version or ""), digest, entry_date)
         if key in seen:
-            return
+            return False
         seen.add(key)
         entries.append(
             SourceInfo(
@@ -317,6 +327,7 @@ def _build_sources(
                 uri=str(uri) if uri else None,
             )
         )
+        return True
 
     for aoi_id in sorted(set(aoi_ids)):
         for year in (CCI_FIRST_YEAR, CCI_LAST_YEAR):
@@ -331,26 +342,25 @@ def _build_sources(
                 row.get("retrieved_or_created_date"),
             )
 
-    for relative, name in (
-        (BASELINE_RELPATH, "Базовая линия методики (baseline.csv)"),
-        (PARAMS_RELPATH, "Параметры методики (parameters.csv)"),
+    # Файлы методики обязательны в провенансе, независимо от AOI-строк.
+    for relative, path, name in (
+        (BASELINE_RELPATH, baseline_path, "Базовая линия методики (baseline.csv)"),
+        (PARAMS_RELPATH, params_path, "Параметры методики (parameters.csv)"),
     ):
         row = catalog.get(relative)
-        if row is not None:
-            add(name, row.get("product_version"), row.get("sha256"),
-                row.get("retrieved_or_created_date"))
-
-    # Страховка: без каталога хешируем сами файлы методики.
-    if not entries:
-        for path, name in (
-            (params_path, "Параметры методики (parameters.csv)"),
-            (baseline_path, "Базовая линия методики (baseline.csv)"),
+        if row is not None and add(
+            name,
+            row.get("product_version"),
+            row.get("sha256"),
+            row.get("retrieved_or_created_date"),
         ):
-            try:
-                digest = sha256_file(path)
-            except OSError:
-                continue
-            add(name, "1.0", digest, fallback_date)
+            continue
+        try:
+            digest = sha256_file(path)
+        except OSError:
+            # Файл недоступен — пометить его в провенансе нечем.
+            continue
+        add(name, "1.0", digest, fallback_date)
 
     if not entries:
         # Контракт требует хотя бы один источник: оставляем явную пометку.
@@ -396,6 +406,8 @@ def _cached_changes(
             geometry,
             years=CHANGES_YEARS,
             data_dir=data_dir_key,
+            cf_agb=cf,
+            include_geometry=True,
         )
     )
 
@@ -474,15 +486,23 @@ _cached_uncertainty_range.cache_clear = _uncertainty_range_cached.cache_clear  #
 
 def _change_features(
     parts: Sequence[_PartData], data_dir: Path, cf: float
-) -> ChangesFeatureCollection:
-    """GeoJSON изменений: только свойства S8, без выдуманной геометрии.
+) -> tuple[ChangesFeatureCollection, list[str]]:
+    """GeoJSON изменений: свойства S8 и геометрия затронутых пикселей.
 
-    ``changes_features`` возвращает лишь ``properties`` (площадь события,
-    даты, ΔC). Реальной геометрии событий нет, поэтому у фич
-    ``geometry = None``, а площадь читается из ``properties.area_ha``:
-    подставлять сюда полигон всей части запроса нельзя.
+    ``changes_features`` возвращает GeoJSON Feature: ``properties`` (площадь
+    события, даты, ΔC) и ``geometry`` — полигон затронутых пикселей в
+    EPSG:4326 (или ``None``, если построить достоверную геометрию нельзя,
+    причина тогда в ``evidence``). Геометрию части запроса сюда не
+    подставляем: площадь события и его контур должны соответствовать друг
+    другу.
+
+    Ошибки анализа изменений не глотаются: они пишутся в лог и возвращаются
+    как причины для ``status_reason``. Сам расчёт единиц от вспомогательного
+    слоя не зависит — статус и ``Q`` здесь не меняются.
     """
     features: list[ChangeFeature] = []
+    reasons: list[str] = []
+    skipped_properties = 0
     for part in parts:
         if part.geometry.geom_type not in ("Polygon", "MultiPolygon"):
             continue
@@ -490,20 +510,45 @@ def _change_features(
             raw = _cached_changes(
                 part.aoi_id, part.geometry.wkb_hex, str(data_dir), float(cf)
             )
-        except Exception:  # изменения — вспомогательные данные, расчёт не рушим
+        except Exception as exc:  # изменения вспомогательные: расчёт не рушим
+            logger.warning(
+                "анализ изменений недоступен для AOI %s: %s", part.aoi_id, exc
+            )
+            reasons.append(f"анализ изменений недоступен: {exc}")
             continue
-        for properties in raw:
+        for feature in raw:
+            # Причина из источника может содержать абсолютные пути — в отчёт
+            # она попадает уже в коротком виде, полный текст остаётся в логе.
+            properties = dict(feature.get("properties") or {})
+            evidence = properties.get("evidence")
+            if isinstance(evidence, list):
+                properties["evidence"] = [
+                    _short_reason(str(item)) for item in evidence
+                ]
             try:
+                # Геометрия валидируется вместе со свойствами: некорректная
+                # геометрия одной фичи не должна ронять весь расчёт.
                 model = ChangeProperties.model_validate(properties)
-            except Exception:
-                continue
-            features.append(
-                ChangeFeature(
-                    geometry=None,
+                built = ChangeFeature(
+                    geometry=feature.get("geometry"),
                     properties=model,
                 )
-            )
-    return ChangesFeatureCollection(features=features)
+            except Exception as exc:
+                logger.warning(
+                    "свойства или геометрия изменения AOI %s не прошли "
+                    "валидацию: %s",
+                    part.aoi_id,
+                    exc,
+                )
+                skipped_properties += 1
+                continue
+            features.append(built)
+    if skipped_properties:
+        reasons.append(
+            "анализ изменений: пропущено событий с некорректными свойствами "
+            f"или геометрией: {skipped_properties}"
+        )
+    return ChangesFeatureCollection(features=features), reasons
 
 
 # --------------------------------------------------------------------------
@@ -566,6 +611,8 @@ def _collect_part(
         last = part.series[CCI_LAST_YEAR].carbon_tc_ha
         part.growth = (last - first) / (CCI_LAST_YEAR - CCI_FIRST_YEAR)
     except (StockError, OSError, rasterio.errors.RasterioError) as exc:
+        # Полный текст (с путями) — в лог; в отчёт причина попадает сокращённой.
+        logger.warning("%s: нет данных ESA CCI Biomass: %s", aoi_id, exc)
         part.errors.append(f"{aoi_id}: нет данных ESA CCI Biomass ({exc})")
 
     try:
@@ -575,6 +622,7 @@ def _collect_part(
             params,
         )
     except BaselineError as exc:
+        logger.warning("%s: базовая линия недоступна: %s", aoi_id, exc)
         part.errors.append(f"{aoi_id}: {exc}")
 
     if part.has_observations:
@@ -604,6 +652,21 @@ def _stocks_mapping(
         part.aoi_id: [part.series[year] for year in sorted(part.series)]
         for part in parts
     }
+
+
+def _suitable_area(parts: Sequence[_PartData], year: int) -> float | None:
+    """Площадь с пригодными данными CCI за год (сумма по частям).
+
+    Берётся ``YearlyStock.area_ha`` — площадь пикселей с данными внутри
+    пересечения запроса и AOI. Если данных за год нет ни у одной части,
+    возвращается ``None``: ноль был бы выдачей отсутствия за измерение.
+    """
+    areas = [
+        part.series[year].area_ha for part in parts if year in part.series
+    ]
+    if not areas:
+        return None
+    return float(sum(areas))
 
 
 def _build_stock(stocks: Mapping[str, Sequence[YearlyStock]] | None) -> StockInfo:
@@ -754,19 +817,108 @@ def _build_uncertainty(
     )
 
 
+def _methodology_info(methodology: Any = None) -> MethodologyInfo:
+    """Тексты методики под контракт 1.2 с фактическими CF и годами.
+
+    ``parameters.csv`` может задавать другой CF_AGB или годы горизонта, чем
+    значения по умолчанию; тексты не должны закреплять «CF = 0,47» жёстко.
+    """
+    return MethodologyInfo(
+        **methodology_info(
+            cf_agb=getattr(methodology, "cf_agb", None),
+            history_start_year=getattr(methodology, "history_start_year", None),
+            history_end_year=getattr(methodology, "history_end_year", None),
+            scenario_end_year=getattr(methodology, "scenario_end_year", None),
+        )
+    )
+
+
+def _price_or_none(value: Any) -> float | None:
+    """Цена из параметров методики; нечисловая или отрицательная — ``None``."""
+    if value is None:
+        return None
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(price) or price < 0:
+        return None
+    return price
+
+
+# Абсолютные пути в текстах исключений: в отчёт попадает только имя файла.
+_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s;,'\"()]+")
+_POSIX_PATH_RE = re.compile(r"(?<![:/\w])/(?:[^\s;,'\"()]+/)+[^\s;,'\"()]+")
+
+
+def _short_reason(text: str) -> str:
+    """Убирает абсолютные пути из причины, оставляя имя файла.
+
+    Полный текст исключения пишется в лог; в отчёте путь раскрывать незачем
+    и небезопасно, поэтому от него остаётся только ``basename``.
+    """
+    def _basename(match: re.Match[str]) -> str:
+        value = match.group(0).rstrip(".,:;")
+        try:
+            name = Path(value).name
+        except (OSError, ValueError):
+            return value
+        return name or value
+
+    shortened = _WINDOWS_PATH_RE.sub(_basename, text)
+    return _POSIX_PATH_RE.sub(_basename, shortened)
+
+
+def _units_metrics(
+    e_proj: float | None,
+    area_ha: float,
+    dt: int,
+    params: Params,
+) -> dict[str, float | None]:
+    """Технические величины из ``E_proj``, не зависящие от неопределённости.
+
+    ``e_t_co2e_ha_yr``, ``delta_c_tc_total`` и ``delta_c_tc_ha`` выводятся
+    только из ``E_proj``/``A``/``dt``; недоступность сценарного диапазона их
+    не обнуляет. При неположительных ``A``/``dt`` удельные величины — ``None``.
+    """
+    if e_proj is None:
+        return {}
+    positive_area = area_ha > 0
+    positive_dt = dt > 0
+    e_per_ha_year = (
+        e_proj / (area_ha * dt) if positive_area and positive_dt else None
+    )
+    delta_total = -e_proj / params.c_to_co2
+    delta_ha = delta_total / area_ha if positive_area else None
+    return {
+        "e_t_co2e_ha_yr": e_per_ha_year,
+        "delta_c_tc_total": delta_total,
+        "delta_c_tc_ha": delta_ha,
+    }
+
+
 def _units_info(
     *,
     area_ha: float,
     dt: int,
     e_base: float | None,
     e_proj: float | None,
-    uncertainty: UncertaintyInfo,
     params: Params,
+    methodology: Any,
+    uncertainty: UncertaintyInfo | None = None,
 ) -> tuple[UnitsInfo, Result]:
-    """Единицы ``Q`` по ``calc_units``; при неполных данных — нули."""
-    if e_base is None or e_proj is None:
-        result = Result(0, note="нет обязательных данных для расчёта единиц")
-        return UnitsInfo(potential_units=0), result
+    """Единицы ``Q`` по ``calc_units`` и технические величины контракта 1.2.
+
+    Все новые поля выводятся из уже посчитанных величин, формулы не меняются.
+    ``R/H/H_R/UNC/V`` требуют диапазона ``[L, U]``: без него единицы нулевые.
+    Метрики ``E_proj/A/dt`` считаются независимо и остаются заполненными.
+    """
+    metrics = _units_metrics(e_proj, area_ha, dt, params)
+    if e_base is None or e_proj is None or uncertainty is None:
+        note = "нет обязательных данных для расчёта единиц"
+        if e_base is not None and e_proj is not None and uncertainty is None:
+            note = "недоступна сценарная неопределённость: единицы не рассчитываются"
+        return UnitsInfo(potential_units=0, **metrics), Result(0, note=note)
 
     result = calc_units(
         area_ha,
@@ -778,10 +930,23 @@ def _units_info(
         uncertainty.upper,
         params,
     )
+
+    def cost(price: float | None) -> float | None:
+        # При Q = 0 стоимость равна 0.0; без цены сценария — None.
+        return None if price is None else float(result.Q) * price
+
     units = UnitsInfo(
         potential_units=int(result.Q),
         buffer_t_co2e=result.B if result.R_adj is not None else None,
         r_adj_t_co2e=result.R_adj,
+        r_t_co2e=result.R,
+        h_t_co2e=result.H,
+        h_over_r=result.HR,
+        unc_share=result.UNC,
+        v_low_rub=cost(_price_or_none(getattr(methodology, "price_low", None))),
+        v_base_rub=cost(_price_or_none(getattr(methodology, "price_base", None))),
+        v_high_rub=cost(_price_or_none(getattr(methodology, "price_high", None))),
+        **metrics,
     )
     return units, result
 
@@ -812,7 +977,8 @@ def _failed_report(
     return Report(
         calc_id=uuid4(),
         status=ReportStatus.FAILED,
-        status_reason=reason,
+        # Пути из исключений остаются в логе, в отчёт идёт короткая причина.
+        status_reason=_short_reason(reason),
         input=InputInfo(
             aoi_ids=aoi_ids,
             # area_ha по контракту > 0; 1.0 — явная заглушка «площадь неизвестна».
@@ -840,6 +1006,9 @@ def _failed_report(
         dates=_dates_info(methodology, computed_at, request.year_end),
         params=_params_info(methodology, params),
         schema_version=SCHEMA_VERSION,
+        # Предупреждение по площади не зависит от статуса расчёта.
+        warnings=area_warnings(area_ha),
+        methodology=_methodology_info(methodology),
     )
 
 
@@ -885,6 +1054,7 @@ def calculate(
         query = load_polygon(request.geometry.model_dump())
         query_area = polygon_area_ha(query)
     except Exception as exc:  # некорректная геометрия не должна ломать API
+        logger.warning("некорректная геометрия запроса: %s", exc)
         sources = _build_sources(
             requested_aoi_ids,
             data_dir=base,
@@ -906,6 +1076,7 @@ def calculate(
     try:
         aoi_geometries = _load_aoi_geometries(base, areas_path)
     except Exception as exc:
+        logger.warning("не удалось прочитать полигоны AOI: %s", exc)
         sources = _build_sources(
             requested_aoi_ids,
             data_dir=base,
@@ -972,6 +1143,7 @@ def calculate(
     try:
         table = load_baseline_table(str(baseline_file))
     except (OSError, BaselineError, ValueError) as exc:
+        logger.warning("не удалось прочитать таблицу базовой линии: %s", exc)
         return _failed_report(
             request,
             reason=f"не удалось прочитать таблицу базовой линии: {exc}",
@@ -1005,7 +1177,10 @@ def calculate(
     for part in parts:
         reasons.extend(part.errors)
     forecast = request.year_end > CCI_LAST_YEAR
-    period_ok = request.year_end > request.year_start
+    dt = request.year_end - request.year_start
+    # Защитная проверка длительности: запрос уже валидирован строго
+    # (year_end > year_start), но прямой вызов calculate не должен падать 500.
+    period_ok = dt > 0
     if forecast:
         reasons.insert(0, FORECAST_REASON)
     if not period_ok:
@@ -1013,6 +1188,13 @@ def calculate(
             f"нулевая длительность периода ({request.year_start}–{request.year_end}): "
             "единицы не рассчитываются"
         )
+
+    # Изменения покрова — вспомогательный слой: их сбой не меняет Q/статус,
+    # но причина должна быть видна в отчёте (и в логе), а не теряться молча.
+    changes, changes_reasons = _change_features(
+        parts, base, float(params.cf_agb)
+    )
+    reasons.extend(changes_reasons)
 
     base_ok = all(part.e_base is not None for part in parts)
     proj_ok = all(part.e_proj is not None for part in parts)
@@ -1047,6 +1229,16 @@ def calculate(
         status_reason = (
             "parameters.csv недоступен: используются значения параметров "
             "по умолчанию"
+        )
+
+    # Недоступность изменений не понижает статус: контракт разрешает
+    # ``status_reason`` при ``ok``, поэтому причина просто добавляется.
+    # При ``partial``/``failed`` она уже вошла в ``reasons`` выше.
+    if changes_reasons and status is ReportStatus.OK:
+        status_reason = "; ".join(
+            dict.fromkeys(
+                item for item in (status_reason, *changes_reasons) if item
+            )
         )
 
     total_area = sum(part.area_ha for part in parts)
@@ -1088,18 +1280,17 @@ def calculate(
     units_computable = (
         base_ok and proj_ok and stock_ok and period_ok and uncertainty_ok
     )
-    if uncertainty_ok:
-        units, units_result = _units_info(
-            area_ha=total_area,
-            dt=request.year_end - request.year_start,
-            e_base=e_base_total,
-            e_proj=e_proj_total,
-            uncertainty=uncertainty,
-            params=params,
-        )
-    else:
-        units_result = Result(0)
-        units = UnitsInfo(potential_units=0)
+    # Метрики E_proj/A/dt считаются и без сценарного диапазона; R/H/UNC/V
+    # в этом случае остаются None, а единицы — нулевыми.
+    units, units_result = _units_info(
+        area_ha=total_area,
+        dt=dt,
+        e_base=e_base_total,
+        e_proj=e_proj_total,
+        uncertainty=uncertainty if uncertainty_ok else None,
+        params=params,
+        methodology=methodology,
+    )
 
     # Причина отказа в единицах (R ≤ 0 / H/R ≥ 1 / H < 0) не теряется и при «ok».
     if (
@@ -1116,14 +1307,28 @@ def calculate(
         status_reason = "расчёт неполон: нет обязательных данных"
 
     stock = _build_stock(stocks)
+    # Площадь входа: сумма пересечений с AOI, иначе площадь полигона запроса.
+    input_area = total_area if total_area > 0 else query_area
+    suitable_area = _suitable_area(parts, CCI_LAST_YEAR)
+    if suitable_area is not None:
+        stock.suitable_area_ha = suitable_area
+        if input_area > 0:
+            # Доля пригодных данных не может выйти за 0..1 (пиксельная площадь
+            # CCI слегка отличается от площади пересечения полигонов).
+            stock.suitable_data_share = min(1.0, max(0.0, suitable_area / input_area))
     yearly = _build_yearly(
         parts,
         stocks,
         request.year_end,
         params,
-        extend=units_computable and forecast,
+        # Наблюдённые точки 2019–2024 реальны и не зависят от Q/uncertainty:
+        # при прогнозе ряд продлевается, даже если единицы не посчитались.
+        extend=forecast,
     )
-    changes = _change_features(parts, base, float(params.cf_agb))
+
+    # Пути из исключений остаются в логе; в отчёт идёт короткая причина.
+    if status_reason:
+        status_reason = _short_reason(status_reason)
 
     return Report(
         calc_id=calc_id or uuid4(),
@@ -1132,7 +1337,7 @@ def calculate(
         input=InputInfo(
             aoi_ids=requested_aoi_ids
             or sorted({part.aoi_id for part in parts}),
-            area_ha=total_area if total_area > 0 else query_area,
+            area_ha=input_area,
             year_start=request.year_start,
             year_end=request.year_end,
             geometry=request.geometry,
@@ -1146,6 +1351,8 @@ def calculate(
         dates=_dates_info(methodology, when, request.year_end),
         params=_params_info(methodology, params),
         schema_version=SCHEMA_VERSION,
+        warnings=area_warnings(input_area),
+        methodology=_methodology_info(methodology),
     )
 
 

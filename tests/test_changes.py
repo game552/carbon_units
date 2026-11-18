@@ -16,19 +16,21 @@ import numpy as np
 import pytest
 import rasterio
 from rasterio.transform import from_origin
-from shapely.geometry import Polygon, box, mapping
+from shapely.geometry import Polygon, box
 from shapely.geometry.base import BaseGeometry
 
 from app.api.schemas.report import (
     CauseStatus,
     ChangeFeature,
     ChangeProperties,
-    GeoJsonGeometry,
 )
 from app.core.changes import (
     BLOCKED_SCENE_DATES,
+    GEOMETRY_AREA_TOLERANCE,
+    MAX_GEOMETRY_PIXELS,
     SOURCE_OVERLAP_WARNING,
     _center_pixel_areas,
+    _mask_geometry,
     _modis_qa_valid,
     _normalize_shares,
     gfc_loss,
@@ -36,7 +38,7 @@ from app.core.changes import (
     sentinel2_dnbr,
     changes_features,
 )
-from app.core.geometry import load_polygon, pixel_areas_ha
+from app.core.geometry import load_polygon, pixel_areas_ha, polygon_area_ha
 
 AOIS = ("RU_TVER_01", "RU_VOLOGDA_02", "RU_MORDOVIA_03", "RU_MORDOVIA_04")
 
@@ -80,6 +82,16 @@ def sentinel_mordovia(aoi_polygons) -> object:
 def features_mordovia(aoi_polygons) -> list[dict]:
     """GeoJSON-фичи изменений Мордовии-03."""
     return changes_features("RU_MORDOVIA_03", aoi_polygons["RU_MORDOVIA_03"])
+
+
+@pytest.fixture(scope="session")
+def features_mordovia_with_geometry(aoi_polygons) -> list[dict]:
+    """Фичи Мордовии-03 с геометрией затронутых пикселей."""
+    return changes_features(
+        "RU_MORDOVIA_03",
+        aoi_polygons["RU_MORDOVIA_03"],
+        include_geometry=True,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -462,26 +474,26 @@ def test_modis_grid_mismatch_returns_status(tmp_path: Path) -> None:
 
 
 @pytest.mark.requires_data
-def test_features_match_report_contract(features_mordovia, aoi_polygons) -> None:
-    """Каждая фича валидируется моделями контракта S1 без лишних полей."""
+def test_features_match_report_contract(features_mordovia) -> None:
+    """Каждая фича — GeoJSON Feature, properties валидируются контрактом S1."""
     assert features_mordovia, "для Мордовии-03 ожидались изменения"
 
     allowed = set(ChangeProperties.model_fields)
-    geometry_mapping = mapping(aoi_polygons["RU_MORDOVIA_03"])
 
-    for properties in features_mordovia:
+    for feature in features_mordovia:
+        assert feature["type"] == "Feature"
+        # Геометрия не запрошена — фича остаётся без неё (контракт optional).
+        assert feature["geometry"] is None
+        properties = feature["properties"]
         assert set(properties) == allowed
         validated = ChangeProperties(**properties)
-        ChangeFeature(
-            geometry=GeoJsonGeometry(**geometry_mapping),
-            properties=validated,
-        )
+        ChangeFeature(geometry=None, properties=validated)
         assert validated.area_ha > 0
         assert validated.date_max >= validated.date_min
         assert 0.0 <= validated.share_of_total <= 1.0
         assert validated.delta_c_tc <= 0.0
 
-    total_share = sum(item["share_of_total"] for item in features_mordovia)
+    total_share = sum(item["properties"]["share_of_total"] for item in features_mordovia)
     assert total_share == pytest.approx(1.0, abs=1e-9)
 
 
@@ -491,11 +503,12 @@ def test_features_confirm_fire_cause(features_mordovia) -> None:
     confirmed = [
         item
         for item in features_mordovia
-        if item["cause_status"] == CauseStatus.CONFIRMED.value
+        if item["properties"]["cause_status"] == CauseStatus.CONFIRMED.value
     ]
     assert confirmed, "ожидалось прямое подтверждение причины пожаром"
     assert any(
-        "MODIS MCD64A1" in " ".join(item["evidence"]) for item in confirmed
+        "MODIS MCD64A1" in " ".join(item["properties"]["evidence"])
+        for item in confirmed
     )
 
 
@@ -508,7 +521,7 @@ def test_features_without_confirmation_are_not_established(aoi_polygons) -> None
 
     assert features, "у Вологды есть потери GFC и изменения dNBR"
     assert all(
-        item["cause_status"] == CauseStatus.NOT_ESTABLISHED.value
+        item["properties"]["cause_status"] == CauseStatus.NOT_ESTABLISHED.value
         for item in features
     )
 
@@ -544,6 +557,101 @@ def test_normalize_shares_never_exceed_one() -> None:
 @pytest.mark.requires_data
 def test_features_warn_about_source_overlap(features_mordovia) -> None:
     """В evidence каждой фичи есть предупреждение о перекрытии и share ≤ 1."""
-    assert sum(item["share_of_total"] for item in features_mordovia) <= 1.0 + 1e-12
+    total_share = sum(
+        item["properties"]["share_of_total"] for item in features_mordovia
+    )
+    assert total_share <= 1.0 + 1e-12
     for item in features_mordovia:
-        assert SOURCE_OVERLAP_WARNING in item["evidence"]
+        assert SOURCE_OVERLAP_WARNING in item["properties"]["evidence"]
+
+
+# --------------------------------------------------------------------------
+# CF_AGB и геометрия фич
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.requires_data
+def test_cf_agb_scales_delta_c_proportionally(aoi_polygons) -> None:
+    """Удвоение CF_AGB удваивает |delta_c_tc|: ΔC пропорционален коэффициенту."""
+    polygon = aoi_polygons["RU_TVER_01"]
+    base = changes_features("RU_TVER_01", polygon, cf_agb=0.47)
+    doubled = changes_features("RU_TVER_01", polygon, cf_agb=0.94)
+
+    assert base and len(base) == len(doubled)
+    for low, high in zip(base, doubled):
+        assert low["properties"]["delta_c_tc"] < 0.0
+        assert high["properties"]["delta_c_tc"] == pytest.approx(
+            2.0 * low["properties"]["delta_c_tc"]
+        )
+        # В evidence указан фактически применённый коэффициент.
+        assert any(
+            "CF_AGB=0.94" in line for line in high["properties"]["evidence"]
+        )
+
+
+@pytest.mark.requires_data
+def test_features_geometry_matches_area(features_mordovia_with_geometry) -> None:
+    """Геометрия фичи — полигон пикселей, её площадь равна ``area_ha``."""
+    assert features_mordovia_with_geometry, "ожидались изменения с геометрией"
+
+    for feature in features_mordovia_with_geometry:
+        geometry = feature["geometry"]
+        assert geometry is not None, feature["properties"]["evidence"]
+        assert geometry["type"] in ("Polygon", "MultiPolygon")
+
+        area_ha = feature["properties"]["area_ha"]
+        geometry_area_ha = polygon_area_ha(load_polygon(geometry))
+        relative = abs(geometry_area_ha - area_ha) / area_ha
+        assert relative <= GEOMETRY_AREA_TOLERANCE
+
+
+@pytest.mark.requires_data
+def test_features_geometry_lies_inside_aoi(
+    features_mordovia_with_geometry, aoi_polygons
+) -> None:
+    """Геометрия события не выходит за полигон запроса."""
+    aoi = aoi_polygons["RU_MORDOVIA_03"]
+    for feature in features_mordovia_with_geometry:
+        geometry = load_polygon(feature["geometry"])
+        outside = geometry.difference(aoi)
+        assert outside.is_empty or polygon_area_ha(outside) < 1e-6
+
+
+def test_mask_geometry_skips_too_many_pixels() -> None:
+    """Больше ``MAX_GEOMETRY_PIXELS`` пикселей — геометрия не строится."""
+    mask = np.ones((MAX_GEOMETRY_PIXELS // 200 + 1, 200), dtype=bool)
+    transform = from_origin(0.0, 1.0, 0.001, 0.001)
+
+    geometry, reason = _mask_geometry(
+        [(mask, transform, "EPSG:4326")], box(0.0, 0.0, 1.0, 1.0), 100.0
+    )
+
+    assert geometry is None
+    assert str(MAX_GEOMETRY_PIXELS) in reason
+
+
+def test_mask_geometry_requires_crs() -> None:
+    """Без CRS растра геометрия не выдумывается — причина отказа."""
+    mask = np.ones((2, 2), dtype=bool)
+    transform = from_origin(0.0, 1.0, 0.001, 0.001)
+
+    geometry, reason = _mask_geometry(
+        [(mask, transform, None)], box(0.0, 0.0, 1.0, 1.0), 1.0
+    )
+
+    assert geometry is None
+    assert "CRS" in reason
+
+
+def test_mask_geometry_rejects_area_mismatch() -> None:
+    """Площадь геометрии сверяется с ``area_ha``; выдумывать масштаб нельзя."""
+    mask = np.zeros((2, 2), dtype=bool)
+    mask[0, 0] = True
+    transform = from_origin(0.0, 1.0, 0.001, 0.001)
+
+    geometry, reason = _mask_geometry(
+        [(mask, transform, "EPSG:4326")], box(0.0, 0.0, 1.0, 1.0), 100.0
+    )
+
+    assert geometry is None
+    assert "расходится" in reason

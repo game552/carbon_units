@@ -1,6 +1,10 @@
-# Docker Compose для локального запуска и деплоя API.
+# Docker Compose для локального запуска и деплоя: API + собранный фронтенд.
 # Данные app/data монтируются только для чтения; том var_data предназначен
 # для записи SQLite-БД и переживает пересоздание контейнера.
+#
+# Порты и адрес биндинга вынесены в переменные окружения (см. `.env.example`).
+# По умолчанию сервисы слушают только loopback: наружу без reverse-proxy с TLS
+# их не публикуйте. Для VDS задайте BIND_ADDR=0.0.0.0 в `.env`.
 
 services:
   api:
@@ -8,7 +12,8 @@ services:
       context: .
     image: carbon-units-api:0.1.0
     ports:
-      - "8000:8000"
+      # Биндинг и порт на хосте настраиваются через env, по умолчанию 127.0.0.1:8000.
+      - "${BIND_ADDR:-127.0.0.1}:${API_PORT:-8000}:8000"
     environment:
       DATABASE_URL: "sqlite:////app/var/app.db"
     volumes:
@@ -28,7 +33,46 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
+    # Даём uvicorn время завершить активные запросы (расчёт может идти долго).
+    stop_grace_period: 20s
     restart: unless-stopped
+    # Ротация логов на уровне драйвера: без неё json-file растёт без предела.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  web:
+    build:
+      # Свой контекст: внутрь попадает только каталог web (см. web/.dockerignore).
+      context: ./web
+    image: carbon-units-web:0.1.0
+    ports:
+      # Наружу — только через этот порт; внутри контейнера nginx слушает 80.
+      - "${BIND_ADDR:-127.0.0.1}:${WEB_PORT:-8080}:80"
+    depends_on:
+      api:
+        # nginx проксирует /api на api:8000 — ждём готовности API,
+        # иначе первые запросы получат 502.
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget -q -O /dev/null http://127.0.0.1/healthz || exit 1"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    # Ротация логов на уровне драйвера: без неё json-file растёт без предела.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   var_data:

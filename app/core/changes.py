@@ -61,10 +61,28 @@ Sentinel-2 (L2A, ``*_reflectance.tif`` + ``*_SCL.tif``)
 моделируется (нет данных о степени повреждения для GFC/MODIS). Если CCI
 за нужный год нет, ``delta_c_tc`` остаётся числовым (0.0), а причина
 указывается в ``evidence``.
+
+CF_AGB — параметр методики: его можно передать явно в каждую функцию
+(``cf_agb=...``). Без аргумента берётся значение из ``Params`` по
+умолчанию (``CF_AGB``), поэтому поведение по умолчанию не меняется.
+
+Геометрия фич
+-------------
+``include_geometry=True`` добавляет к каждой фиче GeoJSON-полигон
+затронутых пикселей: те же пиксели, что и в счётчиках (GFC — коды
+lossyear 20..24; MODIS — валидные по QA с датой горения; Sentinel-2 —
+dNBR ≥ порога в маске SCL). Пиксельные четырёхугольники объединяются
+(``union_all``) в CRS растра, результат перепроецируется в EPSG:4326 и
+пересекается с полигоном запроса. Площадь геометрии сверяется с
+``area_ha`` в равновеликой проекции; при расхождении больше
+``GEOMETRY_AREA_TOLERANCE``, при числе пикселей больше
+``MAX_GEOMETRY_PIXELS`` или при сбое объединения геометрия не выдумывается
+(``None`` + причина в ``evidence``).
 """
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field, fields
 from datetime import date, datetime, timedelta
@@ -79,7 +97,12 @@ from pyproj import CRS, Transformer
 from shapely.geometry import box
 from shapely.geometry.base import BaseGeometry
 
-from app.core.geometry import load_polygon, pixel_areas_ha, validate_aoi_id
+from app.core.geometry import (
+    load_polygon,
+    pixel_areas_ha,
+    polygon_area_ha,
+    validate_aoi_id,
+)
 from scripts.carbon_units import Params, c_from_biomass
 
 # Каталог данных по умолчанию: app/core/changes.py -> app/data.
@@ -115,6 +138,15 @@ DNBR_AFFECTED_THRESHOLD = 0.1
 
 # Доля углерода в сухой биомассе — из методики (Params.cf_agb).
 CF_AGB = Params().cf_agb
+
+# Предел числа пикселей, для которых ещё строим геометрию события: объединение
+# сотен тысяч четырёхугольников слишком дорого, а такая фича почти наверняка
+# покрывает весь AOI и на карте бесполезна.
+MAX_GEOMETRY_PIXELS = 50_000
+
+# Допустимое относительное расхождение площади геометрии и ``area_ha``
+# (площадь считается в равновеликой проекции, геометрия — после EPSG:4326).
+GEOMETRY_AREA_TOLERANCE = 1e-3
 
 # Биты валидности в QA MODIS: проектное правило по постановке (биты 0 и 1).
 # Валиден пиксель, у которого оба младших бита установлены:
@@ -161,6 +193,17 @@ class GfcLoss:
     centers_crs: str | None = field(
         default=None, repr=False, metadata={"internal": True}
     )
+    # Применённый коэффициент CF_AGB: с ним считаются ΔC по фиче.
+    cf_agb: float = field(
+        default=CF_AGB, repr=False, metadata={"internal": True}
+    )
+    # GeoJSON-полигон затронутых пикселей (EPSG:4326) и причина отказа.
+    geometry: dict[str, Any] | None = field(
+        default=None, repr=False, metadata={"internal": True}
+    )
+    geometry_reason: str | None = field(
+        default=None, repr=False, metadata={"internal": True}
+    )
     reason: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
@@ -190,6 +233,17 @@ class ModisBurn:
         default_factory=tuple, repr=False, metadata={"internal": True}
     )
     centers_crs: str | None = field(
+        default=None, repr=False, metadata={"internal": True}
+    )
+    # Применённый коэффициент CF_AGB: с ним считаются ΔC по фиче.
+    cf_agb: float = field(
+        default=CF_AGB, repr=False, metadata={"internal": True}
+    )
+    # GeoJSON-полигон выгоревших пикселей (EPSG:4326) и причина отказа.
+    geometry: dict[str, Any] | None = field(
+        default=None, repr=False, metadata={"internal": True}
+    )
+    geometry_reason: str | None = field(
         default=None, repr=False, metadata={"internal": True}
     )
     reason: str | None = None
@@ -228,6 +282,17 @@ class Sentinel2Dnbr:
         default_factory=tuple, repr=False, metadata={"internal": True}
     )
     centers_crs: str | None = field(
+        default=None, repr=False, metadata={"internal": True}
+    )
+    # Применённый коэффициент CF_AGB: с ним считаются ΔC по фиче.
+    cf_agb: float = field(
+        default=CF_AGB, repr=False, metadata={"internal": True}
+    )
+    # GeoJSON-полигон затронутых пикселей (EPSG:4326) и причина отказа.
+    geometry: dict[str, Any] | None = field(
+        default=None, repr=False, metadata={"internal": True}
+    )
+    geometry_reason: str | None = field(
         default=None, repr=False, metadata={"internal": True}
     )
     reason: str | None = None
@@ -320,6 +385,20 @@ def _center_pixel_areas(
     return np.where(inside, areas, 0.0), inside
 
 
+def _resolve_cf_agb(cf_agb: float | None) -> float:
+    """CF_AGB из аргумента или значение методики по умолчанию.
+
+    Коэффициент должен быть положительным конечным числом: иначе ΔC теряет
+    смысл, поэтому явно заданное некорректное значение — ``ValueError``.
+    """
+    value = CF_AGB if cf_agb is None else float(cf_agb)
+    if not np.isfinite(value) or value <= 0.0:
+        raise ValueError(
+            f"CF_AGB должен быть положительным числом, получено {cf_agb!r}"
+        )
+    return value
+
+
 def _band_index_by_name(src: rasterio.DatasetReader, name: str) -> int | None:
     """Номер полосы по описанию или по имени исходного растра в тегах."""
     for index, description in enumerate(src.descriptions, start=1):
@@ -374,11 +453,13 @@ def _mean_agb_c(
     centers: Sequence[tuple[float, float]],
     centers_crs: str | None,
     cci_path: Path | None,
+    cf_agb: float,
 ) -> tuple[float | None, float | None, str | None]:
     """Средний AGB (т/га) и углерод (т C/га) в точках центров пикселей.
 
     Возвращает ``(mean_agb, mean_c, cci_year)``. ``None`` в первых двух
-    полях означает, что данных CCI нет.
+    полях означает, что данных CCI нет. ``cf_agb`` — доля углерода в сухой
+    биомассе, с ней AGB переводится в углерод.
     """
     if cci_path is None or not centers or centers_crs is None:
         return None, None, None
@@ -400,7 +481,112 @@ def _mean_agb_c(
         return None, None, None
 
     mean_agb = float(values.mean())
-    return mean_agb, c_from_biomass(mean_agb, CF_AGB), str(cci_path.stem)
+    return mean_agb, c_from_biomass(mean_agb, cf_agb), str(cci_path.stem)
+
+
+# --------------------------------------------------------------------------
+# Геометрия затронутых пикселей
+# --------------------------------------------------------------------------
+
+
+def _pixel_quadrilaterals(
+    mask: np.ndarray, transform: rasterio.Affine
+) -> shapely.Geometry:
+    """Четырёхугольники пикселей маски в CRS растра."""
+    rows, cols = np.nonzero(mask)
+    # Четыре угла пикселя: (0,0), (1,0), (1,1), (0,1) в порядке обхода.
+    corner_offsets = ((0, 0), (1, 0), (1, 1), (0, 1))
+    xs = np.empty((len(corner_offsets), rows.size))
+    ys = np.empty_like(xs)
+    for index, (dcol, drow) in enumerate(corner_offsets):
+        col = cols + dcol
+        row = rows + drow
+        xs[index] = transform.c + transform.a * col + transform.b * row
+        ys[index] = transform.f + transform.d * col + transform.e * row
+
+    # (4, N, 2) → (N, 4, 2): по одной замкнутой четвёрке на пиксель.
+    coords = np.stack([xs, ys], axis=-1).transpose(1, 0, 2)
+    return shapely.polygons(coords)
+
+
+def _polygonal_only(geometry: BaseGeometry) -> BaseGeometry | None:
+    """Оставляет от геометрии только полигональные части (или ``None``)."""
+    if geometry.is_empty:
+        return None
+    if geometry.geom_type in ("Polygon", "MultiPolygon"):
+        return geometry
+    if geometry.geom_type == "GeometryCollection":
+        parts = [
+            part
+            for part in shapely.get_parts(geometry)
+            if part.geom_type in ("Polygon", "MultiPolygon")
+            and not part.is_empty
+        ]
+        if not parts:
+            return None
+        merged = shapely.union_all(parts)
+        return merged if not merged.is_empty else None
+    return None
+
+
+def _mask_geometry(
+    pieces: Sequence[tuple[np.ndarray, Any, Any]],
+    query_polygon: BaseGeometry,
+    expected_area_ha: float,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """GeoJSON-полигон затронутых пикселей (EPSG:4326) и причина отказа.
+
+    ``pieces`` — список ``(маска, transform, crs)``: у MODIS тайлов может
+    быть несколько. Пиксельные четырёхугольники объединяются в CRS растра,
+    объединение перепроецируется в EPSG:4326 и пересекается с полигоном
+    запроса. Геометрия не выдумывается: при превышении
+    ``MAX_GEOMETRY_PIXELS``, отсутствии CRS/transform, сбое объединения или
+    расхождении площади с ``expected_area_ha`` больше допуска возвращается
+    ``None`` и причина отказа.
+    """
+    total = sum(int(np.count_nonzero(mask)) for mask, _, _ in pieces)
+    if total == 0:
+        return None, "нет затронутых пикселей: геометрия не строится"
+    if total > MAX_GEOMETRY_PIXELS:
+        return None, (
+            f"затронутых пикселей {total} > {MAX_GEOMETRY_PIXELS}: "
+            "геометрия не строится"
+        )
+    if any(transform is None or crs is None for _, transform, crs in pieces):
+        return None, "нет CRS или transform растра: геометрия не строится"
+
+    try:
+        merged_parts: list[BaseGeometry] = []
+        for mask, transform, crs in pieces:
+            if not np.any(mask):
+                continue
+            union = shapely.union_all(_pixel_quadrilaterals(mask, transform))
+            if union.is_empty:
+                continue
+            merged_parts.append(_project_polygon(union, "EPSG:4326", source_crs=crs))
+        if not merged_parts:
+            return None, "объединение пикселей пусто: геометрия не строится"
+        merged = _polygonal_only(shapely.union_all(merged_parts))
+        if merged is None:
+            return None, "объединение пикселей не дало полигон: геометрия не строится"
+        clipped = _polygonal_only(shapely.intersection(merged, query_polygon))
+    except Exception as exc:  # объединение/перепроецирование не должно ронять расчёт
+        return None, f"объединение пикселей не удалось: {exc}"
+
+    if clipped is None:
+        return None, "геометрия пикселей не пересекает полигон запроса"
+
+    area_ha = polygon_area_ha(clipped)
+    if expected_area_ha > 0.0:
+        relative = abs(area_ha - expected_area_ha) / expected_area_ha
+        if relative > GEOMETRY_AREA_TOLERANCE:
+            return None, (
+                f"площадь геометрии {area_ha:.4f} га расходится с area_ha "
+                f"{expected_area_ha:.4f} га (относительное {relative:.2e} > "
+                f"{GEOMETRY_AREA_TOLERANCE:g})"
+            )
+
+    return json.loads(shapely.to_geojson(clipped)), None
 
 
 # --------------------------------------------------------------------------
@@ -414,6 +600,8 @@ def gfc_loss(
     years: tuple[int, int] = DEFAULT_GFC_YEARS,
     *,
     data_dir: str | Path | None = None,
+    cf_agb: float | None = None,
+    include_geometry: bool = False,
 ) -> GfcLoss:
     """Потери покрова GFC по полигону: пиксели, площадь, разбивка по годам.
 
@@ -422,13 +610,20 @@ def gfc_loss(
     внутри полигона, а ``loss_area_ha`` — пересечение этих же пикселей с
     полигоном (на краю меньше ``N · S_px``). При отсутствии растра или
     пересечения возвращается понятный ``status`` без исключения.
+
+    ``cf_agb`` — CF_AGB для оценки ΔC по этим пикселям (без аргумента —
+    значение методики). ``include_geometry`` добавляет GeoJSON-полигон
+    затронутых пикселей в EPSG:4326 (см. ``_mask_geometry``).
     """
     start_year, end_year = int(years[0]), int(years[1])
     if end_year < start_year:
         raise ValueError("end_year не может быть меньше start_year")
     aoi_id = validate_aoi_id(aoi_id)
+    cf_agb = _resolve_cf_agb(cf_agb)
 
-    result = GfcLoss(aoi_id=aoi_id, years=(start_year, end_year), status="ok")
+    result = GfcLoss(
+        aoi_id=aoi_id, years=(start_year, end_year), status="ok", cf_agb=cf_agb
+    )
     geometry = load_polygon(polygon)
     raster_path = _resolve_data_dir(data_dir) / aoi_id / GFC_FILENAME
     if not raster_path.is_file():
@@ -486,6 +681,10 @@ def gfc_loss(
     result.mean_pixel_area_ha = float(areas[inside].mean())
     result.centers = centers
     result.centers_crs = crs.to_wkt()
+    if include_geometry:
+        result.geometry, result.geometry_reason = _mask_geometry(
+            [(loss_mask, transform, crs)], geometry, result.loss_area_ha
+        )
     return result
 
 
@@ -511,6 +710,8 @@ def modis_burn(
     aoi_id: str,
     *,
     data_dir: str | Path | None = None,
+    cf_agb: float | None = None,
+    include_geometry: bool = False,
 ) -> ModisBurn:
     """Выгорание MODIS MCD64A1: валидные пиксели, даты, погрешность, площади.
 
@@ -521,9 +722,14 @@ def modis_burn(
     ``Uncertainty`` сверяются (shape+transform+crs): при несовпадении
     возвращается ``status="grid_mismatch"`` без исключения. Отсутствие
     каталога/тайлов или пересечения возвращает ``status`` без исключения.
+
+    ``cf_agb`` — CF_AGB для оценки ΔC по выгоревшим пикселям (без аргумента —
+    значение методики). ``include_geometry`` добавляет GeoJSON-полигон
+    выгоревших пикселей в EPSG:4326 (см. ``_mask_geometry``).
     """
     aoi_id = validate_aoi_id(aoi_id)
-    result = ModisBurn(aoi_id=aoi_id, status="ok")
+    cf_agb = _resolve_cf_agb(cf_agb)
+    result = ModisBurn(aoi_id=aoi_id, status="ok", cf_agb=cf_agb)
     modis_dir = _resolve_data_dir(data_dir) / aoi_id / MODIS_DIRNAME
     burn_files = sorted(modis_dir.glob(f"*{MODIS_BURN_SUFFIX}"))
     if not burn_files:
@@ -539,6 +745,8 @@ def modis_burn(
     burned: dict[tuple[int, int], dict[str, Any]] = {}
     centers_crs: str | None = None
     item_ids: list[str] = []
+    # Маски выгоревших пикселей по тайлам — для геометрии события.
+    geometry_pieces: list[tuple[np.ndarray, Any, Any]] = []
 
     skipped: list[str] = []
     for burn_path in burn_files:
@@ -590,6 +798,8 @@ def modis_burn(
         keys = _pixel_keys(xs, ys)
         valid = inside & _modis_qa_valid(qa)
         burned_mask = valid & (burn_date > 0)
+        if include_geometry and np.any(burned_mask):
+            geometry_pieces.append((burned_mask, transform, crs))
 
         year = _item_year(item_id)
         for row, col in zip(*np.nonzero(inside)):
@@ -647,6 +857,10 @@ def modis_burn(
 
     result.centers_crs = centers_crs
     result.source_items = sorted(item_ids)
+    if include_geometry:
+        result.geometry, result.geometry_reason = _mask_geometry(
+            geometry_pieces, geometry, result.burned_area_ha
+        )
     return result
 
 
@@ -828,6 +1042,8 @@ def sentinel2_dnbr(
     data_dir: str | Path | None = None,
     scenes_path: str | Path | None = None,
     areas_path: str | Path | None = None,
+    cf_agb: float | None = None,
+    include_geometry: bool = False,
 ) -> Sentinel2Dnbr:
     """dNBR по паре сцен Sentinel-2 с маской SCL.
 
@@ -839,10 +1055,15 @@ def sentinel2_dnbr(
     (shape+transform+crs); несовпадение даёт ``status="grid_mismatch"``.
     Пиксели учитываются по центру, а ``affected_area_ha`` — пересечение
     этих же пикселей с полигоном (на краю меньше ``N · S_px``).
+
+    ``cf_agb`` — CF_AGB для оценки ΔC по затронутым пикселям (без аргумента
+    — значение методики). ``include_geometry`` добавляет GeoJSON-полигон
+    затронутых пикселей в EPSG:4326 (см. ``_mask_geometry``).
     """
     aoi_id = validate_aoi_id(aoi_id)
+    cf_agb = _resolve_cf_agb(cf_agb)
     data_path = _resolve_data_dir(data_dir)
-    result = Sentinel2Dnbr(aoi_id=aoi_id, status="ok")
+    result = Sentinel2Dnbr(aoi_id=aoi_id, status="ok", cf_agb=cf_agb)
 
     if polygon is None:
         geometry = _aoi_polygon(aoi_id, data_path, areas_path)
@@ -1006,6 +1227,10 @@ def sentinel2_dnbr(
         zip(xs_grid[affected].tolist(), ys_grid[affected].tolist())
     )
     result.centers_crs = crs.to_wkt()
+    if include_geometry:
+        result.geometry, result.geometry_reason = _mask_geometry(
+            [(affected, transform, crs)], geometry, result.affected_area_ha
+        )
     return result
 
 
@@ -1038,15 +1263,18 @@ def changes_features(
     data_dir: str | Path | None = None,
     scenes_path: str | Path | None = None,
     areas_path: str | Path | None = None,
+    cf_agb: float | None = None,
+    include_geometry: bool = False,
 ) -> list[dict[str, Any]]:
-    """Список GeoJSON Feature-properties по изменениям AOI.
+    """Список GeoJSON Feature по изменениям AOI.
 
     Аргументы можно передавать как ``(aoi_id, polygon)`` или, для
     единообразия с растровыми функциями, как ``(polygon, aoi_id)``.
 
-    Каждый элемент содержит ровно поля контракта ``ChangeProperties``:
-    ``area_ha``, ``date_min``, ``date_max``, ``delta_c_tc``,
-    ``share_of_total``, ``cause_status``, ``evidence``.
+    Каждый элемент — GeoJSON ``Feature``: ``geometry`` (полигон затронутых
+    пикселей или ``None``) и ``properties`` строго под контракт
+    ``ChangeProperties``: ``area_ha``, ``date_min``, ``date_max``,
+    ``delta_c_tc``, ``share_of_total``, ``cause_status``, ``evidence``.
 
     ``cause_status="confirmed"`` ставится только при прямом подтверждении:
     для MODIS — по дате горения и валидному QA, для GFC — когда год потери
@@ -1062,6 +1290,10 @@ def changes_features(
     верхняя оценка полной потери (события источников могут перекрываться),
     поэтому в ``evidence`` каждой фичи добавлено предупреждение.
     ``delta_c_tc`` отрицателен (потеря углерода).
+
+    ``cf_agb`` — CF_AGB для всех оценок ΔC (без аргумента — значение
+    методики). ``include_geometry`` включает в фичи геометрию затронутых
+    пикселей; при отказе от построения причина уходит в ``evidence``.
     """
     # Поддержка обоих порядков: (aoi_id, polygon) и (polygon, aoi_id).
     if not isinstance(aoi_id, str):
@@ -1071,6 +1303,8 @@ def changes_features(
             )
         aoi_id, polygon = polygon, aoi_id
 
+    cf_agb = _resolve_cf_agb(cf_agb)
+
     data_path = _resolve_data_dir(data_dir)
     if polygon is None:
         geometry = _aoi_polygon(aoi_id, data_path, areas_path)
@@ -1079,8 +1313,21 @@ def changes_features(
     else:
         geometry = load_polygon(polygon)
 
-    gfc = gfc_loss(geometry, aoi_id, years, data_dir=data_path)
-    modis = modis_burn(geometry, aoi_id, data_dir=data_path)
+    gfc = gfc_loss(
+        geometry,
+        aoi_id,
+        years,
+        data_dir=data_path,
+        cf_agb=cf_agb,
+        include_geometry=include_geometry,
+    )
+    modis = modis_burn(
+        geometry,
+        aoi_id,
+        data_dir=data_path,
+        cf_agb=cf_agb,
+        include_geometry=include_geometry,
+    )
 
     if before is None:
         before = int(years[0]) - 1
@@ -1098,6 +1345,8 @@ def changes_features(
         data_dir=data_path,
         scenes_path=scenes_path,
         areas_path=areas_path,
+        cf_agb=cf_agb,
+        include_geometry=include_geometry,
     )
 
     features: list[dict[str, Any]] = []
@@ -1110,7 +1359,7 @@ def changes_features(
         cci_year = gfc_years[0] - 1
         cci_path = _cci_raster(aoi_id, cci_year, data_path)
         mean_agb, mean_c, cci_name = _mean_agb_c(
-            gfc.centers, gfc.centers_crs, cci_path
+            gfc.centers, gfc.centers_crs, cci_path, gfc.cf_agb
         )
         delta = -(mean_c * gfc.loss_area_ha) if mean_c is not None else 0.0
 
@@ -1124,7 +1373,11 @@ def changes_features(
             "разбивка по годам (пиксели): "
             + ", ".join(f"{year}: {count}" for year, count in gfc.by_year_pixels.items()),
         ]
-        evidence.append(_delta_evidence(mean_agb, mean_c, cci_name, gfc.loss_area_ha))
+        evidence.append(
+            _delta_evidence(mean_agb, mean_c, cci_name, gfc.loss_area_ha, gfc.cf_agb)
+        )
+        if include_geometry and gfc.geometry is None and gfc.geometry_reason:
+            evidence.append(f"геометрия GFC не построена: {gfc.geometry_reason}")
         if confirmed:
             evidence.append(
                 "причина подтверждена: год потери GFC совпадает с годом "
@@ -1141,6 +1394,7 @@ def changes_features(
                 delta_c_tc=delta,
                 cause_status="confirmed" if confirmed else "not_established",
                 evidence=evidence,
+                geometry=gfc.geometry,
             )
         )
 
@@ -1154,7 +1408,7 @@ def changes_features(
         cci_year = modis.date_min.year - 1
         cci_path = _cci_raster(aoi_id, cci_year, data_path)
         mean_agb, mean_c, cci_name = _mean_agb_c(
-            modis.centers, modis.centers_crs, cci_path
+            modis.centers, modis.centers_crs, cci_path, modis.cf_agb
         )
         delta = -(mean_c * modis.burned_area_ha) if mean_c is not None else 0.0
 
@@ -1168,7 +1422,13 @@ def changes_features(
             "QA MODIS: биты 0 и 1 установлены (валидная дата)",
             "тайлы: " + ", ".join(modis.source_items),
         ]
-        evidence.append(_delta_evidence(mean_agb, mean_c, cci_name, modis.burned_area_ha))
+        evidence.append(
+            _delta_evidence(
+                mean_agb, mean_c, cci_name, modis.burned_area_ha, modis.cf_agb
+            )
+        )
+        if include_geometry and modis.geometry is None and modis.geometry_reason:
+            evidence.append(f"геометрия MODIS не построена: {modis.geometry_reason}")
 
         features.append(
             _feature(
@@ -1178,6 +1438,7 @@ def changes_features(
                 delta_c_tc=delta,
                 cause_status="confirmed",
                 evidence=evidence,
+                geometry=modis.geometry,
             )
         )
 
@@ -1191,7 +1452,7 @@ def changes_features(
         cci_year = sentinel.before_date.year
         cci_path = _cci_raster(aoi_id, cci_year, data_path)
         mean_agb, mean_c, cci_name = _mean_agb_c(
-            sentinel.centers, sentinel.centers_crs, cci_path
+            sentinel.centers, sentinel.centers_crs, cci_path, sentinel.cf_agb
         )
         delta = (
             -(mean_c * sentinel.affected_area_ha) if mean_c is not None else 0.0
@@ -1211,8 +1472,18 @@ def changes_features(
             "причина по dNBR не устанавливается (только тяжесть изменения)",
         ]
         evidence.append(
-            _delta_evidence(mean_agb, mean_c, cci_name, sentinel.affected_area_ha)
+            _delta_evidence(
+                mean_agb,
+                mean_c,
+                cci_name,
+                sentinel.affected_area_ha,
+                sentinel.cf_agb,
+            )
         )
+        if include_geometry and sentinel.geometry is None and sentinel.geometry_reason:
+            evidence.append(
+                f"геометрия Sentinel-2 не построена: {sentinel.geometry_reason}"
+            )
 
         features.append(
             _feature(
@@ -1222,6 +1493,7 @@ def changes_features(
                 delta_c_tc=delta,
                 cause_status="not_established",
                 evidence=evidence,
+                geometry=sentinel.geometry,
             )
         )
 
@@ -1229,13 +1501,14 @@ def changes_features(
         return features
 
     shares = _normalize_shares(
-        [feature["delta_c_tc"] for feature in features],
+        [feature["properties"]["delta_c_tc"] for feature in features],
         total=total_delta_c_tc,
     )
     for feature, share in zip(features, shares):
-        feature["share_of_total"] = share
+        properties = feature["properties"]
+        properties["share_of_total"] = share
         # Предупреждение о перекрытии источников — в каждой фиче.
-        feature["evidence"].append(SOURCE_OVERLAP_WARNING)
+        properties["evidence"].append(SOURCE_OVERLAP_WARNING)
 
     return features
 
@@ -1270,18 +1543,23 @@ def _feature(
     delta_c_tc: float,
     cause_status: str,
     evidence: list[str],
+    geometry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Собирает dict строго под контракт ``ChangeProperties``."""
+    """Собирает GeoJSON Feature: ``geometry`` + ``properties`` контракта."""
     if date_max < date_min:
         date_min, date_max = date_max, date_min
     return {
-        "area_ha": float(area_ha),
-        "date_min": date_min,
-        "date_max": date_max,
-        "delta_c_tc": float(delta_c_tc),
-        "share_of_total": 0.0,
-        "cause_status": cause_status,
-        "evidence": [str(item) for item in evidence],
+        "type": "Feature",
+        "geometry": geometry,
+        "properties": {
+            "area_ha": float(area_ha),
+            "date_min": date_min,
+            "date_max": date_max,
+            "delta_c_tc": float(delta_c_tc),
+            "share_of_total": 0.0,
+            "cause_status": cause_status,
+            "evidence": [str(item) for item in evidence],
+        },
     }
 
 
@@ -1290,8 +1568,9 @@ def _delta_evidence(
     mean_c: float | None,
     cci_name: str | None,
     area_ha: float,
+    cf_agb: float,
 ) -> str:
-    """Строка evidence о методике оценки ΔC."""
+    """Строка evidence о методике оценки ΔC (с фактическим CF_AGB)."""
     if mean_agb is None or mean_c is None or cci_name is None:
         return (
             "ΔC = 0.0: нет ESA CCI Biomass за год до события, "
@@ -1299,5 +1578,5 @@ def _delta_evidence(
         )
     return (
         f"ΔC = −{mean_c:.3f} т C/га × {area_ha:.2f} га; "
-        f"средний AGB {mean_agb:.1f} т/га ({cci_name}) × CF_AGB={CF_AGB:.2f}"
+        f"средний AGB {mean_agb:.1f} т/га ({cci_name}) × CF_AGB={cf_agb:.2f}"
     )

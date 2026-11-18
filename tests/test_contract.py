@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -22,10 +23,10 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from app.api.schemas.report import Report, report_json_schema
+from app.api.schemas.report import SCHEMA_VERSION, Report, report_json_schema
+from conftest import SAMPLE_PATH, WEB_SAMPLE_PATH
 
 SCHEMA_PATH = Path(__file__).resolve().parents[1] / "app" / "api" / "schemas" / "report.schema.json"
-SAMPLE_PATH = Path(__file__).resolve().parent / "fixtures" / "sample_report.json"
 
 
 # ----------------------- минимальный JSON Schema валидатор -----------------------
@@ -136,11 +137,13 @@ def schema() -> dict[str, Any]:
 def test_sample_validates_with_model(sample: dict[str, Any]) -> None:
     """Образец проходит валидацию корневой Pydantic-моделью."""
     report = Report.model_validate(sample)
-    assert report.schema_version == "1.1"
-    # Образец — сценарный прогноз до 2029: статус partial и причина прогноза.
-    assert report.status.value == "partial"
-    assert "CCI" in (report.status_reason or "")
-    assert len(report.input.aoi_ids) == 4
+    assert report.schema_version == "1.2"
+    assert report.schema_version == SCHEMA_VERSION
+    # Образец — реальный расчёт RU_TVER_01 за 2019–2024 (наблюдения CCI).
+    assert report.status.value == "ok"
+    assert "R ≤ 0" in (report.status_reason or "")
+    assert report.input.aoi_ids == ["RU_TVER_01"]
+    assert report.input.year_end == 2024
 
 
 def test_sample_validates_with_json_schema(sample: dict[str, Any], schema: dict[str, Any]) -> None:
@@ -241,7 +244,13 @@ def test_change_feature_geometry_optional(sample: dict[str, Any]) -> None:
     """Геометрия изменения необязательна: площадь брать из properties."""
     report = Report.model_validate(sample)
     assert report.changes_geojson.features
-    assert all(feature.geometry is None for feature in report.changes_geojson.features)
+
+    # Снятая геометрия остаётся валидной: контракт её не требует.
+    stripped = copy.deepcopy(sample)
+    for feature in stripped["changes_geojson"]["features"]:
+        feature["geometry"] = None
+    parsed = Report.model_validate(stripped)
+    assert all(feature.geometry is None for feature in parsed.changes_geojson.features)
 
     # Пустой yearly.points допустим, когда наблюдений нет.
     empty = copy.deepcopy(sample)
@@ -274,3 +283,174 @@ def test_schema_version_pattern(sample: dict[str, Any]) -> None:
     broken["schema_version"] = "v1"
     with pytest.raises(ValidationError):
         Report.model_validate(broken)
+
+
+# ----------------------- аддитивность 1.2 -----------------------
+
+# Поля, добавленные в 1.2 и потому необязательные.
+UNITS_1_2_FIELDS = (
+    "e_t_co2e_ha_yr",
+    "delta_c_tc_total",
+    "delta_c_tc_ha",
+    "r_t_co2e",
+    "h_t_co2e",
+    "h_over_r",
+    "unc_share",
+    "v_low_rub",
+    "v_base_rub",
+    "v_high_rub",
+)
+STOCK_1_2_FIELDS = ("suitable_area_ha", "suitable_data_share")
+
+
+def _legacy_1_1(sample: dict[str, Any]) -> dict[str, Any]:
+    """Payload версии 1.1: без полей, добавленных в 1.2."""
+    legacy = copy.deepcopy(sample)
+    legacy["schema_version"] = "1.1"
+    legacy.pop("warnings")
+    legacy.pop("methodology")
+    for name in STOCK_1_2_FIELDS:
+        legacy["stock"].pop(name)
+    for name in UNITS_1_2_FIELDS:
+        legacy["units"].pop(name)
+    return legacy
+
+
+def test_legacy_1_1_payload_still_valid(sample: dict[str, Any], schema: dict[str, Any]) -> None:
+    """Аддитивность: payload 1.1 без новых полей остаётся валидным."""
+    legacy = _legacy_1_1(sample)
+    report = Report.model_validate(legacy)
+    validate_json(legacy, schema)
+
+    # Новые поля получают дефолты и не становятся обязательными.
+    assert report.schema_version == "1.1"
+    assert report.warnings == []
+    assert report.methodology is None
+    assert report.stock.suitable_area_ha is None
+    assert report.stock.suitable_data_share is None
+    for name in UNITS_1_2_FIELDS:
+        assert getattr(report.units, name) is None
+
+
+def test_new_fields_not_required(schema: dict[str, Any]) -> None:
+    """Новые поля 1.2 не попадают в required ни на одном уровне."""
+    assert not {"warnings", "methodology"} & set(schema["required"])
+    defs = schema["$defs"]
+    assert not set(UNITS_1_2_FIELDS) & set(defs["UnitsInfo"]["required"])
+    assert not set(STOCK_1_2_FIELDS) & set(defs["StockInfo"]["required"])
+
+
+def test_sample_has_new_fields(sample: dict[str, Any]) -> None:
+    """Образец 1.2 заполняет новые поля в пределах их смысла."""
+    report = Report.model_validate(sample)
+    # Метрики E_proj/A/dt есть всегда при наблюдаемых данных.
+    for name in ("e_t_co2e_ha_yr", "delta_c_tc_total", "delta_c_tc_ha"):
+        assert getattr(report.units, name) is not None
+    # R/H есть и при Q=0; R_adj/H_R/UNC — только при положительном R.
+    assert report.units.r_t_co2e is not None
+    assert report.units.h_t_co2e is not None
+    if report.units.r_adj_t_co2e is None:
+        assert report.units.potential_units == 0
+        assert report.units.h_over_r is None
+        assert report.units.unc_share is None
+    else:
+        assert report.units.h_over_r is not None
+        assert report.units.unc_share is not None
+    # Стоимости считаются при известных ценах (Q=0 → 0.0).
+    assert report.units.v_low_rub is not None
+    assert report.units.v_base_rub is not None
+    assert report.units.v_high_rub is not None
+    assert report.stock.suitable_area_ha is not None
+    assert report.stock.suitable_data_share is not None
+    assert isinstance(report.warnings, list)
+    assert report.methodology is not None
+    assert report.methodology.assumptions
+    assert report.methodology.limitations
+    assert report.methodology.disclaimer
+
+
+def test_suitable_data_share_range(sample: dict[str, Any]) -> None:
+    """suitable_data_share лежит в 0..1, suitable_area_ha неотрицательна."""
+    for value in (-0.01, 1.01):
+        broken = copy.deepcopy(sample)
+        broken["stock"]["suitable_data_share"] = value
+        with pytest.raises(ValidationError):
+            Report.model_validate(broken)
+
+    broken = copy.deepcopy(sample)
+    broken["stock"]["suitable_area_ha"] = -1.0
+    with pytest.raises(ValidationError):
+        Report.model_validate(broken)
+
+
+def test_methodology_strict(sample: dict[str, Any]) -> None:
+    """MethodologyInfo запрещает лишние поля и требует disclaimer."""
+    extra = copy.deepcopy(sample)
+    extra["methodology"]["unexpected"] = "поле"
+    with pytest.raises(ValidationError):
+        Report.model_validate(extra)
+
+    no_disclaimer = copy.deepcopy(sample)
+    no_disclaimer["methodology"].pop("disclaimer")
+    with pytest.raises(ValidationError):
+        Report.model_validate(no_disclaimer)
+
+
+# ----------------------- дрейф веб-моков -----------------------
+
+@pytest.mark.parametrize(
+    "path",
+    [SAMPLE_PATH, WEB_SAMPLE_PATH],
+    ids=["fixtures", "web-mocks"],
+)
+def test_sample_numeric_invariants(path: Path) -> None:
+    """Числа образца внутренне согласованы: R_adj ≤ R, Q, UNC, V и диапазон."""
+    sample = json.loads(path.read_text(encoding="utf-8"))
+    units = sample["units"]
+    uncertainty = sample["uncertainty"]
+    params = sample["params"]
+    q = units["potential_units"]
+    r_adj = units["r_adj_t_co2e"]
+    r_value = units["r_t_co2e"]
+    h_over_r = units["h_over_r"]
+    unc_share = units["unc_share"]
+
+    if r_adj is not None:
+        assert r_value is not None
+        assert r_adj <= r_value
+        assert q == math.floor(r_adj * 0.85)
+
+    if h_over_r is not None and unc_share is not None:
+        assert unc_share == pytest.approx(max(0.0, h_over_r - 0.10))
+        assert 0.0 <= h_over_r <= params["unc_stop_ratio"]
+
+    for value_field, price_field in (
+        ("v_low_rub", "price_low"),
+        ("v_base_rub", "price_base"),
+        ("v_high_rub", "price_high"),
+    ):
+        price = params[price_field]
+        value = units[value_field]
+        if price is None:
+            assert value is None
+        else:
+            assert value == pytest.approx(q * price)
+
+    # E_proj выводится из delta_c_tc_total (44/12) и обязан попасть в [L, U].
+    if units["delta_c_tc_total"] is not None:
+        e_proj = -units["delta_c_tc_total"] * 44 / 12
+        assert uncertainty["lower"] <= e_proj <= uncertainty["upper"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [SAMPLE_PATH, WEB_SAMPLE_PATH],
+    ids=["fixtures", "web-mocks"],
+)
+def test_sample_version_1_2_and_valid(path: Path, schema: dict[str, Any]) -> None:
+    """Оба образца отчёта — версии 1.2 и валидны моделью и JSON Schema."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["schema_version"] == "1.2"
+    assert data["schema_version"] == SCHEMA_VERSION
+    Report.model_validate(data)
+    validate_json(data, schema)

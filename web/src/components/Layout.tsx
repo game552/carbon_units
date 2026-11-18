@@ -34,7 +34,7 @@ export default function Layout({ children }: { children: ReactNode }) {
         <div className="side-foot">
           API :8000 · SQLite
           <br />
-          Контракт отчёта v1.1
+          Контракт отчёта v1.2
         </div>
       </aside>
 

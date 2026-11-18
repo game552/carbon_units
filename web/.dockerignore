@@ -1,0 +1,18 @@
+# Контекст сборки образа web (см. web/Dockerfile).
+# Зависимости ставятся в образе через npm ci, артефакты собираются там же.
+node_modules
+dist
+dist-ssr
+.vite
+*.local
+
+# Служебное: не нужно внутри образа.
+.git
+.gitignore
+.dockerignore
+Dockerfile
+README.md
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*

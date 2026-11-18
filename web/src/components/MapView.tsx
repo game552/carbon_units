@@ -9,42 +9,47 @@ import {
   type StyleSpecification,
 } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import type { AoiFeature, Geometry, Position } from '../types';
+import { centroid } from '../lib/geometry';
+import type { AoiFeature, ChangeFeature, Geometry, Position } from '../types';
 
-const OSM_STYLE: StyleSpecification = {
-  version: 8,
-  sources: {
-    osm: {
-      type: 'raster',
-      tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
-      tileSize: 256,
-      attribution: '© OpenStreetMap contributors',
-    },
-  },
-  layers: [{ id: 'osm', type: 'raster', source: 'osm' }],
-};
+// Подложка — OpenFreeMap: данные OpenStreetMap, без API-ключа и регистрации,
+// стиль отдаётся готовым Style JSON. Прямые растровые тайлы OSM не
+// используем: их tile usage policy блокирует анонимную нагрузку.
+const BASEMAP_STYLE_URL = 'https://tiles.openfreemap.org/styles/liberty';
+
+// В стиле OpenFreeMap атрибуция источников не задана — выводим её сами.
+const BASEMAP_ATTRIBUTION = [
+  '<a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a>',
+  '<a href="https://openfreemap.org" target="_blank" rel="noreferrer">OpenFreeMap</a>',
+];
+
+// Пустой стиль-заглушка: карта остаётся рабочей без подложки (нет интернета,
+// блокировка провайдера) — полигоны и расчёт от тайлов не зависят.
+// Возвращаем новый объект на каждый вызов: стиль мутируется экземпляром карты.
+const emptyStyle = (): StyleSpecification => ({ version: 8, sources: {}, layers: [] });
+
+// Сколько ждём внешний стиль, прежде чем показать карту без подложки.
+const STYLE_TIMEOUT_MS = 12000;
 
 const EMPTY = { type: 'FeatureCollection', features: [] } as const;
+const NO_CHANGES: ChangeFeature[] = [];
 
-const centroid = (geometry: Geometry): Position => {
-  const ring =
-    geometry.type === 'Polygon'
-      ? geometry.coordinates[0] ?? []
-      : geometry.coordinates[0]?.[0] ?? [];
-  const points = ring.length > 1 ? ring.slice(0, -1) : ring;
-  if (points.length === 0) return [0, 0];
-  const [lng, lat] = points.reduce(
-    (acc, point) => [acc[0] + point[0], acc[1] + point[1]],
-    [0, 0],
-  );
-  return [lng / points.length, lat / points.length];
-};
+// Цвета полигонов изменений: красный — причина подтверждена, янтарный — нет.
+const CHANGE_COLORS = {
+  confirmed: '#b5372c',
+  not_established: '#c98a24',
+} as const;
 
 const boundsOf = (geometries: Geometry[]): [[number, number], [number, number]] | null => {
   const points: Position[] = [];
   const walk = (value: unknown): void => {
     if (!Array.isArray(value)) return;
-    if (typeof value[0] === 'number' && typeof value[1] === 'number') {
+    if (
+      typeof value[0] === 'number' &&
+      Number.isFinite(value[0]) &&
+      typeof value[1] === 'number' &&
+      Number.isFinite(value[1])
+    ) {
       points.push([value[0], value[1]]);
       return;
     }
@@ -105,6 +110,7 @@ export default function MapView({
   selectedIds = [],
   selectableAois = false,
   onAoiToggle,
+  changes = NO_CHANGES,
 }: {
   aois: AoiFeature[];
   value: Geometry | null;
@@ -113,6 +119,7 @@ export default function MapView({
   selectedIds?: string[];
   selectableAois?: boolean;
   onAoiToggle?: (aoiId: string) => void;
+  changes?: ChangeFeature[] | null;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
@@ -137,10 +144,10 @@ export default function MapView({
 
     const map = new MapLibreMap({
       container: containerRef.current,
-      style: OSM_STYLE,
+      style: BASEMAP_STYLE_URL,
       center: [40, 57],
       zoom: 3,
-      attributionControl: { compact: true },
+      attributionControl: { compact: true, customAttribution: BASEMAP_ATTRIBUTION },
     });
     mapRef.current = map;
     if (import.meta.env.DEV) {
@@ -149,7 +156,20 @@ export default function MapView({
     map.addControl(new NavigationControl({ showCompass: false }), 'top-right');
     map.addControl(new ScaleControl({ unit: 'metric' }), 'bottom-right');
 
-    map.on('load', () => {
+    map.on('error', (event) => {
+      // Недоступная подложка (стиль или тайлы) не должна ронять страницу:
+      // полигоны и расчёт от тайлов не зависят — только предупреждаем.
+      console.warn(
+        'MapLibre: ошибка загрузки подложки —',
+        event.error?.message ?? 'неизвестная ошибка',
+      );
+    });
+
+    // Свои источники и слои живут в стиле карты, поэтому добавляем их после
+    // загрузки внешнего стиля и повторно — если стиль будет заменён.
+    const addOverlays = (): void => {
+      if (map.getSource('aois')) return;
+
       map.addSource('aois', { type: 'geojson', data: EMPTY });
       map.addLayer({
         id: 'aois-fill',
@@ -224,6 +244,38 @@ export default function MapView({
         } as never,
       });
 
+      // Полигоны изменений покрова: рисуем поверх AOI, под контуром запроса.
+      // У событий без геометрии остаются только атрибуты — на карту они не попадают.
+      map.addSource('changes', { type: 'geojson', data: EMPTY });
+      map.addLayer({
+        id: 'changes-fill',
+        type: 'fill',
+        source: 'changes',
+        paint: {
+          'fill-color': [
+            'case',
+            ['==', ['get', 'cause_status'], 'confirmed'],
+            CHANGE_COLORS.confirmed,
+            CHANGE_COLORS.not_established,
+          ],
+          'fill-opacity': 0.38,
+        } as never,
+      });
+      map.addLayer({
+        id: 'changes-line',
+        type: 'line',
+        source: 'changes',
+        paint: {
+          'line-color': [
+            'case',
+            ['==', ['get', 'cause_status'], 'confirmed'],
+            CHANGE_COLORS.confirmed,
+            CHANGE_COLORS.not_established,
+          ],
+          'line-width': 1.6,
+        } as never,
+      });
+
       map.addSource('query', { type: 'geojson', data: EMPTY });
       map.addLayer({
         id: 'query-fill',
@@ -258,31 +310,46 @@ export default function MapView({
         },
       });
 
-      map.on('click', (event: MapMouseEvent) => {
-        // В режиме выбора AOI клик по полигону переключает участок,
-        // а не добавляет вершину ручного контура.
-        if (selectableRef.current) {
-          const features = map.queryRenderedFeatures(event.point, {
-            layers: ['aois-fill'],
-          });
-          const aoiId = features[0]?.properties?.aoi_id;
-          if (aoiId) onAoiToggleRef.current?.(String(aoiId));
-          return;
-        }
-        if (readOnlyRef.current) return;
-        const point: Position = [
-          Number(event.lngLat.lng.toFixed(6)),
-          Number(event.lngLat.lat.toFixed(6)),
-        ];
-        draftRef.current = [...draftRef.current, point];
-        setDraft(draftRef.current);
-        setDraftSources(map, draftRef.current);
-      });
-
       setReady(true);
+    };
+
+    map.on('style.load', addOverlays);
+    map.on('load', addOverlays);
+
+    // Внешний стиль может не загрузиться (нет интернета, блокировка провайдера).
+    // Тогда показываем карту без подложки, но с полигонами и расчётом.
+    const fallbackTimer = window.setTimeout(() => {
+      if (map.isStyleLoaded()) return;
+      console.warn('MapLibre: стиль подложки не загрузился, карта показана без подложки');
+      map.setStyle(emptyStyle(), { diff: false });
+    }, STYLE_TIMEOUT_MS);
+    map.once('style.load', () => window.clearTimeout(fallbackTimer));
+
+    map.on('click', (event: MapMouseEvent) => {
+      // В режиме выбора AOI клик по полигону переключает участок,
+      // а не добавляет вершину ручного контура.
+      if (selectableRef.current) {
+        // Слой появляется только после загрузки стиля — без него клик игнорируем.
+        if (!map.getLayer('aois-fill')) return;
+        const features = map.queryRenderedFeatures(event.point, {
+          layers: ['aois-fill'],
+        });
+        const aoiId = features[0]?.properties?.aoi_id;
+        if (aoiId) onAoiToggleRef.current?.(String(aoiId));
+        return;
+      }
+      if (readOnlyRef.current) return;
+      const point: Position = [
+        Number(event.lngLat.lng.toFixed(6)),
+        Number(event.lngLat.lat.toFixed(6)),
+      ];
+      draftRef.current = [...draftRef.current, point];
+      setDraft(draftRef.current);
+      setDraftSources(map, draftRef.current);
     });
 
     return () => {
+      window.clearTimeout(fallbackTimer);
       markersRef.current.forEach((marker) => marker.remove());
       markersRef.current = [];
       map.remove();
@@ -312,25 +379,37 @@ export default function MapView({
     const centers = map.getSource('aoi-centers') as GeoJSONSource | undefined;
     centers?.setData({
       type: 'FeatureCollection',
-      features: aois.map((aoi) => ({
-        type: 'Feature',
-        properties: {
-          aoi_id: aoi.properties.aoi_id,
-          selected: selectedIds.includes(aoi.properties.aoi_id),
-        },
-        geometry: { type: 'Point', coordinates: centroid(aoi.geometry) },
-      })),
+      // Геометрия без корректных координат центр не получает — пропускаем.
+      features: aois.flatMap((aoi) => {
+        const point = centroid(aoi.geometry);
+        return point
+          ? [
+              {
+                type: 'Feature',
+                properties: {
+                  aoi_id: aoi.properties.aoi_id,
+                  selected: selectedIds.includes(aoi.properties.aoi_id),
+                },
+                geometry: { type: 'Point', coordinates: point },
+              },
+            ]
+          : [];
+      }),
     } as never);
 
     markersRef.current.forEach((marker) => marker.remove());
-    markersRef.current = aois.map((aoi) => {
+    markersRef.current = aois.flatMap((aoi) => {
+      const point = centroid(aoi.geometry);
+      if (!point) return [];
       const element = document.createElement('div');
       const isSelected = selectedIds.includes(aoi.properties.aoi_id);
       element.className = `map-aoi-label${isSelected ? '' : ' off'}`;
       element.textContent = aoi.properties.aoi_id.replace('RU_', '');
-      return new Marker({ element, anchor: 'center' })
-        .setLngLat(centroid(aoi.geometry))
-        .addTo(map);
+      return [
+        new Marker({ element, anchor: 'center' })
+          .setLngLat(point)
+          .addTo(map),
+      ];
     });
 
     if (!valueRef.current) {
@@ -366,6 +445,27 @@ export default function MapView({
     }
   }, [value, ready]);
 
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    const source = map.getSource('changes') as GeoJSONSource | undefined;
+    if (!source) return;
+
+    // geometry === null — событие без полигона: не падаем, показываем его в таблице.
+    const features = (changes ?? []).flatMap((feature) =>
+      feature.geometry
+        ? [
+            {
+              type: 'Feature',
+              properties: { cause_status: feature.properties.cause_status },
+              geometry: feature.geometry,
+            },
+          ]
+        : [],
+    );
+    source.setData({ type: 'FeatureCollection', features } as never);
+  }, [changes, ready]);
+
   const finish = () => {
     if (draftRef.current.length < 3) return;
     const ring: Position[] = [...draftRef.current, draftRef.current[0]];
@@ -383,6 +483,8 @@ export default function MapView({
     if (map) setDraftSources(map, []);
     onChangeRef.current?.(null);
   };
+
+  const changePolygons = (changes ?? []).filter((feature) => feature.geometry !== null).length;
 
   return (
     <div className="map-wrap">
@@ -410,6 +512,18 @@ export default function MapView({
       )}
       {!readOnly && draft.length > 0 && (
         <div className="map-status">вершин: {draft.length}</div>
+      )}
+      {changePolygons > 0 && (
+        <div className="map-legend">
+          <span>
+            <i style={{ background: CHANGE_COLORS.confirmed }} />
+            изменение (причина подтверждена)
+          </span>
+          <span>
+            <i style={{ background: CHANGE_COLORS.not_established }} />
+            причина не установлена
+          </span>
+        </div>
       )}
     </div>
   );

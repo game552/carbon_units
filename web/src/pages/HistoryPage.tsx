@@ -40,6 +40,7 @@ export default function HistoryPage() {
   const navigate = useNavigate();
   const [filter, setFilter] = useState<Filter>('all');
   const [rows, setRows] = useState<Row[]>(history);
+  const [total, setTotal] = useState<number | null>(null);
   const [source, setSource] = useState<Source>('mock');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -50,6 +51,8 @@ export default function HistoryPage() {
       .then((data) => {
         if (!alive) return;
         setRows(data.items.map(toRow));
+        // total — общее число записей в БД, а не длина текущей страницы.
+        setTotal(data.total);
         setSource('api');
         setError(null);
       })
@@ -80,6 +83,9 @@ export default function HistoryPage() {
   );
 
   const totalUnits = rows.reduce((sum, row) => sum + row.units, 0);
+  // При наличии ответа API показываем общее число записей (CalcList.total),
+  // иначе — длину демо-набора.
+  const recordsTotal = total ?? rows.length;
 
   return (
     <div className="page">
@@ -88,7 +94,7 @@ export default function HistoryPage() {
           <h1 className="page-title">История расчётов</h1>
           <p className="page-sub">
             {source === 'api'
-              ? `Данные из SQLite · ${rows.length} ${plural(rows.length, ['запись', 'записи', 'записей'])}`
+              ? `Данные из SQLite · ${recordsTotal} ${plural(recordsTotal, ['запись', 'записи', 'записей'])}`
               : loading
                 ? 'Загрузка из API…'
                 : 'API недоступен — показаны демо-данные'}
@@ -103,7 +109,7 @@ export default function HistoryPage() {
       </div>
 
       <div className="kpis">
-        <Kpi label="Всего расчётов" value={fmt(rows.length)} hint="в базе" />
+        <Kpi label="Всего расчётов" value={fmt(recordsTotal)} hint="в базе" />
         <Kpi label="Потенциальные единицы" value={fmt(totalUnits)} hint="сумма по сохранённым отчётам" />
         <Kpi label="Частичных" value={fmt(counts.partial)} hint="прогноз или неполные данные" />
         <Kpi label="С ошибкой" value={fmt(counts.failed)} hint="расчёт не выполнен" muted={counts.failed === 0} />

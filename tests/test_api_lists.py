@@ -8,12 +8,11 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import sessionmaker
 
 from app.api.routes import history as history_route
+from app.db import repository
 from app.service.aoi_service import list_aois
-
-# Фикстуры клиента и валидного запроса переиспользуем из базовых тестов API.
-from test_api_stub import client, valid_payload  # noqa: F401
 
 
 def test_calcs_empty(client: TestClient) -> None:
@@ -44,26 +43,69 @@ def test_calcs_after_calculate(
     assert item["created_at"]
 
 
+def _seeded_report(status: str, year_end: int) -> dict[str, Any]:
+    """Минимальный отчёт для наполнения БД в обход ``POST /calculate``.
+
+    Поля ``input``/``params``/``schema_version`` нужны для хеша входа, а
+    ``units.potential_units`` и ``input.area_ha`` — для сводки ``/calcs``.
+    Разные года окончания дают разные хеши, то есть разные записи.
+    """
+    return {
+        "schema_version": "1.2",
+        "input": {
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [
+                    [[30.0, 56.0], [40.0, 56.0], [40.0, 60.0], [30.0, 60.0], [30.0, 56.0]]
+                ],
+            },
+            "year_start": 2019,
+            "year_end": year_end,
+            "aoi_ids": ["RU_TVER_01"],
+            "area_ha": 1000.0 + year_end,
+        },
+        "params": {"cf_agb": 0.5},
+        "status": status,
+        "status_reason": None if status == "ok" else "причина для теста",
+        "units": {"potential_units": 10 + year_end},
+    }
+
+
 def test_calcs_filter_and_pagination(
-    client: TestClient, valid_payload: dict[str, Any]
+    client: TestClient, session_factory: sessionmaker
 ) -> None:
-    """Фильтр по статусу и пагинация работают на реальных записях."""
-    first = dict(valid_payload)
-    second = dict(valid_payload, year_end=2028)
-    client.post("/calculate", json=first)
-    client.post("/calculate", json=second)
+    """Фильтр по статусу и пагинация не зависят от результата ``/calculate``.
+
+    Записи создаются напрямую в БД, поэтому тест детерминирован и проходит
+    как с ``app/data``, так и без неё.
+    """
+    seeded = [
+        _seeded_report("ok", 2024),
+        _seeded_report("partial", 2025),
+        _seeded_report("failed", 2026),
+    ]
+    with session_factory() as session:
+        for report in seeded:
+            repository.save_calc(report, session=session)
+        session.commit()
+
+    for status in ("ok", "partial", "failed"):
+        body = client.get(f"/calcs?status={status}").json()
+        assert body["total"] == 1
+        assert [item["status"] for item in body["items"]] == [status]
 
     failed = client.get("/calcs?status=failed").json()
-    assert failed["total"] == 2
+    assert failed["items"][0]["status_reason"] == "причина для теста"
 
-    ok = client.get("/calcs?status=ok").json()
-    assert ok["total"] == 0
-
-    page = client.get("/calcs?limit=1&offset=1").json()
-    assert page["total"] == 2
-    assert len(page["items"]) == 1
-    assert page["limit"] == 1
+    page = client.get("/calcs?limit=2&offset=1").json()
+    assert page["total"] == 3
+    assert len(page["items"]) == 2
+    assert page["limit"] == 2
     assert page["offset"] == 1
+
+    last = client.get("/calcs?limit=1&offset=2").json()
+    assert last["total"] == 3
+    assert len(last["items"]) == 1
 
 
 def test_calcs_rejects_invalid_status(client: TestClient) -> None:

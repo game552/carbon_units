@@ -9,19 +9,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
 
-from app.api.deps import get_session
-from app.api.main import app
-from app.api.schemas.report import Report, ReportStatus, report_json_schema
-from app.db.base import Base
+from app.api.schemas.report import SCHEMA_VERSION, Report, ReportStatus, report_json_schema
 from conftest import requires_data
 from test_contract import validate_json
 
@@ -40,37 +34,6 @@ def _aoi_geometry(data_dir: Path, aoi_id: str) -> dict[str, Any]:
         if feature.get("properties", {}).get("aoi_id") == aoi_id:
             return feature["geometry"]
     raise AssertionError(f"AOI {aoi_id} отсутствует в areas.geojson")
-
-
-@pytest.fixture()
-def client() -> Iterator[TestClient]:
-    """Клиент API с подменённой сессией на in-memory SQLite."""
-    engine = create_engine(
-        "sqlite://",
-        poolclass=StaticPool,
-        connect_args={"check_same_thread": False},
-    )
-    Base.metadata.create_all(engine)
-    factory = sessionmaker(bind=engine, expire_on_commit=False)
-
-    def override_session() -> Iterator[Session]:
-        session = factory()
-        try:
-            yield session
-            session.commit()
-        except Exception:
-            session.rollback()
-            raise
-        finally:
-            session.close()
-
-    app.dependency_overrides[get_session] = override_session
-    try:
-        with TestClient(app) as test_client:
-            yield test_client
-    finally:
-        app.dependency_overrides.pop(get_session, None)
-        engine.dispose()
 
 
 def _payload(
@@ -106,11 +69,12 @@ def test_calculate_observed_period_ok(client: TestClient, data_dir: Path, aoi_id
     assert report.stock.current_tc_ha is not None and report.stock.current_tc_ha > 0
     assert [point.year for point in report.yearly.points] == list(range(2019, 2025))
     assert isinstance(report.units.potential_units, int)
-    assert report.schema_version == "1.1"
-    # Геометрия событий не выдумывается: площадь события — в properties.
-    assert all(
-        feature.geometry is None for feature in report.changes_geojson.features
-    )
+    assert report.schema_version == SCHEMA_VERSION
+    # Геометрия изменения — контур затронутых пикселей (или None, если
+    # достоверно построить нельзя); площадь события — в properties.
+    for feature in report.changes_geojson.features:
+        if feature.geometry is not None:
+            assert feature.geometry.type in ("Polygon", "MultiPolygon")
 
 
 @requires_data
@@ -175,17 +139,14 @@ def test_calculate_unknown_aoi_has_reason(client: TestClient, data_dir: Path):
     assert "RU_UNKNOWN_99" in (report.status_reason or "")
 
 
-@requires_data
-def test_calculate_zero_duration_has_reason(client: TestClient, data_dir: Path):
-    """year_start == year_end: partial, Q=0 и понятная причина."""
-    payload = _payload(_aoi_geometry(data_dir, "RU_TVER_01"), 2024, 2024, ["RU_TVER_01"])
-    response = client.post("/calculate", json=payload)
-    assert response.status_code == 200, response.text
+def test_calculate_zero_duration_is_rejected(client: TestClient):
+    """year_start == year_end: строгий период отвергается кодом 422.
 
-    report = Report.model_validate(response.json())
-    assert report.status is ReportStatus.PARTIAL
-    assert report.units.potential_units == 0
-    assert "длительность" in (report.status_reason or "")
+    Проверка не зависит от данных: запрос отсекается моделью до расчёта.
+    """
+    payload = _payload(OUTSIDE_GEOMETRY, 2024, 2024, ["RU_TVER_01"])
+    response = client.post("/calculate", json=payload)
+    assert response.status_code == 422
 
 
 @requires_data

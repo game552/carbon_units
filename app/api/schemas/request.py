@@ -30,9 +30,10 @@ class CalculateRequest(BaseModel):
 
     @model_validator(mode="after")
     def _check_consistency(self) -> "CalculateRequest":
-        # Годы идут по возрастанию, геометрия непустая, AOI без дублей.
-        if self.year_end < self.year_start:
-            raise ValueError("year_end должен быть не меньше year_start")
+        # Период строгий (year_end > year_start): расчёт с dt = 0 не имеет
+        # смысла, поэтому он отвергается валидацией, а не даёт partial-отчёт.
+        if self.year_end <= self.year_start:
+            raise ValueError("year_end должен быть больше year_start")
         if not self.geometry.coordinates:
             raise ValueError("geometry.coordinates не может быть пустым")
         if self.aoi_ids is not None:

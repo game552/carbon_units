@@ -4,6 +4,7 @@ import MapView from '../components/MapView';
 import { Card, Seg } from '../components/ui';
 import { postCalculate } from '../lib/api';
 import { fmt } from '../lib/format';
+import { geometryAreaHa, isGeometry } from '../lib/geometry';
 import { useAois } from '../lib/useAois';
 import { AOI_IDS } from '../mocks/reports';
 import type { Geometry, Position } from '../types';
@@ -30,11 +31,8 @@ const DEFAULT_GEOMETRY = `{
   ]
 }`;
 
-const isGeometry = (value: unknown): value is Geometry => {
-  if (!value || typeof value !== 'object') return false;
-  const type = (value as { type?: unknown }).type;
-  return type === 'Polygon' || type === 'MultiPolygon';
-};
+// Порог предупреждения о площади, га. Не блокирует отправку.
+const MAX_AREA_HA = 2000;
 
 export default function NewCalcPage() {
   const navigate = useNavigate();
@@ -87,6 +85,12 @@ export default function NewCalcPage() {
 
   const effectiveGeometry = mode === 'aoi' ? aoiGeometry : manualGeometry;
 
+  // Площадь контура для предупреждения: у AOI — сумма площадей, у своего полигона — по геометрии.
+  const manualArea = useMemo(() => geometryAreaHa(manualGeometry), [manualGeometry]);
+  const effectiveArea = mode === 'aoi' ? selectedArea : manualArea;
+  const areaWarning = effectiveArea !== null && effectiveArea > MAX_AREA_HA;
+  const yearsInvalid = yearEnd <= yearStart;
+
   const toggleAoi = (aoi: string) => {
     setSelected((current) =>
       current.includes(aoi) ? current.filter((item) => item !== aoi) : [...current, aoi],
@@ -123,31 +127,40 @@ export default function NewCalcPage() {
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (yearEnd < yearStart) {
-      setError('Конечный год не может быть меньше начального.');
-      return;
-    }
-    if (selected.length === 0) {
-      setError('Выберите хотя бы один участок AOI.');
+    if (yearEnd <= yearStart) {
+      // Ошибка уже показана под полями года; отправку не выполняем.
+      setError(null);
       return;
     }
 
-    let geometry: Geometry | null = null;
+    let geometry: Geometry;
     if (mode === 'aoi') {
-      geometry = aoiGeometry;
-      if (!geometry) {
+      if (selected.length === 0) {
+        setError('Выберите хотя бы один участок AOI.');
+        return;
+      }
+      if (!aoiGeometry) {
         setError('Не удалось построить геометрию по выбранным AOI.');
         return;
       }
+      geometry = aoiGeometry;
     } else {
+      let parsed: unknown;
       try {
-        const parsed = JSON.parse(manualText);
-        if (!isGeometry(parsed)) throw new Error('not a polygon');
-        geometry = parsed;
+        parsed = JSON.parse(manualText);
       } catch {
-        setError('Геометрия должна быть валидным GeoJSON Polygon/MultiPolygon.');
+        setError(
+          'Геометрия: некорректный JSON. Ожидается GeoJSON Polygon/MultiPolygon с массивом coordinates.',
+        );
         return;
       }
+      if (!isGeometry(parsed)) {
+        setError(
+          'Геометрия должна быть корректным GeoJSON Polygon/MultiPolygon: coordinates — массив колец (от 4 точек [lon, lat]) с конечными числами.',
+        );
+        return;
+      }
+      geometry = parsed;
     }
 
     setError(null);
@@ -157,7 +170,8 @@ export default function NewCalcPage() {
         geometry,
         year_start: yearStart,
         year_end: yearEnd,
-        aoi_ids: selected,
+        // В режиме «Свой полигон» AOI необязателен: контур сам задаёт расчёт.
+        aoi_ids: selected.length > 0 ? selected : undefined,
       });
       navigate(`/calc/${report.calc_id}`);
     } catch (reason) {
@@ -205,6 +219,10 @@ export default function NewCalcPage() {
                 />
               </div>
             </div>
+
+            {yearsInvalid && (
+              <p className="form-error">Конечный год должен быть больше начального.</p>
+            )}
 
             <div className="field field-block">
               <label>Геометрия расчёта</label>
@@ -304,9 +322,21 @@ export default function NewCalcPage() {
               onAoiToggle={toggleAoi}
               selectedIds={selected}
             />
+            {areaWarning && (
+              <p className="note">
+                <b>Площадь контура больше {fmt(MAX_AREA_HA)} га.</b> Расчёт возможен, но проверьте
+                корректность геометрии: крупный контур даёт сценарный результат.
+              </p>
+            )}
             <dl className="kv kv-top">
               <dt>Площадь</dt>
-              <dd>{mode === 'aoi' ? `${fmt(selectedArea, 1)} га` : 'рассчитывается по геометрии'}</dd>
+              <dd>
+                {mode === 'aoi'
+                  ? `${fmt(selectedArea, 1)} га`
+                  : manualArea === null
+                    ? '—'
+                    : `${fmt(manualArea, 1)} га`}
+              </dd>
               <dt>Выбрано AOI</dt>
               <dd>{selected.length}</dd>
               <dt>Период</dt>

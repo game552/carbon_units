@@ -9,69 +9,16 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Iterator
+from typing import Any
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
 
-from app.api.deps import get_session
-from app.api.main import app
-from app.api.schemas.report import Report, report_json_schema
-from app.db.base import Base
+from app.api.schemas.report import SCHEMA_VERSION, Report, report_json_schema
 
 # Валидатор подмножества JSON Schema живёт в тестах контракта.
 from test_contract import validate_json
-
-
-@pytest.fixture()
-def client() -> Iterator[TestClient]:
-    """Клиент с in-memory БД (боевая БД не создаётся)."""
-    engine = create_engine(
-        "sqlite://",
-        poolclass=StaticPool,
-        connect_args={"check_same_thread": False},
-    )
-    Base.metadata.create_all(engine)
-    factory = sessionmaker(bind=engine, expire_on_commit=False)
-
-    def override_session() -> Iterator[Session]:
-        session = factory()
-        try:
-            yield session
-            session.commit()
-        except Exception:
-            session.rollback()
-            raise
-        finally:
-            session.close()
-
-    app.dependency_overrides[get_session] = override_session
-    try:
-        with TestClient(app) as test_client:
-            yield test_client
-    finally:
-        app.dependency_overrides.pop(get_session, None)
-        engine.dispose()
-
-
-@pytest.fixture()
-def valid_payload() -> dict[str, Any]:
-    """Корректное тело запроса на расчёт."""
-    return {
-        "geometry": {
-            "type": "Polygon",
-            "coordinates": [
-                [[30.0, 56.0], [40.0, 56.0], [40.0, 60.0], [30.0, 60.0], [30.0, 56.0]]
-            ],
-        },
-        "year_start": 2019,
-        "year_end": 2029,
-        "aoi_ids": ["RU_TVER_01", "RU_VOLOGDA_02"],
-    }
 
 
 def test_health(client: TestClient) -> None:
@@ -93,6 +40,9 @@ def test_calculate_returns_valid_report(client: TestClient, valid_payload: dict[
     assert report.input.year_start == 2019
     assert report.input.year_end == 2029
     assert report.input.aoi_ids == ["RU_TVER_01", "RU_VOLOGDA_02"]
+    # Контракт 1.2: версия схемы и допустимые статусы.
+    assert report.schema_version == SCHEMA_VERSION
+    assert report.status.value in {"ok", "partial", "failed"}
 
 
 def test_calculate_without_aoi_ids(client: TestClient, valid_payload: dict[str, Any]) -> None:
@@ -126,6 +76,7 @@ def test_unknown_calc_id_returns_404(client: TestClient) -> None:
     [
         pytest.param(lambda p: p.pop("geometry"), id="без-geometry"),
         pytest.param(lambda p: p.update(year_end=2018), id="year_end-меньше-year_start"),
+        pytest.param(lambda p: p.update(year_start=2024, year_end=2024), id="нулевой-период"),
         pytest.param(lambda p: p.update(geometry={"type": "Point", "coordinates": [0, 0]}),
                      id="неверный-тип-геометрии"),
         pytest.param(lambda p: p.update(year_start=2019, year_end=2050, extra=1), id="лишнее-поле"),

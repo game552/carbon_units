@@ -12,6 +12,13 @@ import type { Report, Status } from '../types';
 const DEMO_PREFIX = 'demo-';
 const STATUSES: Status[] = ['ok', 'partial', 'failed'];
 
+// Необязательные поля контракта 1.2: при null/undefined показываем прочерк.
+const dash = (value: number | null | undefined, digits = 1): string =>
+  value === null || value === undefined || Number.isNaN(value) ? '—' : fmt(value, digits);
+
+const dashPct = (value: number | null | undefined): string =>
+  value === null || value === undefined || Number.isNaN(value) ? '—' : pct(value);
+
 export default function ReportPage() {
   const { id = 'demo-partial' } = useParams();
   const isDemo = id.startsWith(DEMO_PREFIX);
@@ -112,6 +119,8 @@ export default function ReportPage() {
     : (remote as Report);
   const status = report.status;
   const features = report.changes_geojson.features;
+  const warnings = report.warnings ?? [];
+  const methodology = report.methodology ?? null;
 
   return (
     <div className="page">
@@ -162,10 +171,28 @@ export default function ReportPage() {
           </b>
           <p>
             {report.status_reason ??
-              'Данные полные: наблюдения CCI 2019–2024, единицы рассчитаны.'}
+              (status === 'ok'
+                ? `Данные полные: наблюдения CCI ${report.dates.history_start_year}–${report.dates.history_end_year}, единицы рассчитаны.`
+                : status === 'partial'
+                  ? 'Частичный результат: единицы рассчитаны по доступным данным.'
+                  : 'Расчёт не выполнен; подробности не переданы.')}
           </p>
         </div>
       </div>
+
+      {warnings.length > 0 && (
+        <div className="banner warn">
+          <div className="banner-icon">!</div>
+          <div>
+            <b>Предупреждения расчёта</b>
+            <ul className="clean-list">
+              {warnings.map((warning, index) => (
+                <li key={`warning-${index}`}>{warning}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
 
       <div className="kpis">
         <Kpi
@@ -249,6 +276,67 @@ export default function ReportPage() {
 
       <div className="grid-2">
         <Card
+          title="Технические величины"
+          subtitle="контракт 1.2 · результат по формулам методики"
+        >
+          <dl className="kv">
+            <dt>Удельные выбросы, т CO₂-экв./(га·год)</dt>
+            <dd>{dash(report.units.e_t_co2e_ha_yr, 3)}</dd>
+            <dt>ΔC всего, т C</dt>
+            <dd>{dash(report.units.delta_c_tc_total)}</dd>
+            <dt>ΔC на гектар, т C/га</dt>
+            <dd>{dash(report.units.delta_c_tc_ha, 3)}</dd>
+            <dt>Выбросы R, т CO₂-экв.</dt>
+            <dd>{dash(report.units.r_t_co2e)}</dd>
+            <dt>Поправка H, т CO₂-экв.</dt>
+            <dd>{dash(report.units.h_t_co2e)}</dd>
+            <dt>Отношение H / R</dt>
+            <dd>{dashPct(report.units.h_over_r)}</dd>
+            <dt>Доля неопределённости</dt>
+            <dd>{dashPct(report.units.unc_share)}</dd>
+          </dl>
+          <div className="note">
+            Стоимость единиц, ₽ (низкий / базовый / высокий): {dash(report.units.v_low_rub)} /{' '}
+            {dash(report.units.v_base_rub)} / {dash(report.units.v_high_rub)}
+            <span className="pill warn note-pill">сценарная оценка</span>
+          </div>
+        </Card>
+
+        <Card title="Методика и оговорки" subtitle="не сертифицировано">
+          <div className="note" style={{ marginTop: 0 }}>
+            <b>Оценка сценарная и не является верифицированным отчётом.</b>
+          </div>
+          {methodology?.method && (
+            <p className="hint" style={{ marginTop: 12 }}>
+              <b>Метод:</b> {methodology.method}
+            </p>
+          )}
+          {methodology && methodology.assumptions.length > 0 && (
+            <div className="note">
+              <b>Допущения</b>
+              <ul className="clean-list">
+                {methodology.assumptions.map((item, index) => (
+                  <li key={`assumption-${index}`}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {methodology && methodology.limitations.length > 0 && (
+            <div className="note">
+              <b>Ограничения</b>
+              <ul className="clean-list">
+                {methodology.limitations.map((item, index) => (
+                  <li key={`limitation-${index}`}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {methodology?.disclaimer && <div className="note">{methodology.disclaimer}</div>}
+        </Card>
+      </div>
+
+      <div className="grid-2">
+        <Card
           title="Участки расчёта"
           subtitle="геометрия запроса и AOI"
           action={<span className="muted">{report.input.aoi_ids.length} AOI</span>}
@@ -258,13 +346,14 @@ export default function ReportPage() {
             value={report.input.geometry ?? null}
             readOnly
             selectedIds={report.input.aoi_ids}
+            changes={features}
           />
         </Card>
 
         <Card
           title="Запас по участкам"
           subtitle={`${report.stock.year} · пул ${report.stock.pool}${
-            report.stock.total_tc === null ? '' : ` · всего ${fmt(report.stock.total_tc)} т C`
+            report.stock.total_tc == null ? '' : ` · всего ${fmt(report.stock.total_tc)} т C`
           }`}
         >
           {report.stock.by_aoi.length === 0 ? (
@@ -296,6 +385,10 @@ export default function ReportPage() {
               </table>
             </div>
           )}
+          <p className="hint" style={{ marginTop: 10 }}>
+            Площадь с пригодными данными: {dash(report.stock.suitable_area_ha, 1)} га · доля:{' '}
+            {dashPct(report.stock.suitable_data_share)}
+          </p>
         </Card>
       </div>
 
@@ -323,7 +416,7 @@ export default function ReportPage() {
               </thead>
               <tbody>
                 {features.map((feature, index) => (
-                  <tr key={index}>
+                  <tr key={`change-${index}`}>
                     <td className="num">{fmt(feature.properties.area_ha, 1)}</td>
                     <td>
                       {fmtDate(feature.properties.date_min)} — {fmtDate(feature.properties.date_max)}

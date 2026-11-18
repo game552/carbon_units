@@ -22,9 +22,10 @@ export interface AoiFeature {
 
 export interface AoiStock {
   aoi_id: string;
-  current_tc_ha: number | null;
+  // В контракте 1.2 поля обязательны и не равны null (непустой запас по AOI).
+  current_tc_ha: number;
   area_ha: number;
-  total_tc: number | null;
+  total_tc: number;
 }
 
 export interface YearlyPoint {
@@ -44,6 +45,13 @@ export interface ChangeProps {
   evidence: string[];
 }
 
+export interface ChangeFeature {
+  type: 'Feature';
+  // Контракт 1.2: геометрия необязательна — событие может быть только в атрибутах.
+  geometry: Geometry | null;
+  properties: ChangeProps;
+}
+
 export interface SourceInfo {
   name: string;
   version: string;
@@ -52,36 +60,70 @@ export interface SourceInfo {
   uri?: string | null;
 }
 
+export interface InputInfo {
+  aoi_ids: string[];
+  area_ha: number;
+  year_start: number;
+  year_end: number;
+  geometry?: Geometry | null;
+}
+
+export interface StockInfo {
+  current_tc_ha: number | null;
+  year: number;
+  pool: string;
+  total_tc: number | null;
+  by_aoi: AoiStock[];
+  // Контракт 1.2: площадь с пригодными данными и её доля от input.area_ha.
+  suitable_area_ha?: number | null;
+  suitable_data_share?: number | null;
+}
+
+export interface UncertaintyInfo {
+  lower: number;
+  upper: number;
+  label: string;
+  is_scenario: boolean;
+  unit: string;
+}
+
+export interface UnitsInfo {
+  agb: string;
+  stock: string;
+  emissions: string;
+  area: string;
+  unit: string;
+  potential_units: number;
+  buffer_t_co2e: number | null;
+  r_adj_t_co2e: number | null;
+  // Контракт 1.2: технические величины, необязательные для старых отчётов.
+  e_t_co2e_ha_yr?: number | null;
+  delta_c_tc_total?: number | null;
+  delta_c_tc_ha?: number | null;
+  r_t_co2e?: number | null;
+  h_t_co2e?: number | null;
+  h_over_r?: number | null;
+  unc_share?: number | null;
+  v_low_rub?: number | null;
+  v_base_rub?: number | null;
+  v_high_rub?: number | null;
+}
+
+export interface MethodologyInfo {
+  method?: string | null;
+  assumptions: string[];
+  limitations: string[];
+  disclaimer: string;
+}
+
 export interface Report {
   calc_id: string;
   status: Status;
   status_reason: string | null;
-  input: {
-    aoi_ids: string[];
-    area_ha: number;
-    year_start: number;
-    year_end: number;
-    geometry?: Geometry | null;
-  };
-  stock: {
-    current_tc_ha: number | null;
-    year: number;
-    pool: string;
-    total_tc: number | null;
-    by_aoi: AoiStock[];
-  };
-  uncertainty: {
-    lower: number;
-    upper: number;
-    label: string;
-    is_scenario: boolean;
-    unit: string;
-  };
-  units: {
-    potential_units: number;
-    buffer_t_co2e: number | null;
-    r_adj_t_co2e: number | null;
-  };
+  input: InputInfo;
+  stock: StockInfo;
+  uncertainty: UncertaintyInfo;
+  units: UnitsInfo;
   yearly: {
     points: YearlyPoint[];
     cumulative_delta_tc_ha: number;
@@ -89,7 +131,7 @@ export interface Report {
   };
   changes_geojson: {
     type: 'FeatureCollection';
-    features: Array<{ geometry: unknown; properties: ChangeProps }>;
+    features: ChangeFeature[];
   };
   sources: SourceInfo[];
   dates: {
@@ -111,4 +153,7 @@ export interface Report {
     lk: number;
   };
   schema_version: string;
+  // Контракт 1.2: предупреждения и оговорки методики (необязательны).
+  warnings?: string[];
+  methodology?: MethodologyInfo | null;
 }

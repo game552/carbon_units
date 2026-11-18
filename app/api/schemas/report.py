@@ -26,7 +26,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 # необязательна (площадь события — в properties); stock.current_tc_ha может
 # быть null при отсутствии данных; YearlySeries.points может быть пустым;
 # в ParamsInfo добавлены cf_agb/unc_stop_ratio/lk.
-SCHEMA_VERSION = "1.1"
+# 1.2 (аддитивно): в UnitsInfo добавлены технические величины (E, ΔC, R, H,
+# H/R, доля неопределённости, стоимости), в StockInfo — пригодная площадь и
+# доля пригодных данных, в корне — warnings и methodology (MethodologyInfo).
+# Новые поля необязательны, поэтому payload'ы 1.1 остаются валидными.
+SCHEMA_VERSION = "1.2"
 
 # Ссылка на мета-схему, которую кладём в сгенерированный JSON Schema.
 JSON_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
@@ -94,6 +98,8 @@ class StockInfo(_StrictModel):
 
     ``current_tc_ha`` равен ``None``, если наблюдаемых данных нет: нулевой
     запас в этом случае был бы фиктивной величиной, а не измерением.
+    ``suitable_area_ha`` — площадь, по которой есть пригодные данные;
+    ``suitable_data_share`` — её доля от ``input.area_ha`` (0..1).
     """
 
     current_tc_ha: float | None = Field(ge=0)
@@ -101,6 +107,8 @@ class StockInfo(_StrictModel):
     pool: str = "AGB"
     total_tc: float | None = Field(default=None, ge=0)
     by_aoi: list[AoiStock] = Field(default_factory=list)
+    suitable_area_ha: float | None = Field(default=None, ge=0)
+    suitable_data_share: float | None = Field(default=None, ge=0, le=1)
 
 
 class UncertaintyInfo(_StrictModel):
@@ -120,7 +128,15 @@ class UncertaintyInfo(_StrictModel):
 
 
 class UnitsInfo(_StrictModel):
-    """Единицы измерения и результат в потенциальных единицах."""
+    """Единицы измерения и результат в потенциальных единицах.
+
+    Технические величины (срез 1.2) необязательны: старые отчёты их не
+    содержат. ``e_t_co2e_ha_yr`` — годовые удельные выбросы;
+    ``delta_c_tc_total``/``delta_c_tc_ha`` — изменение запаса всего и на гектар;
+    ``r_t_co2e``/``h_t_co2e`` — выбросы и поправка на неопределённость (т CO2-экв.);
+    ``h_over_r`` — их отношение; ``unc_share`` — доля неопределённости;
+    ``v_*_rub`` — стоимость единиц по низкому/базовому/высокому сценарию, ₽.
+    """
 
     agb: str = "т C"
     stock: str = "т C/га"
@@ -130,6 +146,16 @@ class UnitsInfo(_StrictModel):
     potential_units: int = Field(ge=0)
     buffer_t_co2e: float | None = None
     r_adj_t_co2e: float | None = None
+    e_t_co2e_ha_yr: float | None = None
+    delta_c_tc_total: float | None = None
+    delta_c_tc_ha: float | None = None
+    r_t_co2e: float | None = None
+    h_t_co2e: float | None = None
+    h_over_r: float | None = None
+    unc_share: float | None = None
+    v_low_rub: float | None = None
+    v_base_rub: float | None = None
+    v_high_rub: float | None = None
 
 
 class YearlyPoint(_StrictModel):
@@ -233,6 +259,19 @@ class ParamsInfo(_StrictModel):
     price_high: float | None = Field(default=None, ge=0)
 
 
+class MethodologyInfo(_StrictModel):
+    """Оговорки методики: допущения, ограничения и дисклеймер.
+
+    ``method`` необязателен — краткое имя методики. Списки допускаются
+    пустыми: отчёт может их не детализировать.
+    """
+
+    assumptions: list[str] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+    disclaimer: str
+    method: str | None = None
+
+
 class Report(_StrictModel):
     """Корневой отчёт о расчёте потенциальных углеродных единиц."""
 
@@ -249,6 +288,8 @@ class Report(_StrictModel):
     dates: DatesInfo
     params: ParamsInfo
     schema_version: str = Field(pattern=r"^\d+\.\d+$")
+    warnings: list[str] = Field(default_factory=list)
+    methodology: MethodologyInfo | None = None
 
     @model_validator(mode="after")
     def _check_status_reason(self) -> "Report":

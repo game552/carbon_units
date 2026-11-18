@@ -40,5 +40,6 @@ opencode.json
 tests
 .env
 .env.*
-# Фронтенд собирается отдельным образом (web/Dockerfile).
+# Фронтенд собирается отдельным образом из каталога web: у него свой контекст,
+# web/Dockerfile и web/.dockerignore, в контекст API этот каталог не нужен.
 web

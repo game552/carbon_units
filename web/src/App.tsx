@@ -1,4 +1,4 @@
-import { Route, Routes } from 'react-router-dom';
+import { Navigate, Route, Routes } from 'react-router-dom';
 import Layout from './components/Layout';
 import HistoryPage from './pages/HistoryPage';
 import NewCalcPage from './pages/NewCalcPage';
@@ -11,6 +11,8 @@ export default function App() {
         <Route path="/" element={<HistoryPage />} />
         <Route path="/new" element={<NewCalcPage />} />
         <Route path="/calc/:id" element={<ReportPage />} />
+        {/* Неизвестные пути возвращаем на историю расчётов. */}
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </Layout>
   );

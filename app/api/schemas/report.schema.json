@@ -248,6 +248,47 @@
       "title": "InputInfo",
       "type": "object"
     },
+    "MethodologyInfo": {
+      "additionalProperties": false,
+      "description": "Оговорки методики: допущения, ограничения и дисклеймер.\n\n``method`` необязателен — краткое имя методики. Списки допускаются\nпустыми: отчёт может их не детализировать.",
+      "properties": {
+        "assumptions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Assumptions",
+          "type": "array"
+        },
+        "limitations": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Limitations",
+          "type": "array"
+        },
+        "disclaimer": {
+          "title": "Disclaimer",
+          "type": "string"
+        },
+        "method": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Method"
+        }
+      },
+      "required": [
+        "disclaimer"
+      ],
+      "title": "MethodologyInfo",
+      "type": "object"
+    },
     "ParamsInfo": {
       "additionalProperties": false,
       "description": "Параметры расчёта (синхронны с parameters.csv).",
@@ -398,7 +439,7 @@
     },
     "StockInfo": {
       "additionalProperties": false,
-      "description": "Текущая масса на отчётный год (по умолчанию 2024) в т C/га.\n\n``current_tc_ha`` равен ``None``, если наблюдаемых данных нет: нулевой\nзапас в этом случае был бы фиктивной величиной, а не измерением.",
+      "description": "Текущая масса на отчётный год (по умолчанию 2024) в т C/га.\n\n``current_tc_ha`` равен ``None``, если наблюдаемых данных нет: нулевой\nзапас в этом случае был бы фиктивной величиной, а не измерением.\n``suitable_area_ha`` — площадь, по которой есть пригодные данные;\n``suitable_data_share`` — её доля от ``input.area_ha`` (0..1).",
       "properties": {
         "current_tc_ha": {
           "anyOf": [
@@ -441,6 +482,33 @@
           },
           "title": "By Aoi",
           "type": "array"
+        },
+        "suitable_area_ha": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Suitable Area Ha"
+        },
+        "suitable_data_share": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Suitable Data Share"
         }
       },
       "required": [
@@ -486,7 +554,7 @@
     },
     "UnitsInfo": {
       "additionalProperties": false,
-      "description": "Единицы измерения и результат в потенциальных единицах.",
+      "description": "Единицы измерения и результат в потенциальных единицах.\n\nТехнические величины (срез 1.2) необязательны: старые отчёты их не\nсодержат. ``e_t_co2e_ha_yr`` — годовые удельные выбросы;\n``delta_c_tc_total``/``delta_c_tc_ha`` — изменение запаса всего и на гектар;\n``r_t_co2e``/``h_t_co2e`` — выбросы и поправка на неопределённость (т CO2-экв.);\n``h_over_r`` — их отношение; ``unc_share`` — доля неопределённости;\n``v_*_rub`` — стоимость единиц по низкому/базовому/высокому сценарию, ₽.",
       "properties": {
         "agb": {
           "default": "т C",
@@ -541,6 +609,126 @@
           ],
           "default": null,
           "title": "R Adj T Co2E"
+        },
+        "e_t_co2e_ha_yr": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "E T Co2E Ha Yr"
+        },
+        "delta_c_tc_total": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Delta C Tc Total"
+        },
+        "delta_c_tc_ha": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Delta C Tc Ha"
+        },
+        "r_t_co2e": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "R T Co2E"
+        },
+        "h_t_co2e": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "H T Co2E"
+        },
+        "h_over_r": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "H Over R"
+        },
+        "unc_share": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Unc Share"
+        },
+        "v_low_rub": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "V Low Rub"
+        },
+        "v_base_rub": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "V Base Rub"
+        },
+        "v_high_rub": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "V High Rub"
         }
       },
       "required": [
@@ -667,6 +855,24 @@
       "pattern": "^\\d+\\.\\d+$",
       "title": "Schema Version",
       "type": "string"
+    },
+    "warnings": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Warnings",
+      "type": "array"
+    },
+    "methodology": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MethodologyInfo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     }
   },
   "required": [

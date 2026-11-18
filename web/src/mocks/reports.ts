@@ -1,8 +1,17 @@
 import sample from './sample_report.json';
-import type { Report, Status } from '../types';
+import type { MethodologyInfo, Report, Status } from '../types';
 
-// Демо-данные: валидный отчёт контракта v1.1 из tests/fixtures.
+// Демо-данные: валидный отчёт контракта v1.2 (как в tests/fixtures).
 const base = sample as unknown as Report;
+
+// Оговорки методики общие для демо-отчётов; в 1.2 поле необязательное.
+const baseMethodology: MethodologyInfo = base.methodology ?? {
+  method: null,
+  assumptions: [],
+  limitations: [],
+  disclaimer:
+    'Оценка носит сценарный характер и не является отчётом по стандарту VCS.',
+};
 
 const points2024 = base.yearly.points.filter((point) => point.year <= 2024);
 const cumulativeDelta2024 =
@@ -17,6 +26,8 @@ const cumulativeEmissions2024 = points2024.reduce(
 export const reportPartial: Report = {
   ...base,
   calc_id: 'demo-partial',
+  warnings: base.warnings ?? [],
+  methodology: baseMethodology,
 };
 
 export const reportOk: Report = {
@@ -25,12 +36,30 @@ export const reportOk: Report = {
   status: 'ok',
   status_reason: null,
   input: { ...base.input, year_end: 2024 },
+  units: {
+    ...base.units,
+    // Горизонт 2019–2024: те же ставки, но без экстраполяции на 2029 год.
+    potential_units: 13095,
+    buffer_t_co2e: 2310.946,
+    r_adj_t_co2e: 15406.31,
+    delta_c_tc_total: -4001.65,
+    delta_c_tc_ha: -1.45435,
+    r_t_co2e: 14672.676,
+    h_t_co2e: 733.634,
+    h_over_r: 0.05,
+    unc_share: 0.05,
+    v_low_rub: 6547500,
+    v_base_rub: 19642500,
+    v_high_rub: 52380000,
+  },
   yearly: {
     points: points2024,
     cumulative_delta_tc_ha: cumulativeDelta2024,
     cumulative_emissions_t_co2e: cumulativeEmissions2024,
   },
   dates: { ...base.dates, scenario_end_year: 2024 },
+  warnings: [],
+  methodology: baseMethodology,
 };
 
 export const reportFailed: Report = {
@@ -45,6 +74,8 @@ export const reportFailed: Report = {
     pool: 'AGB',
     total_tc: null,
     by_aoi: [],
+    suitable_area_ha: null,
+    suitable_data_share: null,
   },
   uncertainty: {
     lower: 0,
@@ -58,6 +89,16 @@ export const reportFailed: Report = {
     potential_units: 0,
     buffer_t_co2e: null,
     r_adj_t_co2e: null,
+    e_t_co2e_ha_yr: null,
+    delta_c_tc_total: null,
+    delta_c_tc_ha: null,
+    r_t_co2e: null,
+    h_t_co2e: null,
+    h_over_r: null,
+    unc_share: null,
+    v_low_rub: null,
+    v_base_rub: null,
+    v_high_rub: null,
   },
   yearly: {
     points: [],
@@ -73,6 +114,14 @@ export const reportFailed: Report = {
       date: base.dates.computed_at.slice(0, 10),
     },
   ],
+  warnings: ['расчёт не выполнен: исходные данные AOI недоступны'],
+  methodology: {
+    ...baseMethodology,
+    limitations: [
+      ...baseMethodology.limitations,
+      'без данных AOI запас и потенциальные единицы не рассчитываются',
+    ],
+  },
 };
 
 export const reportFor = (status: Status): Report => {
@@ -91,7 +140,7 @@ export interface HistoryRow {
   years: string;
 }
 
-// История в демо-режиме: реальный GET /calcs в API пока не реализован.
+// История в демо-режиме: демонстрационные строки вместо ответа GET /calcs.
 export const history: HistoryRow[] = [
   {
     id: 'demo-partial',

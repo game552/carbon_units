@@ -1,11 +1,11 @@
-# JSON-контракт отчёта (срез S1)
+# JSON-контракт отчёта и списков (версия 1.2)
 
 Контракт описывает ответ API с результатом расчёта потенциальных углеродных
 единиц. Источник истины — Pydantic-модели в `app/api/schemas/report.py`;
 `app/api/schemas/report.schema.json` — сгенерированная из них JSON Schema
 (draft 2020-12). Образец — `tests/fixtures/sample_report.json`.
 
-Текущая версия контракта — **1.1** (`SCHEMA_VERSION`).
+Текущая версия контракта — **1.2** (`SCHEMA_VERSION`).
 
 ## Корневой объект `Report`
 
@@ -23,6 +23,8 @@
 | `sources` | `SourceInfo[]` | Источники: имя, версия, sha256, дата |
 | `dates` | `DatesInfo` | Дата расчёта и ключевые годы |
 | `params` | `ParamsInfo` | Параметры расчёта (синхронны с `parameters.csv`) |
+| `warnings` | string[] | Предупреждения расчёта (по умолчанию `[]`) |
+| `methodology` | `MethodologyInfo` \| null | Допущения, ограничения и дисклеймер методики |
 | `schema_version` | string `major.minor` | Версия контракта |
 
 ## Вложенные структуры
@@ -33,10 +35,16 @@
   данных нет (ноль — не измерение), `year` (по умолчанию 2024),
   `pool` (по умолчанию `AGB`), необязательный агрегат `total_tc` (т C) и
   разбивка `by_aoi[]` (`aoi_id`, `current_tc_ha`, `area_ha`, `total_tc`).
+  Необязательные `suitable_area_ha` (га, ≥ 0) и `suitable_data_share`
+  (доля пригодных данных, 0…1) описывают покрытие данными.
 - **`UncertaintyInfo`**: `lower`, `upper` (т CO2-экв.), `label`
   (по умолчанию `"сценарный"`), `is_scenario`, `unit`.
 - **`UnitsInfo`**: подписи единиц (`agb`, `stock`, `emissions`, `area`,
   `unit`) и результат (`potential_units`, `buffer_t_co2e`, `r_adj_t_co2e`).
+  Необязательные технические величины: `e_t_co2e_ha_yr` (т CO2-экв./га·год),
+  `delta_c_tc_total` (т C), `delta_c_tc_ha` (т C/га), `r_t_co2e` и `h_t_co2e`
+  (т CO2-экв.), `h_over_r`, `unc_share`, а также стоимости `v_low_rub`,
+  `v_base_rub`, `v_high_rub` (₽). Отсутствие значения — `null`.
 - **`YearlySeries`**: `points[]` (`year`, `stock_tc_ha`, `delta_tc_ha`,
   `emissions_t_co2e`), а также отдельные `cumulative_delta_tc_ha` и
   `cumulative_emissions_t_co2e`. Годовые и накопленные величины не смешиваются.
@@ -54,6 +62,52 @@
 - **`ParamsInfo`**: `c_to_co2`, `unc_threshold`, `buffer_share`,
   `issue_share`, `cf_agb`, `unc_stop_ratio`, `lk`, `price_low`, `price_base`,
   `price_high` (провенанс параметров методики виден в отчёте).
+- **`MethodologyInfo`**: `assumptions[]`, `limitations[]`, `disclaimer`
+  (обязательны; списки могут быть пустыми) и необязательный `method`.
+  Отсутствие `methodology` в отчёте допустимо.
+
+## Период расчёта
+
+`POST /calculate` принимает `year_start` и `year_end` в диапазоне 1900…2100.
+Период **строгий**: `year_end > year_start`. Нарушение (в том числе
+`year_end == year_start`) отклоняется валидацией запроса с HTTP `422`,
+partial-отчёт не создаётся — расчёт с `dt = 0` не имеет смысла.
+
+## Эндпоинты-списки
+
+Это не часть `Report`, а вспомогательные ответы для фронтенда. Обе схемы
+(`app/api/schemas/lists.py`) используют `extra="forbid"`.
+
+### `GET /calcs` — история расчётов
+
+Параметры запроса:
+
+| Параметр | Тип | По умолчанию | Ограничения |
+| --- | --- | --- | --- |
+| `limit` | int | `50` | `1…200` (размер страницы) |
+| `offset` | int | `0` | `≥ 0` |
+| `status` | string \| null | `null` | `ok` \| `partial` \| `failed` |
+
+Ответ `CalcList`: `items[]` (новые сверху), `total` (всего записей с учётом
+фильтра), `limit`, `offset`. Элемент `CalcSummary`:
+
+| Поле | Тип | Назначение |
+| --- | --- | --- |
+| `calc_id` | UUID | Идентификатор расчёта |
+| `status` | `ok` \| `partial` \| `failed` | Статус |
+| `status_reason` | string \| null | Причина статуса |
+| `created_at` | datetime \| null | Время сохранения (UTC) |
+| `area_ha` | float \| null | Площадь входа |
+| `aoi_ids` | string[] | Участки |
+| `year_start`, `year_end` | int \| null | Период |
+| `potential_units` | int | Потенциальные единицы |
+
+### `GET /aoi` — доступные участки
+
+Параметров нет. Ответ `AoiList`: `items[]`, где `AoiInfo` содержит
+`aoi_id` (string), `area_ha` (float, га) и необязательную `geometry`
+(GeoJSON `Polygon`/`MultiPolygon` или `null`) для карты. Данные берутся из
+`areas.geojson`; без `app/data` список пуст (`items: []`), ошибки нет.
 
 ## Строгость
 
@@ -92,6 +146,13 @@
 
 ## История версий
 
+- **1.2** — аддитивное расширение: в `UnitsInfo` добавлены необязательные
+  `e_t_co2e_ha_yr`, `delta_c_tc_total`, `delta_c_tc_ha`, `r_t_co2e`,
+  `h_t_co2e`, `h_over_r`, `unc_share`, `v_low_rub`, `v_base_rub`,
+  `v_high_rub`; в `StockInfo` — `suitable_area_ha`, `suitable_data_share`;
+  в корне — `warnings` (по умолчанию `[]`) и `methodology`
+  (`MethodologyInfo` или `null`). Новых обязательных полей нет, поэтому
+  payload'ы 1.1 остаются валидными. Это `minor`.
 - **1.1** — `status_reason` разрешён при `status="ok"`; `ChangeFeature.geometry`
   стала необязательной (площадь события — в `properties`); `StockInfo.current_tc_ha`
   (тип `float | null`) может быть `null`; `YearlySeries.points` может быть

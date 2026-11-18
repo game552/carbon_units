@@ -3,12 +3,28 @@
 Модуль не выполняет сетевых вызовов и не читает растры при импорте.
 """
 
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api.deps import get_session
+from app.api.main import app
+from app.db.base import Base
 
 # Опорный файл данных: если его нет, значит клон «чистый» (данные не в git).
 _DATA_ANCHOR = Path(__file__).resolve().parents[1] / "app" / "data" / "areas.geojson"
+
+# Образцы отчёта: в тестах контракта и в моках веба (дрейф-тест).
+SAMPLE_PATH = Path(__file__).resolve().parent / "fixtures" / "sample_report.json"
+WEB_SAMPLE_PATH = (
+    Path(__file__).resolve().parents[1] / "web" / "src" / "mocks" / "sample_report.json"
+)
 
 # Маркер для тестов, которым нужны реальные данные из ``app/data``.
 # Такие тесты пропускаются на чистом клоне; логика пропуска — в хуке ниже.
@@ -62,3 +78,62 @@ def baseline_path(data_dir: Path) -> Path:
 def params_path(data_dir: Path) -> Path:
     """Путь к таблице параметров методики."""
     return data_dir / "methodology" / "parameters.csv"
+
+
+@pytest.fixture()
+def session_factory() -> Iterator[sessionmaker]:
+    """Фабрика сессий поверх in-memory SQLite (боевая БД не создаётся).
+
+    Одна и та же фабрика переиспользуется клиентом API и тестами, которые
+    наполняют БД напрямую: ``StaticPool`` держит единое соединение, поэтому
+    записи видны и через подменённую зависимость сессии.
+    """
+    engine = create_engine(
+        "sqlite://",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    try:
+        yield sessionmaker(bind=engine, expire_on_commit=False)
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture()
+def client(session_factory: sessionmaker) -> Iterator[TestClient]:
+    """Клиент API с БД в памяти: сессия запроса подменяется фабрикой."""
+
+    def override_session() -> Iterator[Session]:
+        session = session_factory()
+        try:
+            yield session
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_session] = override_session
+    try:
+        with TestClient(app) as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.pop(get_session, None)
+
+
+@pytest.fixture()
+def valid_payload() -> dict[str, Any]:
+    """Корректное тело запроса на расчёт."""
+    return {
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [
+                [[30.0, 56.0], [40.0, 56.0], [40.0, 60.0], [30.0, 60.0], [30.0, 56.0]]
+            ],
+        },
+        "year_start": 2019,
+        "year_end": 2029,
+        "aoi_ids": ["RU_TVER_01", "RU_VOLOGDA_02"],
+    }
