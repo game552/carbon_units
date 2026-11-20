@@ -8,10 +8,11 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import update
 from sqlalchemy.orm import sessionmaker
 
 from app.api.routes import history as history_route
-from app.db import repository
+from app.db import models, repository
 from app.service.aoi_service import list_aois
 
 
@@ -108,6 +109,39 @@ def test_calcs_filter_and_pagination(
     assert len(last["items"]) == 1
 
 
+def test_calcs_tolerates_non_object_report_json(
+    client: TestClient, session_factory: sessionmaker
+) -> None:
+    """Валидный JSON-не-объект в снапшоте не роняет ``GET /calcs``."""
+    with session_factory() as session:
+        calc_id = repository.save_calc(_seeded_report("ok", 2024), session=session)
+        # Дочерних строк нет, поэтому карточка возьмёт снапшот.
+        session.execute(
+            models.CalcInputAoi.__table__.delete().where(
+                models.CalcInputAoi.calc_id == calc_id
+            )
+        )
+        session.execute(
+            models.CalcUnits.__table__.delete().where(
+                models.CalcUnits.calc_id == calc_id
+            )
+        )
+        session.execute(
+            update(models.Calc)
+            .where(models.Calc.calc_id == calc_id)
+            .values(report_json="[1]")
+        )
+        session.commit()
+
+    response = client.get("/calcs")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 1
+    assert body["items"][0]["aoi_ids"] == []
+    assert body["items"][0]["potential_units"] == 0
+
+
 def test_calcs_rejects_invalid_status(client: TestClient) -> None:
     """Недопустимый статус отвергается валидацией FastAPI."""
     assert client.get("/calcs?status=unknown").status_code == 422
@@ -121,7 +155,7 @@ def test_aoi_route_returns_items(
     monkeypatch.setattr(
         history_route,
         "list_aois",
-        lambda: [{"aoi_id": "RU_TEST_01", "area_ha": 12.5}],
+        lambda **kwargs: [{"aoi_id": "RU_TEST_01", "area_ha": 12.5}],
     )
     response = client.get("/aoi")
     assert response.status_code == 200
@@ -134,7 +168,7 @@ def test_aoi_route_empty_when_no_data(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Без areas.geojson справочник пустой, а не 500."""
-    monkeypatch.setattr(history_route, "list_aois", lambda: [])
+    monkeypatch.setattr(history_route, "list_aois", lambda **kwargs: [])
     response = client.get("/aoi")
     assert response.status_code == 200
     assert response.json() == {"items": []}

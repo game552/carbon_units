@@ -59,6 +59,15 @@ from app.core.changes import changes_features
 from app.core.geometry import load_polygon, polygon_area_ha, split_by_aoi
 from app.core.methodology import area_warnings, methodology_info
 from app.core.params import load_params
+from app.core.reference import (
+    AREAS_FILENAME,
+    BASELINE_RELPATH,
+    CATALOG_FILENAME,
+    DB_SOURCE_NAME,
+    PARAMS_RELPATH,
+    ReferenceData,
+    ReferenceDataUnavailable,
+)
 from app.core.report import build_stock_info, build_yearly_series
 from app.core.stock import (
     DEFAULT_DATA_DIR,
@@ -77,12 +86,6 @@ from scripts.carbon_units import (
     baseline_emissions,
     calc_units,
 )
-
-# Имена файлов методики и данных внутри каталога данных.
-AREAS_FILENAME = "areas.geojson"
-BASELINE_RELPATH = "methodology/baseline.csv"
-PARAMS_RELPATH = "methodology/parameters.csv"
-CATALOG_FILENAME = "file_catalog.csv"
 
 # Данные CCI покрывают 2019–2024: последний год — «отчётный».
 CCI_FIRST_YEAR = DEFAULT_FIRST_YEAR
@@ -260,44 +263,53 @@ def _parse_date(value: Any, fallback: date) -> date:
 
 
 def _catalog_index(catalog: Any) -> dict[str, dict[str, Any]]:
-    """Каталог в виде ``{relative_path: запись}`` для быстрого поиска."""
+    """Каталог в виде ``{relative_path: запись}`` для быстрого поиска.
+
+    Принимает как DataFrame (CSV-режим), так и список словарей (БД-режим).
+    """
     if catalog is None:
         return {}
+    if hasattr(catalog, "to_dict"):
+        records = catalog.to_dict("records")
+    else:
+        records = list(catalog)
     return {
         str(row["relative_path"]): row
-        for row in catalog.to_dict("records")
-        if row.get("relative_path") is not None
+        for row in records
+        if isinstance(row, dict) and row.get("relative_path") is not None
     }
 
 
 def _build_sources(
     aoi_ids: Sequence[str],
     *,
-    data_dir: Path,
+    reference: ReferenceData,
     catalog_path: str | Path | None,
-    baseline_path: Path,
-    params_path: Path,
+    data_dir: Path,
     computed_at: datetime,
 ) -> list[SourceInfo]:
     """Источники расчёта: SHA-256 и версии из каталога файлов.
 
-    Для каждого AOI берутся граничные годы CCI (2019 и 2024), плюс строки
-    ``baseline.csv`` и ``parameters.csv``. Файлы методики попадают в
-    ``sources`` всегда: сначала используется запись каталога, а если её нет
-    (или хеш в ней некорректен) — SHA-256 считается по самому файлу. Это
-    сохраняет провенанс методики даже для каталога только с AOI-строками.
-    Записи дедуплицируются, чтобы один файл не задваивался.
+    CSV-режим сохраняет прежний провенанс: для каждого AOI берутся граничные
+    годы CCI (2019 и 2024) плюс строки ``baseline.csv`` и ``parameters.csv``
+    (запись каталога или SHA-256 самого файла). В режиме БД к источникам CCI
+    из каталога БД добавляется запись «Справочники БД» с отпечатком
+    :meth:`ReferenceData.fingerprint` — правка справочника меняет провенанс,
+    а значит и ``input_hash`` расчёта.
     """
-    try:
-        catalog = _catalog_index(
-            load_catalog(
-                catalog_path
-                if catalog_path is not None
-                else data_dir / CATALOG_FILENAME
+    if reference.is_db:
+        catalog = _catalog_index(reference.catalog)
+    else:
+        try:
+            catalog = _catalog_index(
+                load_catalog(
+                    catalog_path
+                    if catalog_path is not None
+                    else data_dir / CATALOG_FILENAME
+                )
             )
-        )
-    except (OSError, ValueError):
-        catalog = {}
+        except (OSError, ValueError):
+            catalog = {}
 
     fallback_date = computed_at.date()
     entries: list[SourceInfo] = []
@@ -342,25 +354,38 @@ def _build_sources(
                 row.get("retrieved_or_created_date"),
             )
 
-    # Файлы методики обязательны в провенансе, независимо от AOI-строк.
-    for relative, path, name in (
-        (BASELINE_RELPATH, baseline_path, "Базовая линия методики (baseline.csv)"),
-        (PARAMS_RELPATH, params_path, "Параметры методики (parameters.csv)"),
-    ):
-        row = catalog.get(relative)
-        if row is not None and add(
-            name,
-            row.get("product_version"),
-            row.get("sha256"),
-            row.get("retrieved_or_created_date"),
+    if reference.is_db:
+        # Один отпечаток на весь набор справочников: версия «db», URI-метка
+        # источника. Хеш — 64 hex, поэтому контракт SourceInfo соблюдён.
+        add(DB_SOURCE_NAME, "db", reference.fingerprint(), fallback_date, "db:reference")
+    else:
+        # Файлы методики обязательны в провенансе, независимо от AOI-строк.
+        for relative, path, name in (
+            (
+                BASELINE_RELPATH,
+                reference.baseline_path or data_dir / BASELINE_RELPATH,
+                "Базовая линия методики (baseline.csv)",
+            ),
+            (
+                PARAMS_RELPATH,
+                reference.params_path or data_dir / PARAMS_RELPATH,
+                "Параметры методики (parameters.csv)",
+            ),
         ):
-            continue
-        try:
-            digest = sha256_file(path)
-        except OSError:
-            # Файл недоступен — пометить его в провенансе нечем.
-            continue
-        add(name, "1.0", digest, fallback_date)
+            row = catalog.get(relative)
+            if row is not None and add(
+                name,
+                row.get("product_version"),
+                row.get("sha256"),
+                row.get("retrieved_or_created_date"),
+            ):
+                continue
+            try:
+                digest = sha256_file(path)
+            except OSError:
+                # Файл недоступен — пометить его в провенансе нечем.
+                continue
+            add(name, "1.0", digest, fallback_date)
 
     if not entries:
         # Контракт требует хотя бы один источник: оставляем явную пометку.
@@ -1017,9 +1042,36 @@ def _failed_report(
 # --------------------------------------------------------------------------
 
 
+def _reference_from_csv(
+    base: Path,
+    *,
+    baseline_path: str | Path | None,
+    params_path: str | Path | None,
+    areas_path: str | Path | None,
+    catalog_path: str | Path | None,
+) -> ReferenceData:
+    """Справочники из CSV/GeoJSON с сохранением точек подмены тестов.
+
+    Загрузчики передаются явно из модуля сервиса: тесты подменяют
+    ``calc_service.load_params`` и ждут, что расчёт использует подмену.
+    """
+    return ReferenceData.from_csv(
+        data_dir=base,
+        baseline_path=baseline_path,
+        params_path=params_path,
+        areas_path=areas_path,
+        catalog_path=catalog_path,
+        params_loader=load_params,
+        baseline_loader=load_baseline_table,
+        areas_loader=_load_aoi_geometries,
+        catalog_loader=load_catalog,
+    )
+
+
 def calculate(
     request: CalculateRequest,
     *,
+    reference: ReferenceData | None = None,
     data_dir: str | Path | None = None,
     baseline_path: str | Path | None = None,
     params_path: str | Path | None = None,
@@ -1030,39 +1082,62 @@ def calculate(
 ) -> Report:
     """Считает отчёт по валидированному запросу, не обращаясь к БД.
 
+    Справочники приходят готовым :class:`ReferenceData`; без него они
+    читаются из CSV/GeoJSON (прежнее поведение CLI и тестов). Внутри функции
+    нет обращений к репозиторию/БД: загрузка из БД — забота вызывающего кода
+    (:func:`calculate_and_save`).
+
     Возвращает всегда валидный ``Report``: ошибки данных отражаются в
     ``status``/``status_reason``, а не исключениями. Параметры ``*_path``
     позволяют подменить файлы данных в тестах.
     """
     base = _resolve_data_dir(data_dir)
-    baseline_file = _resolve_path(baseline_path, base, BASELINE_RELPATH)
-    params_file = _resolve_path(params_path, base, PARAMS_RELPATH)
     when = computed_at or datetime.now(timezone.utc)
 
-    try:
-        methodology = load_params(str(params_file))
-    except (OSError, KeyError, ValueError):
-        methodology = None
-    # parameters.csv читается один раз за запрос; откат на дефолты помечается.
+    if reference is None:
+        reference = _reference_from_csv(
+            base,
+            baseline_path=baseline_path,
+            params_path=params_path,
+            areas_path=areas_path,
+            catalog_path=catalog_path,
+        )
+
+    methodology = reference.params
+    # Параметры читаются один раз за запрос; откат на дефолты помечается.
     params = _load_methodology(methodology)
     params_fallback = methodology is None
+    if params_fallback:
+        # Причина берётся из загрузчика (некорректный/отсутствующий файл),
+        # чтобы отчёт не подменял ошибку данных общим «файл недоступен».
+        detail = reference.params_error
+        params_fallback_reason = (
+            f"параметры методики недоступны: {detail}"
+            if detail
+            else "parameters.csv недоступен: используются значения параметров "
+            "по умолчанию"
+        )
+    else:
+        params_fallback_reason = None
 
     requested_aoi_ids = list(request.aoi_ids or [])
     requested_set = set(requested_aoi_ids)
+
+    def sources_for(aoi_ids: Sequence[str]) -> list[SourceInfo]:
+        """Провенанс в том же режиме, что и справочники."""
+        return _build_sources(
+            aoi_ids,
+            reference=reference,
+            catalog_path=catalog_path,
+            data_dir=base,
+            computed_at=when,
+        )
 
     try:
         query = load_polygon(request.geometry.model_dump())
         query_area = polygon_area_ha(query)
     except Exception as exc:  # некорректная геометрия не должна ломать API
         logger.warning("некорректная геометрия запроса: %s", exc)
-        sources = _build_sources(
-            requested_aoi_ids,
-            data_dir=base,
-            catalog_path=catalog_path,
-            baseline_path=baseline_file,
-            params_path=params_file,
-            computed_at=when,
-        )
         return _failed_report(
             request,
             reason=f"некорректная геометрия запроса: {exc}",
@@ -1070,31 +1145,22 @@ def calculate(
             params=params,
             methodology=methodology,
             computed_at=when,
-            sources=sources,
+            sources=sources_for(requested_aoi_ids),
         )
 
-    try:
-        aoi_geometries = _load_aoi_geometries(base, areas_path)
-    except Exception as exc:
-        logger.warning("не удалось прочитать полигоны AOI: %s", exc)
-        sources = _build_sources(
-            requested_aoi_ids,
-            data_dir=base,
-            catalog_path=catalog_path,
-            baseline_path=baseline_file,
-            params_path=params_file,
-            computed_at=when,
-        )
+    if reference.areas_error is not None:
+        logger.warning("не удалось прочитать полигоны AOI: %s", reference.areas_error)
         return _failed_report(
             request,
-            reason=f"не удалось прочитать полигоны AOI: {exc}",
+            reason=f"не удалось прочитать полигоны AOI: {reference.areas_error}",
             area_ha=query_area,
             params=params,
             methodology=methodology,
             computed_at=when,
-            sources=sources,
+            sources=sources_for(requested_aoi_ids),
         )
 
+    aoi_geometries = dict(reference.aoi_geometries)
     known_aoi_ids = set(aoi_geometries)
     if requested_set:
         aoi_geometries = {
@@ -1108,28 +1174,31 @@ def calculate(
     part_aoi_ids = {str(item["aoi_id"]) for item in raw_parts}
 
     # Запрошенные, но не посчитанные AOI не выпадают молча.
+    # В режиме БД «areas.geojson» не упоминаем: справочник источник — БД.
+    aoi_catalog = "справочнике (БД)" if reference.is_db else "areas.geojson"
     missing_reasons: list[str] = []
     for aoi_id in sorted(requested_set - known_aoi_ids):
-        missing_reasons.append(f"AOI {aoi_id} отсутствует в areas.geojson")
+        missing_reasons.append(f"AOI {aoi_id} отсутствует в {aoi_catalog}")
     for aoi_id in sorted((requested_set & known_aoi_ids) - part_aoi_ids):
         missing_reasons.append(
             f"полигон запроса не пересекается с AOI {aoi_id}"
         )
 
-    sources = _build_sources(
-        [str(part["aoi_id"]) for part in raw_parts] or requested_aoi_ids,
-        data_dir=base,
-        catalog_path=catalog_path,
-        baseline_path=baseline_file,
-        params_path=params_file,
-        computed_at=when,
+    sources = sources_for(
+        [str(part["aoi_id"]) for part in raw_parts] or requested_aoi_ids
     )
 
     if not raw_parts:
-        no_intersection = (
-            "полигон запроса не пересекается ни с одним AOI из "
-            "areas.geojson; расчёт единиц невозможен"
-        )
+        if reference.is_db:
+            no_intersection = (
+                "полигон запроса не пересекается ни с одним AOI из "
+                "справочника (БД); расчёт единиц невозможен"
+            )
+        else:
+            no_intersection = (
+                "полигон запроса не пересекается ни с одним AOI из "
+                "areas.geojson; расчёт единиц невозможен"
+            )
         return _failed_report(
             request,
             reason="; ".join([no_intersection, *missing_reasons]),
@@ -1140,19 +1209,19 @@ def calculate(
             sources=sources,
         )
 
-    try:
-        table = load_baseline_table(str(baseline_file))
-    except (OSError, BaselineError, ValueError) as exc:
-        logger.warning("не удалось прочитать таблицу базовой линии: %s", exc)
+    if reference.baseline_table is None:
+        reason = reference.baseline_error or "данные базовой линии недоступны"
+        logger.warning("не удалось прочитать таблицу базовой линии: %s", reason)
         return _failed_report(
             request,
-            reason=f"не удалось прочитать таблицу базовой линии: {exc}",
+            reason=f"не удалось прочитать таблицу базовой линии: {reason}",
             area_ha=sum(float(part["area_ha"]) for part in raw_parts),
             params=params,
             methodology=methodology,
             computed_at=when,
             sources=sources,
         )
+    table = reference.baseline_table
 
     parts = [
         _collect_part(
@@ -1168,11 +1237,8 @@ def calculate(
     ]
 
     reasons: list[str] = []
-    if params_fallback:
-        reasons.append(
-            "parameters.csv недоступен: используются значения параметров "
-            "по умолчанию"
-        )
+    if params_fallback_reason:
+        reasons.append(params_fallback_reason)
     reasons.extend(missing_reasons)
     for part in parts:
         reasons.extend(part.errors)
@@ -1224,12 +1290,14 @@ def calculate(
         status = ReportStatus.PARTIAL
         status_reason = "; ".join(dict.fromkeys(reasons)) or FORECAST_REASON
 
-    # Откат на дефолтные параметры виден и при успешном расчёте.
+    # Откат на дефолтные параметры виден и не выдаётся за полноценный расчёт.
+    # Причины, уже собранные по ходу расчёта (например, недоступность
+    # изменений), не затираются: они объединяются с причиной отката.
     if params_fallback and status is ReportStatus.OK:
-        status_reason = (
-            "parameters.csv недоступен: используются значения параметров "
-            "по умолчанию"
-        )
+        status = ReportStatus.PARTIAL
+        status_reason = "; ".join(
+            dict.fromkeys(item for item in (params_fallback_reason, *reasons) if item)
+        ) or params_fallback_reason
 
     # Недоступность изменений не понижает статус: контракт разрешает
     # ``status_reason`` при ``ok``, поэтому причина просто добавляется.
@@ -1356,19 +1424,77 @@ def calculate(
     )
 
 
+def _unavailable_reference_report(
+    request: CalculateRequest,
+    *,
+    reason: str,
+    computed_at: datetime,
+) -> Report:
+    """Валидный ``failed``-отчёт, когда справочников в БД не хватает.
+
+    Считаем площадь запроса «по возможности»: геометрия может быть
+    некорректной, но отчёт всё равно обязан остаться валидным по контракту.
+    """
+    area_ha = 1.0
+    try:
+        area_ha = polygon_area_ha(load_polygon(request.geometry.model_dump()))
+    except Exception:  # площадь — необязательная деталь отчёта об отказе
+        pass
+    return _failed_report(
+        request,
+        reason=reason,
+        area_ha=area_ha,
+        params=Params(),
+        methodology=None,
+        computed_at=computed_at,
+        sources=[
+            SourceInfo(
+                name=DB_SOURCE_NAME,
+                version="недоступны",
+                sha256="0" * 64,
+                date=computed_at.date(),
+                uri="db:reference",
+            )
+        ],
+    )
+
+
 def calculate_and_save(
     request: CalculateRequest,
     session: Session,
     **options: Any,
 ) -> Report:
-    """Считает отчёт и сохраняет его через репозиторий в переданной сессии.
+    """Считает отчёт по справочникам из БД и сохраняет его в переданной сессии.
+
+    Справочники читаются через :meth:`ReferenceData.from_db`; растры и прочие
+    файлы — с диска по ``data_dir``. Если справочников в БД не хватает,
+    возвращается валидный ``failed``-отчёт с причиной (не исключение и не 500).
 
     Сессией управляет вызывающий код (dependency API или тестовая фикстура):
     функция только делает ``flush`` через репозиторий, коммит — на вызывающем.
     Если для входа уже есть запись (идемпотентность по хешу), возвращается
     сохранённый отчёт с тем же ``calc_id``.
     """
-    report = calculate(request, **options)
+    reference = options.pop("reference", None)
+    when = options.get("computed_at") or datetime.now(timezone.utc)
+
+    if reference is None:
+        try:
+            reference = ReferenceData.from_db(
+                session, data_dir=options.get("data_dir")
+            )
+        except ReferenceDataUnavailable as exc:
+            logger.warning("справочники в БД недоступны: %s", exc)
+            report = _unavailable_reference_report(
+                request, reason=exc.reason, computed_at=when
+            )
+            return _save_report(report, session)
+    report = calculate(request, reference=reference, **options)
+    return _save_report(report, session)
+
+
+def _save_report(report: Report, session: Session) -> Report:
+    """Сохраняет отчёт через репозиторий и возвращает актуальную версию."""
     stored_id = repository.save_calc(
         report.model_dump(mode="json"), session=session
     )

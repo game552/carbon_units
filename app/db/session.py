@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -81,6 +81,19 @@ def _ensure_parent_dir(url: str) -> None:
     Path(database).expanduser().parent.mkdir(parents=True, exist_ok=True)
 
 
+def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
+    """Включает ``PRAGMA foreign_keys=ON`` для каждого SQLite-соединения.
+
+    По умолчанию SQLite не проверяет внешние ключи; без этого дочерние
+    таблицы ``calc_*`` не удалялись бы по ``ON DELETE CASCADE``.
+    """
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA foreign_keys=ON")
+    finally:
+        cursor.close()
+
+
 def make_engine(url: str | None = None) -> Engine:
     """Движок SQLAlchemy по URL (по умолчанию — из окружения/дефолта).
 
@@ -95,7 +108,11 @@ def make_engine(url: str | None = None) -> Engine:
             kwargs["poolclass"] = StaticPool
         else:
             _ensure_parent_dir(url)
-    return create_engine(url, **kwargs)
+    engine = create_engine(url, **kwargs)
+    if engine.dialect.name == "sqlite":
+        # Внешние ключи (CASCADE у calc_*) включаются на каждом соединении.
+        event.listen(engine, "connect", _enable_sqlite_foreign_keys)
+    return engine
 
 
 def make_session_factory(engine: Engine | None = None) -> sessionmaker[Session]:

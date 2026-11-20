@@ -185,7 +185,7 @@ export default function HistoryPage() {
 
       <p className="footnote">
         {source === 'api'
-          ? 'Источник: GET /calcs (SQLite, таблица calc_results).'
+          ? 'Источник: GET /calcs (SQLite: calc + нормализованные calc_*).'
           : `Демо-режим: API на :8000 недоступен${error ? ` (${error})` : ''}. Показаны фикстуры.`}
       </p>
     </div>

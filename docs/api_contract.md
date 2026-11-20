@@ -56,7 +56,11 @@
   `cause_status` (`confirmed` \| `not_established`), `evidence[]`.
   Площадь события читается из `properties.area_ha`, а не из геометрии.
 - **`SourceInfo`**: `name`, `version`, `sha256` (64 hex), `date`,
-  необязательный `uri`.
+  необязательный `uri`. В режиме БД (справочники читаются из БД) в списке
+  появляется запись «Справочники БД»: `version = "db"`, `sha256` — отпечаток
+  справочников (`ReferenceData.fingerprint()`), `uri = "db:reference"`.
+  Правка справочников в БД меняет отпечаток, провенанс и `input_hash`;
+  повторный импорт тех же CSV — нет.
 - **`DatesInfo`**: `computed_at`, `history_start_year`, `history_end_year`,
   `scenario_end_year`.
 - **`ParamsInfo`**: `c_to_co2`, `unc_threshold`, `buffer_share`,
@@ -107,13 +111,100 @@ partial-отчёт не создаётся — расчёт с `dt = 0` не и�
 Параметров нет. Ответ `AoiList`: `items[]`, где `AoiInfo` содержит
 `aoi_id` (string), `area_ha` (float, га) и необязательную `geometry`
 (GeoJSON `Polygon`/`MultiPolygon` или `null`) для карты. Данные берутся из
-`areas.geojson`; без `app/data` список пуст (`items: []`), ошибки нет.
+таблицы `aoi` (справочник в БД, поле `geometry_geojson`); на пустой БД
+список пуст (`items: []`), ошибки нет. Прежний путь чтения `areas.geojson`
+остаётся резервным для вызовов без сессии (скрипты).
+
+### Аналитика по сохранённым расчётам
+
+Это не часть `Report`, а SQL-агрегаты по нормализованным таблицам `calc` +
+`calc_*` (`app/db/analytics.py`). Схемы — `app/api/schemas/analytics.py`,
+`extra="forbid"`, неизвестные поля отвергаются. На пустой БД возвращаются
+нули и пустые списки (без `404`).
+
+#### `GET /analytics/summary` — сводка
+
+Параметров нет. Ответ `SummaryResponse`:
+
+| Поле | Тип | Назначение |
+| --- | --- | --- |
+| `calcs_total` | int | Всего сохранённых расчётов |
+| `by_status` | object | `{ok, partial, failed}` — счётчики расчётов |
+| `potential_units_total` | int | Сумма `potential_units` по всем расчётам |
+| `potential_units_by_status` | object | `{ok, partial, failed}` — единицы по статусам |
+| `area_ha_total` | float | Сумма площадей входов, га |
+| `area_ha_avg` | float \| null | Средняя площадь входа, га (`null` без расчётов) |
+| `aoi_count` | int | Число уникальных AOI в `calc_input_aoi` |
+| `first_calc_at` | datetime \| null | Время первого расчёта (UTC) |
+| `last_calc_at` | datetime \| null | Время последнего расчёта (UTC) |
+
+#### `GET /analytics/aoi` — статистика по участкам
+
+Параметры запроса:
+
+| Параметр | Тип | По умолчанию | Ограничения |
+| --- | --- | --- | --- |
+| `limit` | int | `50` | `1…200` |
+| `offset` | int | `0` | `≥ 0` |
+
+Ответ `AoiStatsResponse`: `items[]`, `total`, `limit`, `offset`. Элемент
+`AoiStat`:
+
+| Поле | Тип | Назначение |
+| --- | --- | --- |
+| `aoi_id` | string | Идентификатор участка |
+| `calcs` | int | Число расчётов с этим AOI |
+| `ok_calcs` | int | Из них со статусом `ok` |
+| `partial_calcs` | int | Из них со статусом `partial` |
+| `failed_calcs` | int | Из них со статусом `failed` |
+| `potential_units_sum` | int | Сумма Q расчётов участка (атрибуция) |
+| `observed_calcs` | int | Расчёты с наблюдаемыми данными (`ok`) |
+| `observed_area_ha` | float | Площадь `ok`-расчётов участка, га |
+| `total_tc_sum` | float | Сумма запаса `total_tc`, т C |
+| `current_tc_ha_weighted` | float \| null | Взвешенный по площади текущий запас, т C/га |
+
+`potential_units_sum` — атрибуция: Q расчёта с несколькими AOI
+учитывается в каждом из них, поэтому сумма по AOI может превышать
+`summary.potential_units_total`.
+
+#### `GET /analytics/yearly` — годовой ряд
+
+Параметров нет. Ответ — массив `YearlyStat`, отсортированный по году:
+
+| Поле | Тип | Назначение |
+| --- | --- | --- |
+| `year` | int | Год |
+| `calcs` | int | Число расчётов с точкой этого года |
+| `avg_stock_tc_ha` | float \| null | Средний запас, т C/га |
+| `delta_tc_ha_sum` | float | Сумма изменений запаса, т C/га |
+| `emissions_t_co2e_sum` | float | Сумма выбросов, т CO2-экв. |
+
+#### `GET /analytics/changes` — статистика изменений
+
+Параметров нет. Ответ `ChangesStatsResponse`: `items[]` (разбивка по
+`cause_status`, сначала с большим числом событий) и `totals`. Элемент
+`ChangesStat`:
+
+| Поле | Тип | Назначение |
+| --- | --- | --- |
+| `cause_status` | string \| null | Причина изменения: значение из данных, обычно `confirmed` \| `not_established` |
+| `events` | int | Число событий |
+| `calcs` | int | Число уникальных расчётов с событиями |
+| `area_ha_sum` | float | Суммарная площадь событий, га |
+| `delta_c_tc_sum` | float | Суммарное изменение запаса, т C |
+| `share_of_total_avg` | float \| null | Средняя доля события в изменении расчёта |
+
+`ChangesTotals`: `events`, `calcs`, `area_ha_sum`, `delta_c_tc_sum` — итоги
+по всем событиям независимо от причины.
 
 ## Строгость
 
 - `extra="forbid"`: неизвестные поля отвергаются на любом уровне.
 - Обязательные поля перечислены в `required` JSON Schema.
-- Enum'ы `status` и `cause_status` фиксированы.
+- Enum `status` фиксирован. `cause_status` в отчёте — enum
+  `confirmed` \| `not_established`; в ответах `/analytics/changes` это
+  свободная строка из данных (SQL группирует фактические значения, поэтому
+  схема не ограничивает их списком).
 - `status_reason`: при `status="partial"` или `status="failed"` причина
   обязательна (непустая строка). При `status="ok"` поле может быть `null`,
   но также может содержать причину `Q=0` (`R ≤ 0`, `H/R ≥ 1`, `H < 0`).
@@ -133,6 +224,11 @@ partial-отчёт не создаётся — расчёт с `dt = 0` не и�
 
 - `schema_version` имеет вид `major.minor` и хранится в `SCHEMA_VERSION`
   (`app/api/schemas/report.py`).
+- Перенос справочников в БД, нормализация отчёта в `calc_*` и ручки
+  `/analytics/*` **не меняли** контракт `Report`: версия остаётся **1.2**,
+  модели `app/api/schemas/report.py` и `report.schema.json` не менялись.
+  Провенанс в режиме БД расширяется только значением в существующем поле
+  `sources` («Справочники БД»), форма ответа та же.
 - **Любое изменение контракта — только по согласованию с Андреем.**
 - Обратно совместимые добавления необязательных полей — повышение `minor`.
   Ослабление обязательности (поле перестало быть обязательным) или допуск

@@ -7,16 +7,19 @@
 ## Архитектура
 
 - **`app/api`** — FastAPI-приложение: `GET /health`, `POST /calculate`,
-  `GET /calc/{calc_id}`, `GET /aoi`, `GET /calcs`; Pydantic-модели отчёта,
-  запроса и списков.
+  `GET /calc/{calc_id}`, `GET /aoi`, `GET /calcs`, `GET /analytics/*`;
+  Pydantic-модели отчёта, запроса, списков и аналитики.
 - **`app/service/calc_service.py`** — оркестратор расчёта: чистая функция
-  `calculate` и обёртка `calculate_and_save`, которая пишет отчёт в БД.
+  `calculate` и обёртка `calculate_and_save`, которая пишет отчёт в БД;
+  справочники приходят объектом `ReferenceData` (`app/core/reference.py`) —
+  из БД (`from_db`) или из CSV (`from_csv`).
 - **`app/core`** — расчётные «кирпичи»: геометрия, запасы, базовая линия,
   изменения, неопределённость, каталог данных, параметры и отчёт; тексты
   методики, допущений и дисклеймера — `app/core/methodology.py`.
   Формулы методики — в `scripts/carbon_units.py`.
-- **`app/db`** — SQLAlchemy-модели, репозиторий и сессии; миграции Alembic.
-  URL БД берётся из `DATABASE_URL`, по умолчанию — `var/app.db`.
+- **`app/db`** — SQLAlchemy-модели, репозиторий, нормализация отчёта и
+  SQL-аналитика; миграции Alembic. URL БД берётся из `DATABASE_URL`, по
+  умолчанию — `var/app.db`.
 - **`web`** — SPA на React + TypeScript + Vite: история расчётов, форма нового
   расчёта и отчёт с картой изменений. В dev-режиме Vite проксирует `/api` на
   `127.0.0.1:8000`; в контейнере статику отдаёт nginx (см. `web/Dockerfile`).
@@ -58,8 +61,13 @@ npm run dev
 
 ## Данные
 
-Данные лежат в `app/data`: `areas.geojson`, `areas.csv`, `events.csv`,
-`file_catalog.csv`, таблицы методики в `methodology/` и растры по AOI.
+Данные лежат в `app/data`: `areas.csv`, `areas.geojson`, `sources.csv`,
+`scenes.csv`, `events.csv`, `file_catalog.csv`, таблицы методики в
+`methodology/` и растры по AOI. Для импорта справочников в БД нужны
+`areas.csv`, `areas.geojson`, `sources.csv`, `file_catalog.csv` и
+`methodology/{parameters,baseline}.csv` — без них импорт падает. Для
+анализа изменений нужны `scenes.csv` и `events.csv`.
+
 **В git данные не входят** (`*.csv`, `*.json`, `*.tif`, `*.geojson`
 исключены). Перед запуском положите каталог данных на место.
 
@@ -77,6 +85,43 @@ npm run dev
 ```
 
 Без `app/data` демо сообщает об отсутствии таблицы и не падает.
+
+## Справочники в БД и аналитика
+
+Справочники — источник истины в БД, файлы `app/data` — только импорт.
+
+- `aoi`, `sources`, `parameters`, `baseline`, `catalog` — справочники; их
+  содержимое читает расчёт (`ReferenceData.from_db`), а `GET /aoi` отдаёт
+  участки из таблицы `aoi` вместе с геометрией.
+- `reference_import` — журнал импорта (путь, вид, SHA-256, размер, число
+  строк); повторный импорт тех же CSV идемпотентен.
+- `calc` — шапка сохранённого расчёта (статус, вход, годы, накопленные
+  величины, `report_json`-снапшот, `normalized_at`); дочерние таблицы
+  `calc_stock`, `calc_stock_by_aoi`, `calc_yearly`, `calc_units`,
+  `calc_uncertainty`, `calc_change`, `calc_source`, `calc_input_aoi`,
+  `calc_warning` — нормализованные срезы отчёта (FK на `calc.calc_id`,
+  `ON DELETE CASCADE`). `report_json` остаётся снапшотом и fallback для
+  старых записей.
+
+Импорт справочников вручную (идемпотентно; `--check` — только проверка):
+
+```bash
+.venv/Scripts/python.exe scripts/load_reference_data.py --data-dir app/data
+.venv/Scripts/python.exe scripts/load_reference_data.py --check --data-dir app/data
+```
+
+При старте API справочники догружаются автоматически, если они неполны.
+Авто-сидинг отключается переменной окружения `AUTO_SEED_REFERENCE=0`.
+
+Схема `0002_calc_normalization` (переименование `calc_results` → `calc`,
+нормализация отчётов, расширение справочников) применяется командой
+`alembic upgrade head` — в Docker это происходит при старте контейнера.
+На существующем томе `var_data` миграция переносит старые `report_json`
+в дочерние таблицы; перед обновлением сделайте бэкап БД.
+
+SQL-аналитика по сохранённым расчётам — `GET /analytics/summary`,
+`/analytics/aoi`, `/analytics/yearly`, `/analytics/changes` (агрегаты
+считаются в БД, описание полей — `docs/api_contract.md`).
 
 ## Docker
 
@@ -115,7 +160,11 @@ curl http://127.0.0.1:8080/api/health    # то же через nginx-прокс
 | `POST` | `/calculate` | Расчёт отчёта и сохранение в БД |
 | `GET` | `/calc/{calc_id}` | Сохранённый отчёт по UUID |
 | `GET` | `/calcs` | История расчётов: `limit`, `offset`, `status` |
-| `GET` | `/aoi` | Доступные участки AOI и их площадь |
+| `GET` | `/aoi` | Доступные участки AOI и их площадь (из БД) |
+| `GET` | `/analytics/summary` | Сводка по сохранённым расчётам |
+| `GET` | `/analytics/aoi` | Статистика по AOI (`limit`, `offset`) |
+| `GET` | `/analytics/yearly` | Годовой ряд по всем расчётам |
+| `GET` | `/analytics/changes` | Статистика изменений по причинам |
 
 Формат запроса — `app/api/schemas/request.py`, ответа —
 `app/api/schemas/report.py`; описание контракта — `docs/api_contract.md`.

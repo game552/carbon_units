@@ -31,6 +31,13 @@ cd /opt/carbon-units
 Структура должна сохраниться: `methodology/`, `file_catalog.csv`,
 `areas.geojson`, каталоги AOI с растрами.
 
+Для импорта справочников в БД обязательны `areas.csv` (участки с
+реквизитами), `areas.geojson` (полигоны), `sources.csv` (источники и
+условия распространения), `file_catalog.csv` и
+`methodology/parameters.csv`, `methodology/baseline.csv`: без любого из них
+импорт завершится ошибкой. Для анализа изменений дополнительно нужны
+`scenes.csv` (снимки Sentinel-2) и `events.csv` (события изменений).
+
 Проверка провенанса (наличие, размер, SHA-256). Локально:
 
 ```bash
@@ -64,6 +71,7 @@ cp .env.example .env
 | `API_PORT` | `8000` | Порт прямого доступа к API на хосте |
 | `WEB_PORT` | `8080` | Порт SPA/прокси nginx на хосте |
 | `DATABASE_URL` | `sqlite:////app/var/app.db` | URL SQLAlchemy для SQLite внутри контейнера |
+| `AUTO_SEED_REFERENCE` | `1` | Авто-импорт справочников на старте; `0` отключает |
 
 По умолчанию оба порта публикуются только на loopback (`127.0.0.1`): снаружи
 сервисы недоступны, пока не задан `BIND_ADDR=0.0.0.0`. Публиковать порты в
@@ -100,6 +108,58 @@ docker compose config
 При старте `api` выполняет `alembic upgrade head`, затем запускает
 `uvicorn` на `0.0.0.0:8000`. Схема БД создаётся в томе `var_data`
 (внутри контейнера — `/app/var/app.db`).
+
+### Справочники: авто-сидинг и ручной импорт
+
+После миграций приложение в lifespan проверяет полноту справочников
+(`aoi` с геометрией, `baseline`, `parameters`) и, если они неполны,
+идемпотентно импортирует их из смонтированного `app/data`:
+`aoi`, `sources`, `parameters`, `baseline`, `catalog`, `reference_import`.
+Авто-сидинг:
+
+- работает только на старте приложения (не на каждый запрос);
+- не роняет сервис: сбой загрузки логируется, API продолжает работать
+  (расчёты без справочников вернут валидный `failed`-отчёт);
+- отключается `AUTO_SEED_REFERENCE=0` в окружении контейнера.
+
+Ручной импорт/проверка (сервис при этом можно не останавливать):
+
+```bash
+docker compose exec api python scripts/load_reference_data.py --check
+docker compose exec api python scripts/load_reference_data.py
+docker compose exec api python scripts/load_reference_data.py --force --prune
+```
+
+`--check` возвращает `0`, если справочники полны, и `1`, если нет; код `2` —
+ошибка (нет файлов/БД). `--force` переимпортирует данные даже при свежем
+журнале, `--prune` удаляет строки, которых нет в CSV.
+
+### Миграция 0002 на существующем томе
+
+`0002_calc_normalization` переименовывает `calc_results` → `calc`,
+нормализует сохранённые отчёты в дочерние `calc_*`-таблицы и расширяет
+справочники. На существующем томе `var_data` она применяется автоматически
+при старте нового образа. Перед обновлением обязательно сделайте бэкап
+(см. раздел 6): миграция переписывает схему, а downgrade восстанавливает
+только схему 0001.
+
+Проверки после обновления:
+
+```bash
+docker compose exec api alembic current          # ожидается 0002 (head)
+docker compose exec api python scripts/load_reference_data.py --check
+docker compose logs --tail=100 api               # миграция, сидинг, нет ошибок
+# число расчётов и дочерних строк (пример для sqlite3 внутри контейнера)
+docker compose exec api python - <<'PY'
+import sqlite3
+c = sqlite3.connect("/app/var/app.db")
+for table in ("calc", "calc_stock", "calc_yearly", "calc_change", "calc_units"):
+    print(table, c.execute(f"select count(*) from {table}").fetchone()[0])
+PY
+```
+
+Аналитика после старта: `curl -fsS http://127.0.0.1:8000/analytics/summary`
+(на пустой БД — нули, без ошибки).
 
 Проверка API напрямую:
 

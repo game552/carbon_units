@@ -30,6 +30,7 @@ from app.core.baseline import load_baseline_table
 from app.core.catalog import sha256_file
 from app.core.geometry import load_polygon, polygon_area_ha
 from app.core.params import load_params as load_methodology_params
+from app.core.reference import ReferenceData
 from app.core.stock import YearlyStock, stock_series
 from app.db import repository
 from app.db.base import Base
@@ -665,6 +666,34 @@ def test_changes_failure_is_visible_and_calc_stays_valid(
         "анализ изменений недоступен" in record.getMessage()
         for record in caplog.records
     )
+
+
+@requires_data
+def test_params_fallback_keeps_changes_reason(
+    data_dir: Path, monkeypatch, clear_service_caches
+):
+    """Откат на дефолтные параметры не затирает причину сбоя изменений."""
+    def broken_loader(path: str):
+        raise ValueError("BUF должна быть в диапазоне 0..1")
+
+    reference = ReferenceData.from_csv(data_dir=data_dir, params_loader=broken_loader)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("нет слоя изменений")
+
+    monkeypatch.setattr(calc_service, "changes_features", boom)
+
+    geometry = _aoi_geometry(data_dir, "RU_TVER_01")
+    report = calculate(
+        _request(geometry, 2019, 2024, ["RU_TVER_01"]),
+        reference=reference,
+        data_dir=data_dir,
+    )
+
+    assert report.status is ReportStatus.PARTIAL
+    reason = report.status_reason or ""
+    assert "параметры методики недоступны" in reason
+    assert "анализ изменений недоступен" in reason
 
 
 @requires_data

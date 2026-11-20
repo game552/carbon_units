@@ -63,8 +63,11 @@ def list_calculations(
     "/aoi",
     response_model=AoiList,
     summary="Доступные участки",
-    description="Полигоны AOI из areas.geojson с площадью; без данных — пустой список.",
+    description=(
+        "Полигоны AOI из справочников БД с площадью; "
+        "при пустых справочниках — пустой список."
+    ),
 )
-def list_available_aois() -> AoiList:
-    """Справочник AOI для формы нового расчёта."""
-    return AoiList(items=[AoiInfo(**item) for item in list_aois()])
+def list_available_aois(session: Session = Depends(get_session)) -> AoiList:
+    """Справочник AOI для формы нового расчёта (источник — БД)."""
+    return AoiList(items=[AoiInfo(**item) for item in list_aois(session=session)])

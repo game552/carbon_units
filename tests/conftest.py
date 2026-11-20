@@ -3,6 +3,7 @@
 Модуль не выполняет сетевых вызовов и не читает растры при импорте.
 """
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -13,9 +14,14 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.api.deps import get_session
-from app.api.main import app
-from app.db.base import Base
+# Тесты не должны дёргать авто-сидинг справочников при старте приложения:
+# это писало бы в БД и зависело от наличия app/data.
+os.environ["AUTO_SEED_REFERENCE"] = "0"
+
+from app.api.deps import get_session  # noqa: E402  (env задан до импорта app)
+from app.api.main import app  # noqa: E402
+from app.db import repository  # noqa: E402
+from app.db.base import Base  # noqa: E402
 
 # Опорный файл данных: если его нет, значит клон «чистый» (данные не в git).
 _DATA_ANCHOR = Path(__file__).resolve().parents[1] / "app" / "data" / "areas.geojson"
@@ -102,7 +108,17 @@ def session_factory() -> Iterator[sessionmaker]:
 
 @pytest.fixture()
 def client(session_factory: sessionmaker) -> Iterator[TestClient]:
-    """Клиент API с БД в памяти: сессия запроса подменяется фабрикой."""
+    """Клиент API с БД в памяти: сессия запроса подменяется фабрикой.
+
+    Если ``app/data`` на месте, справочники заранее импортируются в
+    in-memory БД: ``POST /calculate`` читает их из БД (E4), и сквозные
+    тесты проверяют тот же путь, что и боевой сервис. На чистом клоне
+    справочников нет — расчёт честно вернёт ``failed``.
+    """
+    if _DATA_ANCHOR.is_file():
+        with session_factory() as seed_session:
+            repository.ensure_reference_data(session=seed_session)
+            seed_session.commit()
 
     def override_session() -> Iterator[Session]:
         session = session_factory()

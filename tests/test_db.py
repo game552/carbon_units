@@ -40,8 +40,18 @@ EXPECTED_TABLES = {
     "parameters",
     "sources",
     "catalog",
-    "calc_results",
     "cache_manifest",
+    "reference_import",
+    "calc",
+    "calc_stock",
+    "calc_stock_by_aoi",
+    "calc_yearly",
+    "calc_units",
+    "calc_uncertainty",
+    "calc_change",
+    "calc_source",
+    "calc_input_aoi",
+    "calc_warning",
 }
 
 # Боевые файлы БД: тесты не должны их создавать.
@@ -181,7 +191,7 @@ def test_migrations_match_models_no_drift(fresh_engine):
     assert diffs == []
 
 
-# ---------------------------- calc_results ----------------------------
+# ------------------------------- calc -------------------------------
 
 def test_save_and_get_calc_roundtrip(session, sample_report):
     """Отчёт сохраняется и читается обратно без потери данных."""
@@ -444,7 +454,7 @@ def test_upsert_and_load_parameters(session):
                 "product": "IPCC 2006",
                 "version": "2006",
                 "kind": "методика",
-                "urls": ["https://example.org/ipcc"],
+                "primary_url": "https://example.org/ipcc",
                 "limitations": "общие значения",
             }
         ],
@@ -492,7 +502,10 @@ def test_upsert_catalog_and_load_baseline(session):
                 "stock_start_tc_ha": 85.13,
                 "stock_end_tc_ha": 85.47,
                 "rate_tc_ha_yr": 0.34,
-                "hist_means": {"2015": 83.75, "2019": 85.13},
+                "reference_mean_start_year": 2015,
+                "reference_mean_start_tc_ha": 83.75,
+                "reference_mean_end_year": 2019,
+                "reference_mean_end_tc_ha": 85.13,
             }
         ],
         session=session,
@@ -501,7 +514,7 @@ def test_upsert_catalog_and_load_baseline(session):
         [
             {"relative_path": "RU_TVER_01/CCI_Biomass_2015.tif",
              "aoi_id": "RU_TVER_01", "source_ids": ["CCI_V7"],
-             "product_version": "7.0", "period": "2015",
+             "product_version": "7.0", "observation_or_scenario_period": "2015",
              "sha256": "c" * 64, "size_bytes": 10274},
         ],
         session=session,
@@ -512,7 +525,10 @@ def test_upsert_catalog_and_load_baseline(session):
     assert len(rows) == 1
     row = rows[0]
     assert row["aoi_id"] == "RU_TVER_01"
-    assert row["hist_means"] == {"2015": 83.75, "2019": 85.13}
+    assert row["reference_mean_start_year"] == 2015
+    assert row["reference_mean_start_tc_ha"] == 83.75
+    assert row["reference_mean_end_year"] == 2019
+    assert row["reference_mean_end_tc_ha"] == 85.13
 
     filtered = repository.load_baseline(session=session, aoi_id="RU_MORDOVIA_03")
     assert filtered == []
@@ -529,9 +545,9 @@ def test_upsert_catalog_and_load_baseline(session):
 
 
 def test_upsert_json_lists_roundtrip(session):
-    """JSON-поля ``urls`` и ``source_ids`` сохраняются и читаются списками."""
+    """JSON-поле ``source_ids`` сохраняется списком; ``primary_url`` — строкой."""
     repository.upsert_sources(
-        [{"source_id": "ESA_CCI", "urls": ["https://a.example", "https://b.example"]}],
+        [{"source_id": "ESA_CCI", "primary_url": "https://a.example"}],
         session=session,
     )
     repository.upsert_catalog(
@@ -542,12 +558,12 @@ def test_upsert_json_lists_roundtrip(session):
 
     source = session.query(models.Source).one()
     catalog = session.query(models.Catalog).one()
-    assert json.loads(source.urls) == ["https://a.example", "https://b.example"]
+    assert source.primary_url == "https://a.example"
     assert json.loads(catalog.source_ids) == ["ESA_CCI", "S2"]
 
-    # Обновление через upsert заменяет список целиком.
+    # Обновление через upsert заменяет значение целиком.
     repository.upsert_sources(
-        [{"source_id": "ESA_CCI", "urls": ["https://c.example"]}], session=session
+        [{"source_id": "ESA_CCI", "primary_url": "https://c.example"}], session=session
     )
     repository.upsert_catalog(
         [{"relative_path": "RU_TVER_01/CCI.tif", "source_ids": ["S2"]}], session=session
@@ -556,7 +572,7 @@ def test_upsert_json_lists_roundtrip(session):
     # Сессия создана с expire_on_commit=False — сбрасываем кэш вручную.
     session.expire_all()
 
-    assert json.loads(session.query(models.Source).one().urls) == ["https://c.example"]
+    assert session.query(models.Source).one().primary_url == "https://c.example"
     assert json.loads(session.query(models.Catalog).one().source_ids) == ["S2"]
 
 
@@ -621,7 +637,7 @@ def test_make_engine_memory_supports_both_forms(url):
     eng = make_engine(url)
     try:
         Base.metadata.create_all(eng)
-        assert "calc_results" in inspect(eng).get_table_names()
+        assert "calc" in inspect(eng).get_table_names()
 
         factory = make_session_factory(eng)
         with factory() as first, factory() as second:

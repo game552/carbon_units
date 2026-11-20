@@ -54,6 +54,18 @@ def start_calculation(
         return report
     except HTTPException:
         raise
+    except repository.CalcConflict as exc:
+        # Конфликт calc_id/хеша: из API достижим только при гонке записей,
+        # но ответ должен быть 409, а не общий 500.
+        try:
+            session.rollback()
+        except Exception:
+            logger.exception("не удалось откатить сессию расчёта")
+        logger.warning("конфликт сохранения расчёта: %s", exc)
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
     except Exception as exc:  # неожидаемый сбой — 500 без трейсбека наружу
         try:
             session.rollback()

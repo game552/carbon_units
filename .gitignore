@@ -63,6 +63,8 @@ obj/
 agent_env_project-master/
 .opencode/
 AGENTS.md
+# Индекс/вики Graphify — генерируемый артефакт, в git не входит.
+graphify-out/
 # ===== Python =====
 __pycache__/
 *.py[cod]

@@ -65,6 +65,24 @@ def test_calc_id_is_persisted(client: TestClient, valid_payload: dict[str, Any])
     assert response.json() == created
 
 
+def test_calc_conflict_returns_409(
+    client: TestClient, valid_payload: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Конфликт сохранения расчёта отдаётся кодом 409, а не 500."""
+    from app.api.routes import calculate as calculate_route
+    from app.db import repository
+
+    def conflict(*args: Any, **kwargs: Any) -> None:
+        raise repository.CalcConflict("calc_id занят")
+
+    monkeypatch.setattr(calculate_route, "calculate_and_save", conflict)
+
+    response = client.post("/calculate", json=valid_payload)
+
+    assert response.status_code == 409
+    assert "calc_id" in response.json()["detail"]
+
+
 def test_unknown_calc_id_returns_404(client: TestClient) -> None:
     """Неизвестный calc_id даёт 404."""
     response = client.get(f"/calc/{uuid4()}")
