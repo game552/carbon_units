@@ -1,19 +1,16 @@
 import { Navigate, Route, Routes } from 'react-router-dom';
-import Layout from './components/Layout';
-import HistoryPage from './pages/HistoryPage';
-import NewCalcPage from './pages/NewCalcPage';
-import ReportPage from './pages/ReportPage';
+import WorkspacePage from './pages/WorkspacePage';
 
 export default function App() {
   return (
-    <Layout>
-      <Routes>
-        <Route path="/" element={<HistoryPage />} />
-        <Route path="/new" element={<NewCalcPage />} />
-        <Route path="/calc/:id" element={<ReportPage />} />
-        {/* Неизвестные пути возвращаем на историю расчётов. */}
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
-    </Layout>
+    <Routes>
+      {/* Карта — основной экран; история и форма живут в плавающих панелях. */}
+      <Route path="/" element={<WorkspacePage />} />
+      {/* Прямая ссылка на форму: открываем рабочий стол с вкладкой «Новый расчёт». */}
+      <Route path="/new" element={<Navigate to="/?new=1" replace />} />
+      <Route path="/calc/:id" element={<WorkspacePage />} />
+      {/* Неизвестные пути возвращаем на рабочий стол. */}
+      <Route path="*" element={<Navigate to="/" replace />} />
+    </Routes>
   );
 }

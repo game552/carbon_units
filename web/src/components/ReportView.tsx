@@ -19,9 +19,12 @@ const dashPct = (value: number | null | undefined): string =>
 export default function ReportView({
   report,
   aois,
+  showMap = true,
 }: {
   report: Report;
   aois: AoiFeature[];
+  // В рабочем столе карта уже основная: встроенную карточку с картой не дублируем.
+  showMap?: boolean;
 }) {
   const [chartMode, setChartMode] = useState<'stock' | 'emissions'>('stock');
 
@@ -208,20 +211,22 @@ export default function ReportView({
         </Card>
       </div>
 
-      <div className="grid-2">
-        <Card
-          title="Участки расчёта"
-          subtitle="геометрия запроса и AOI"
-          action={<span className="muted">{report.input.aoi_ids.length} AOI</span>}
-        >
-          <MapView
-            aois={aois}
-            value={report.input.geometry ?? null}
-            readOnly
-            selectedIds={report.input.aoi_ids}
-            changes={features}
-          />
-        </Card>
+      <div className={showMap ? 'grid-2' : 'grid-1'}>
+        {showMap && (
+          <Card
+            title="Участки расчёта"
+            subtitle="геометрия запроса и AOI"
+            action={<span className="muted">{report.input.aoi_ids.length} AOI</span>}
+          >
+            <MapView
+              aois={aois}
+              value={report.input.geometry ?? null}
+              readOnly
+              selectedIds={report.input.aoi_ids}
+              changes={features}
+            />
+          </Card>
+        )}
 
         <Card
           title="Запас по участкам"

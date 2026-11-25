@@ -282,6 +282,18 @@ code {
   margin-bottom: 0;
 }
 
+/* Одна колонка — когда встроенная карта в отчёте скрыта. */
+.grid-1 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  margin-bottom: 14px;
+}
+
+.grid-1 > .card {
+  margin-bottom: 0;
+}
+
 .card-head {
   display: flex;
   align-items: center;
@@ -734,12 +746,12 @@ code {
 
 .map-aoi-label {
   padding: 1px 6px 1px 4px;
-  border: 1px solid #bfdccd;
+  border: 1px solid #f3c98b;
   border-radius: 5px;
   background: rgba(255, 255, 255, 0.92);
   font-size: 9.5px;
   font-weight: 600;
-  color: #1c5138;
+  color: #8a4b10;
   white-space: nowrap;
   pointer-events: none;
 }
@@ -751,7 +763,7 @@ code {
   height: 6px;
   margin-right: 4px;
   border-radius: 50%;
-  background: #1e6b4a;
+  background: #f59e0b;
   vertical-align: 1px;
 }
 
@@ -1009,12 +1021,12 @@ code {
   margin-bottom: 14px;
 }
 
-/* Draggable-угол прямоугольника (DOM-маркер MapLibre). */
+/* Draggable-угол прямоугольника (DOM-маркер MapLibre): белый круг с оранжевой обводкой. */
 .map-corner {
-  width: 12px;
-  height: 12px;
-  border: 2px solid #a8641a;
-  border-radius: 3px;
+  width: 14px;
+  height: 14px;
+  border: 2px solid #f97316;
+  border-radius: 50%;
   background: #fff;
   box-shadow: 0 1px 3px rgba(19, 32, 24, 0.35);
   cursor: grab;
@@ -1088,5 +1100,439 @@ code {
 
   .kpi-value {
     font-size: 22px;
+  }
+}
+
+/* ---------- workspace: полноэкранная карта + плавающие панели ---------- */
+
+.workspace {
+  position: relative;
+  height: 100dvh;
+  min-height: 100dvh;
+  overflow: hidden;
+  background: #dfe6df;
+}
+
+/* Карта — фон на весь экран. Панели плавают поверх неё. */
+.workspace-map {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+}
+
+.workspace-map .map-wrap,
+.workspace-map .map3d {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+}
+
+.workspace-map .map3d {
+  border: 0;
+  border-radius: 0;
+}
+
+/* Инструменты рисования не должны прятаться под левой панелью. */
+.workspace .map-toolbar {
+  left: 372px;
+}
+
+.workspace .map-status {
+  left: 372px;
+}
+
+/* Кнопки навигации и масштаба уводим из-под открытой правой панели. */
+.workspace .maplibregl-ctrl-top-right {
+  transition: margin-right 0.28s ease;
+}
+
+.workspace.report-open .maplibregl-ctrl-top-right {
+  margin-right: calc(min(var(--report-width, 560px), 100vw - 32px) + 16px);
+}
+
+.workspace.report-open .maplibregl-ctrl-bottom-right {
+  margin-right: calc(min(var(--report-width, 560px), 100vw - 32px) + 16px);
+}
+
+/* Левая панель-меню: стеклянная карточка. */
+.workspace-left {
+  position: fixed;
+  top: 16px;
+  left: 16px;
+  bottom: 16px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  width: 340px;
+  max-width: calc(100vw - 32px);
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.86);
+  box-shadow: 0 12px 40px rgba(19, 32, 24, 0.2);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  overflow: hidden;
+}
+
+.workspace-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 16px 12px;
+}
+
+.workspace-brand .brand-title {
+  color: var(--ink);
+}
+
+.workspace-brand .brand-sub {
+  color: var(--muted);
+}
+
+.workspace-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 0 16px 12px;
+}
+
+.workspace-tabs button {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.7);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.workspace-tabs button.on {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.16);
+  color: #8a4b10;
+}
+
+.workspace-left-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 16px 16px;
+}
+
+.workspace-source {
+  margin: 0 0 10px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* Список истории в левой панели. */
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.history-item {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.82);
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+
+.history-item:hover {
+  border-color: #f3c98b;
+  background: #fff;
+}
+
+.history-item.active {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.35);
+}
+
+.history-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.history-id {
+  font-size: 12.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.history-meta {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.history-aois {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.history-date {
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+/* Правая панель отчёта: выезжает поверх карты. Ширина — из CSS-переменной,
+   чтобы её можно было менять перетаскиванием левой кромки. */
+.workspace-report {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  bottom: 16px;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  width: var(--report-width, 560px);
+  max-width: calc(100vw - 32px);
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 16px 50px rgba(19, 32, 24, 0.24);
+  /* Видимая переполненность нужна ручке ресайза, выступающей за левую кромку. */
+  overflow: visible;
+  transform: translateX(calc(100% + 40px));
+  transition: transform 0.28s ease;
+  pointer-events: none;
+}
+
+/* Ручка изменения ширины: невидимая полоса на левой кромке панели. */
+.workspace-report-resize {
+  position: absolute;
+  left: -6px;
+  top: 0;
+  bottom: 0;
+  width: 12px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 3;
+}
+
+/* Тонкая оранжевая полоса-индикатор появляется при наведении/фокусе/перетаскивании. */
+.workspace-report-resize::after {
+  content: '';
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  left: 5px;
+  width: 2px;
+  border-radius: 2px;
+  background: #f59e0b;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.workspace-report-resize:hover::after,
+.workspace-report-resize:focus-visible::after,
+.workspace-report-resize:active::after {
+  opacity: 1;
+}
+
+.workspace-report-resize:focus-visible {
+  outline: none;
+}
+
+.workspace-report.open {
+  transform: none;
+  pointer-events: auto;
+}
+
+.workspace-report-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 16px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.workspace-report-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.workspace-close {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+  font-size: 20px;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.workspace-close:hover {
+  background: #f4f6f3;
+  color: var(--ink);
+}
+
+/* Кнопка «Развернуть/Свернуть» — в одном стиле с крестиком. */
+.workspace-expand {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+  font-size: 16px;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.workspace-expand:hover {
+  background: #f4f6f3;
+  color: var(--ink);
+}
+
+/* Активное (развёрнутое) состояние — как у активных элементов рабочего стола. */
+.workspace-expand[aria-pressed='true'] {
+  border-color: #f3c98b;
+  background: rgba(245, 158, 11, 0.16);
+  color: #8a4b10;
+}
+
+.workspace-close:focus-visible,
+.workspace-expand:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.workspace-report-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+  /* Скругляем низ тела, чтобы скроллбар не выходил за скругление панели
+     (у панели overflow: visible из-за ручки ресайза). */
+  border-bottom-left-radius: 17px;
+  border-bottom-right-radius: 17px;
+}
+
+/* В узкой панели отчёта внутренние сетки всегда в одну-две колонки. */
+.workspace-report .kpis {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.workspace-report .grid-2,
+.workspace-report .grid-1,
+.workspace-report .prov {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.workspace-report .banner p {
+  max-width: none;
+}
+
+/* ---------- responsive: планшет/мобильный ---------- */
+@media (max-width: 1024px) {
+  .workspace .map-toolbar {
+    left: 356px;
+  }
+
+  .workspace .map-status {
+    left: 356px;
+  }
+
+  .workspace-left {
+    width: 320px;
+  }
+
+  /* Отчёт на планшете — почти на весь экран, но не шире сохранённой ширины. */
+  .workspace-report {
+    width: min(var(--report-width, 560px), calc(100vw - 32px));
+  }
+}
+
+@media (max-width: 720px) {
+  .workspace-left {
+    top: 10px;
+    left: 10px;
+    right: 10px;
+    bottom: auto;
+    width: auto;
+    max-width: none;
+    max-height: 62vh;
+  }
+
+  .workspace .map-toolbar {
+    top: auto;
+    bottom: 56px;
+    left: 10px;
+  }
+
+  .workspace .map-status {
+    left: 10px;
+    bottom: 16px;
+  }
+
+  .workspace-report {
+    top: 10px;
+    right: 10px;
+    bottom: 10px;
+    left: 10px;
+    width: auto;
+    max-width: none;
+    transform: translateY(calc(100% + 40px));
+  }
+
+  .workspace-report.open {
+    transform: none;
+  }
+
+  /* На весь экран ресайз не нужен. */
+  .workspace-report-resize {
+    display: none;
+  }
+
+  /* Панель занимает весь экран — контролы карты не сдвигаем. */
+  .workspace.report-open .maplibregl-ctrl-top-right,
+  .workspace.report-open .maplibregl-ctrl-bottom-right {
+    margin-right: 0;
+  }
+}
+
+/* Легенда изменений на полноэкранной карте не должна уезжать под левую панель. */
+.workspace .map-legend {
+  position: absolute;
+  left: 372px;
+  bottom: 44px;
+  z-index: 2;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 1px 3px rgba(19, 32, 24, 0.14);
+}
+
+@media (max-width: 1024px) {
+  .workspace .map-legend {
+    left: 356px;
+  }
+}
+
+@media (max-width: 720px) {
+  .workspace .map-legend {
+    left: 10px;
+    bottom: 96px;
   }
 }

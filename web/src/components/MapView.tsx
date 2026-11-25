@@ -117,8 +117,29 @@ const setRectPreview = (map: MapLibreMap, bbox: Bbox | null): void => {
 };
 
 const setDraftSources = (map: MapLibreMap, points: Position[]): void => {
+  const polygon = map.getSource('draft-polygon') as GeoJSONSource | undefined;
   const line = map.getSource('draft-line') as GeoJSONSource | undefined;
   const vertices = map.getSource('draft-points') as GeoJSONSource | undefined;
+  if (polygon) {
+    // Заливка черновика появляется при ≥3 вершинах: замыкаем кольцо.
+    polygon.setData(
+      (points.length >= 3
+        ? {
+            type: 'FeatureCollection',
+            features: [
+              {
+                type: 'Feature',
+                properties: {},
+                geometry: {
+                  type: 'Polygon',
+                  coordinates: [[...points, points[0]]],
+                },
+              },
+            ],
+          }
+        : EMPTY) as never,
+    );
+  }
   if (line) {
     const features =
       points.length >= 2
@@ -178,6 +199,15 @@ const boundsOf = (geometries: Geometry[]): [[number, number], [number, number]] 
   ];
 };
 
+// Отступы авто-фита с учётом панелей: слева на десктопе/планшете
+// находится панель управления, поэтому зона не должна уходить под неё.
+const fitPadding = (): { top: number; bottom: number; left: number; right: number } =>
+  window.innerWidth <= 720
+    ? { top: 40, bottom: 40, left: 24, right: 24 }
+    : window.innerWidth <= 1024
+      ? { top: 60, bottom: 60, left: 340, right: 40 }
+      : { top: 70, bottom: 70, left: 380, right: 40 };
+
 export default function MapView({
   aois,
   value,
@@ -189,6 +219,7 @@ export default function MapView({
   changes = NO_CHANGES,
   tool = 'polygon',
   coverage = null,
+  focusKey = null,
 }: {
   aois: AoiFeature[];
   value: Geometry | null;
@@ -200,6 +231,9 @@ export default function MapView({
   changes?: ChangeFeature[] | null;
   tool?: 'polygon' | 'rectangle';
   coverage?: { requested: Bbox; effective: Bbox; clipped: boolean } | null;
+  // Смена ключа явно центрирует карту на текущей геометрии (например, при
+  // открытии другого отчёта из истории). null/undefined — без авто-фита.
+  focusKey?: string | number | null;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
@@ -218,6 +252,8 @@ export default function MapView({
   // первое появление геометрии центрируют карту, последующие правки — нет,
   // иначе перетаскивание углов «прыгало» бы на каждый onChange.
   const autoFitToolRef = useRef<string | null>(null);
+  // Последний обработанный focusKey: повторный рендер с тем же ключом камеру не двигает.
+  const focusRef = useRef<string | number | null | undefined>(undefined);
   const [ready, setReady] = useState(false);
   // Растёт при каждой перезагрузке стиля (например, офлайн-fallback),
   // чтобы эффекты заново заполнили источники после сброса стиля.
@@ -269,17 +305,18 @@ export default function MapView({
         type: 'fill',
         source: 'aois',
         paint: {
+          // Выбранные AOI — полупрозрачный оранжевый, остальные — нейтральный серый.
           'fill-color': [
             'case',
             ['boolean', ['get', 'selected'], false],
-            '#2f8a63',
+            '#f59e0b',
             '#9aa7a0',
           ],
           'fill-opacity': [
             'case',
             ['boolean', ['get', 'selected'], false],
-            0.32,
-            0.1,
+            0.35,
+            0.08,
           ],
         } as never,
       });
@@ -291,13 +328,13 @@ export default function MapView({
           'line-color': [
             'case',
             ['boolean', ['get', 'selected'], false],
-            '#1e6b4a',
+            '#f59e0b',
             '#9aa7a0',
           ],
           'line-width': [
             'case',
             ['boolean', ['get', 'selected'], false],
-            2.2,
+            3,
             1.2,
           ],
         } as never,
@@ -310,14 +347,19 @@ export default function MapView({
         type: 'circle',
         source: 'aoi-centers',
         paint: {
-          'circle-radius': 11,
+          'circle-radius': 16,
           'circle-color': [
             'case',
             ['boolean', ['get', 'selected'], false],
-            '#2f8a63',
+            '#f59e0b',
             '#9aa7a0',
           ],
-          'circle-opacity': 0.16,
+          'circle-opacity': [
+            'case',
+            ['boolean', ['get', 'selected'], false],
+            0.3,
+            0.1,
+          ],
         } as never,
       });
       map.addLayer({
@@ -325,14 +367,15 @@ export default function MapView({
         type: 'circle',
         source: 'aoi-centers',
         paint: {
-          'circle-radius': 5,
-          'circle-color': [
+          // Центры AOI — белые круги с оранжевой (у выбранных) обводкой.
+          'circle-radius': 6,
+          'circle-color': '#ffffff',
+          'circle-stroke-color': [
             'case',
             ['boolean', ['get', 'selected'], false],
-            '#2f8a63',
+            '#f59e0b',
             '#9aa7a0',
           ],
-          'circle-stroke-color': '#ffffff',
           'circle-stroke-width': 2,
         } as never,
       });
@@ -370,42 +413,70 @@ export default function MapView({
       });
 
       map.addSource('query', { type: 'geojson', data: EMPTY });
+      // Оболочка выделения для MultiPolygon (несколько AOI): bbox-рамка под
+      // точной заливкой. Для одиночного полигона/прямоугольника не нужна.
+      map.addSource('query-envelope', { type: 'geojson', data: EMPTY });
+      map.addLayer({
+        id: 'query-envelope-fill',
+        type: 'fill',
+        source: 'query-envelope',
+        paint: { 'fill-color': '#f59e0b', 'fill-opacity': 0.24 },
+      });
+      map.addLayer({
+        id: 'query-envelope-line',
+        type: 'line',
+        source: 'query-envelope',
+        paint: {
+          'line-color': '#f59e0b',
+          'line-opacity': 0.85,
+          'line-width': 2,
+          'line-dasharray': [4, 3],
+        },
+      });
       map.addLayer({
         id: 'query-fill',
         type: 'fill',
         source: 'query',
-        paint: { 'fill-color': '#b7791f', 'fill-opacity': 0.16 },
+        paint: { 'fill-color': '#f59e0b', 'fill-opacity': 0.28 },
       });
       map.addLayer({
         id: 'query-line',
         type: 'line',
         source: 'query',
-        paint: { 'line-color': '#a8641a', 'line-width': 2 },
+        paint: { 'line-color': '#f97316', 'line-width': 2 },
       });
 
-      // Превью покрытия источников: запрошенный bbox — сплошной,
-      // эффективный (после обрезки) — пунктир.
+      // Превью покрытия источников: запрошенный bbox — полупрозрачный оранжевый,
+      // эффективный (после обрезки) — пунктир тёмно-оранжевый.
       map.addSource('coverage-requested', { type: 'geojson', data: EMPTY });
       map.addLayer({
         id: 'coverage-requested-line',
         type: 'line',
         source: 'coverage-requested',
-        paint: { 'line-color': '#b7791f', 'line-width': 2 },
+        paint: { 'line-color': '#f59e0b', 'line-width': 2, 'line-opacity': 0.75 },
       });
       map.addSource('coverage-effective', { type: 'geojson', data: EMPTY });
       map.addLayer({
         id: 'coverage-effective-line',
         type: 'line',
         source: 'coverage-effective',
-        paint: { 'line-color': '#2f8a63', 'line-width': 2, 'line-dasharray': [3, 2] },
+        paint: { 'line-color': '#b45309', 'line-width': 2, 'line-dasharray': [3, 2] },
       });
 
+      // Заливка черновика контура — ниже пунктира и вершин, чтобы они были сверху.
+      map.addSource('draft-polygon', { type: 'geojson', data: EMPTY });
+      map.addLayer({
+        id: 'draft-fill',
+        type: 'fill',
+        source: 'draft-polygon',
+        paint: { 'fill-color': '#f59e0b', 'fill-opacity': 0.28 },
+      });
       map.addSource('draft-line', { type: 'geojson', data: EMPTY });
       map.addLayer({
         id: 'draft-line-layer',
         type: 'line',
         source: 'draft-line',
-        paint: { 'line-color': '#a8641a', 'line-width': 2, 'line-dasharray': [2, 2] },
+        paint: { 'line-color': '#f97316', 'line-width': 2, 'line-dasharray': [2, 2] },
       });
       map.addSource('draft-points', { type: 'geojson', data: EMPTY });
       map.addLayer({
@@ -413,9 +484,10 @@ export default function MapView({
         type: 'circle',
         source: 'draft-points',
         paint: {
-          'circle-radius': 4,
+          // Вершины свободного контура — белые круги с оранжевой обводкой.
+          'circle-radius': 6,
           'circle-color': '#ffffff',
-          'circle-stroke-color': '#a8641a',
+          'circle-stroke-color': '#f97316',
           'circle-stroke-width': 2,
         },
       });
@@ -426,13 +498,13 @@ export default function MapView({
         id: 'rect-preview-fill',
         type: 'fill',
         source: 'rect-preview',
-        paint: { 'fill-color': '#a8641a', 'fill-opacity': 0.12 },
+        paint: { 'fill-color': '#f59e0b', 'fill-opacity': 0.28 },
       });
       map.addLayer({
         id: 'rect-preview-line',
         type: 'line',
         source: 'rect-preview',
-        paint: { 'line-color': '#a8641a', 'line-width': 2, 'line-dasharray': [2, 2] },
+        paint: { 'line-color': '#f97316', 'line-width': 2, 'line-dasharray': [2, 2] },
       });
 
       setReady(true);
@@ -606,7 +678,7 @@ export default function MapView({
     if (!valueRef.current) {
       const bounds = boundsOf(aois.map((aoi) => aoi.geometry));
       if (bounds) {
-        map.fitBounds(bounds, { padding: 48, duration: 0 });
+        map.fitBounds(bounds, { padding: fitPadding(), duration: 0 });
       }
     }
   }, [aois, selectedIds, ready, styleVersion]);
@@ -628,6 +700,14 @@ export default function MapView({
         : EMPTY,
     );
 
+    // Оболочка выделения нужна только для MultiPolygon (несколько AOI):
+    // для одиночного полигона/прямоугольника точная заливка уже видна.
+    const envelope = map.getSource('query-envelope') as GeoJSONSource | undefined;
+    if (envelope) {
+      const bbox = value?.type === 'MultiPolygon' ? geometryBbox(value) : null;
+      envelope.setData((bbox ? featureOfBbox(bbox) : EMPTY) as never);
+    }
+
     if (value) {
       // Авто-фит только при первом появлении геометрии или смене инструмента:
       // правки контура (drag углов) не должны каждый раз переснимать камеру.
@@ -635,18 +715,33 @@ export default function MapView({
         const bounds = boundsOf([value]);
         if (bounds) {
           autoFitToolRef.current = tool;
-          map.fitBounds(bounds, { padding: 60, duration: 400, maxZoom: 13 });
+          map.fitBounds(bounds, { padding: fitPadding(), duration: 400, maxZoom: 13 });
         }
       }
     }
   }, [value, tool, ready, styleVersion]);
+
+  // Явное центрирование при смене focusKey (например, открыли другой отчёт):
+  // правки контура (drag углов) focusKey не меняют, поэтому камера не прыгает.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    if (focusKey === null || focusKey === undefined) {
+      focusRef.current = focusKey;
+      return;
+    }
+    if (focusRef.current === focusKey) return;
+    focusRef.current = focusKey;
+    const geometry = valueRef.current;
+    const bounds = geometry ? boundsOf([geometry]) : null;
+    if (bounds) map.fitBounds(bounds, { padding: fitPadding(), duration: 400, maxZoom: 13 });
+  }, [focusKey, ready, styleVersion]);
 
   useEffect(() => {
     const map = mapRef.current;
     if (!ready || !map) return;
     const source = map.getSource('changes') as GeoJSONSource | undefined;
     if (!source) return;
-
     // geometry === null — событие без полигона: не падаем, показываем его в таблице.
     const features = (changes ?? []).flatMap((feature) =>
       feature.geometry
