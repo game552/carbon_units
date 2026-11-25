@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -67,6 +68,8 @@ _MODIS_NODATA = {"Burn_Date": -1.0}
 # Тип входа для bbox/полигона.
 BBox = tuple[float, float, float, float]
 GeometryInput = BaseGeometry | Mapping[str, Any] | str | os.PathLike[str] | Sequence[float]
+
+logger = logging.getLogger(__name__)
 
 
 # ------------------------------- утилиты -------------------------------
@@ -243,32 +246,69 @@ def _record(
     license_accepted: bool,
     request_hash: str,
 ) -> None:
-    """Пишет провенанс фрагмента, если передана сессия."""
+    """Пишет провенанс фрагмента, если передана сессия.
+
+    Провенанс — вспомогательный слой: его ошибка (в том числе FK на
+    отсутствующий ``sources.source_id``) не должна ронять расчёт. Запись идёт
+    в **SAVEPOINT**, а сбой превращается в предупреждение в лог, поэтому
+    внешняя сессия остаётся рабочей и отчёт можно сохранить.
+    """
     if session is None:
         return
-    sha256, size_bytes = _sha256_file(path)
-    repository.upsert_data_fragment(
-        {
-            "source_id": source_id,
-            "product": product,
-            "role": role,
-            "url": url,
-            "tile_key": tile_key,
-            "bbox_west": bbox[0],
-            "bbox_south": bbox[1],
-            "bbox_east": bbox[2],
-            "bbox_north": bbox[3],
-            "crs": crs,
-            "resolution_m": resolution_m,
-            "sha256": sha256,
-            "size_bytes": size_bytes,
-            "local_path": str(path),
-            "status": "ok",
-            "license_accepted": license_accepted,
-            "request_hash": request_hash,
-        },
-        session=session,
-    )
+    # Сессия могла быть «отравлена» прошлой ошибкой — сначала восстановить.
+    if not session.is_active:
+        try:
+            session.rollback()
+        except Exception as exc:
+            logger.warning(
+                "не удалось восстановить сессию перед записью провенанса: %s", exc
+            )
+            return
+    try:
+        with session.begin_nested():
+            # FK ``data_fragment.source_id → sources.source_id``: без источника
+            # вставка невозможна. Источник не создаём — пропускаем провенанс.
+            if not repository.source_exists(source_id, session=session):
+                logger.warning(
+                    "источник %s отсутствует в sources: провенанс фрагмента "
+                    "%s/%s пропущен",
+                    source_id,
+                    tile_key,
+                    role,
+                )
+                return
+            sha256, size_bytes = _sha256_file(path)
+            repository.upsert_data_fragment(
+                {
+                    "source_id": source_id,
+                    "product": product,
+                    "role": role,
+                    "url": url,
+                    "tile_key": tile_key,
+                    "bbox_west": bbox[0],
+                    "bbox_south": bbox[1],
+                    "bbox_east": bbox[2],
+                    "bbox_north": bbox[3],
+                    "crs": crs,
+                    "resolution_m": resolution_m,
+                    "sha256": sha256,
+                    "size_bytes": size_bytes,
+                    "local_path": str(path),
+                    "status": "ok",
+                    "license_accepted": license_accepted,
+                    "request_hash": request_hash,
+                },
+                session=session,
+            )
+    except Exception as exc:
+        # Откат SAVEPOINT уже выполнен: внешняя сессия/расчёт продолжаются.
+        logger.warning(
+            "провенанс фрагмента %s/%s (%s) пропущен: %s",
+            source_id,
+            role,
+            tile_key,
+            exc,
+        )
 
 
 def _check_grid(

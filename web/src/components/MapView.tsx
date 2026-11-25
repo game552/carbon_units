@@ -4,11 +4,15 @@ import {
   Marker,
   NavigationControl,
   ScaleControl,
+  setWorkerUrl,
   type GeoJSONSource,
   type MapMouseEvent,
   type StyleSpecification,
 } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
+// Воркер бандлится Vite'ом в отдельный ассет сборки: в прод-сборке пути
+// внутрь node_modules нет, и без явного URL воркер уходил бы в 404.
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import {
   bboxPolygon,
   centroid,
@@ -18,6 +22,10 @@ import {
 } from '../lib/geometry';
 import type { AoiFeature, Bbox, ChangeFeature, Geometry, Position } from '../types';
 
+// URL воркера задаём до создания карты: иначе MapLibre строит его из
+// import.meta.url бандла и в проде просит несуществующий файл рядом с ним.
+setWorkerUrl(maplibreWorkerUrl);
+
 // Подложка — спутниковые снимки Esri World Imagery (растровые тайлы).
 // Стиль собираем локально, поэтому сама карта и оверлеи работают и без сети:
 // недоступны будут только тайлы, а после таймаута включается пустой стиль.
@@ -26,6 +34,29 @@ const ESRI_TILE_URL =
   'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
 const BASEMAP_ATTRIBUTION =
   'Powered by Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community';
+
+// Порядок отрисовки собственных слоёв поверх растровой подложки.
+// Массив задаёт stacking снизу вверх: он же используется, чтобы вернуть
+// оверлеи над подложкой, если из-за гонки style.load/load они оказались под ней.
+const OVERLAY_LAYER_IDS = [
+  'aois-fill',
+  'aois-line',
+  'aoi-centers-halo',
+  'aoi-centers-dot',
+  'changes-fill',
+  'changes-line',
+  'query-envelope-fill',
+  'query-envelope-line',
+  'query-fill',
+  'query-line',
+  'coverage-requested-line',
+  'coverage-effective-line',
+  'draft-fill',
+  'draft-line-layer',
+  'draft-points-layer',
+  'rect-preview-fill',
+  'rect-preview-line',
+] as const;
 
 const basemapStyle = (): StyleSpecification => ({
   version: 8,
@@ -279,7 +310,11 @@ export default function MapView({
       attributionControl: { compact: true, customAttribution: BASEMAP_ATTRIBUTION },
     });
     mapRef.current = map;
-    if (import.meta.env.DEV) {
+    // Карта доступна в dev и по ?debugMap — для диагностики прод-сборки.
+    if (
+      import.meta.env.DEV ||
+      new URLSearchParams(window.location.search).has('debugMap')
+    ) {
       (window as unknown as { __carbonMap?: MapLibreMap }).__carbonMap = map;
     }
     map.addControl(new NavigationControl({ showCompass: false }), 'top-right');
@@ -294,10 +329,39 @@ export default function MapView({
       );
     });
 
+    // Возвращает оверлеи над растровой подложкой, сохраняя их взаимный порядок.
+    // Идемпотентно: если порядок уже верный, moveLayer не вызывается — это
+    // важно, т.к. функция висит на частом событии 'idle'.
+    const ensureOverlaysOnTop = (): void => {
+      const layers = map.getStyle()?.layers ?? [];
+      // Растра нет (офлайн-заглушка) — понятие «над подложкой» неприменимо.
+      if (!layers.some((layer) => layer.type === 'raster' && layer.source === ESRI_SOURCE_ID)) {
+        return;
+      }
+      // Как только встречаем оверлей под растром, переставляем и все следующие:
+      // так блок оверлеев остаётся слитным и сохраняет stacking из массива.
+      let reorder = false;
+      for (const id of OVERLAY_LAYER_IDS) {
+        const current = map.getStyle()?.layers ?? [];
+        const index = current.findIndex((layer) => layer.id === id);
+        if (index === -1) continue;
+        const rasterIndex = current.findIndex(
+          (layer) => layer.type === 'raster' && layer.source === ESRI_SOURCE_ID,
+        );
+        if (rasterIndex === -1) return;
+        if (index < rasterIndex) reorder = true;
+        if (reorder) map.moveLayer(id);
+      }
+    };
+
     // Свои источники и слои живут в стиле карты, поэтому добавляем их после
     // загрузки стиля и повторно — если стиль будет заменён.
     const addOverlays = (): void => {
-      if (map.getSource('aois')) return;
+      // Источники уже есть (дубль load после style.load) — только проверим порядок.
+      if (map.getSource('aois')) {
+        ensureOverlaysOnTop();
+        return;
+      }
 
       map.addSource('aois', { type: 'geojson', data: EMPTY });
       map.addLayer({
@@ -507,12 +571,17 @@ export default function MapView({
         paint: { 'line-color': '#f97316', 'line-width': 2, 'line-dasharray': [2, 2] },
       });
 
+      // Гарантируем, что оверлеи легли над растром уже при первом добавлении.
+      ensureOverlaysOnTop();
       setReady(true);
       setStyleVersion((version) => version + 1);
     };
 
     map.on('style.load', addOverlays);
     map.on('load', addOverlays);
+    // Подстраховка от гонки style.load/load: на 'idle' возвращаем порядок,
+    // если подложка успела перекрыть оверлеи. При верном порядке — no-op.
+    map.on('idle', ensureOverlaysOnTop);
 
     // Если тайлы подложки не пришли за отведённое время (нет интернета,
     // блокировка провайдера), показываем карту без подложки — оверлеи

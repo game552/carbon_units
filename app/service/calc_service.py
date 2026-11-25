@@ -1043,6 +1043,21 @@ def _merge_baseline_tables(
     return merged
 
 
+def _restore_session(session: Session | None) -> None:
+    """Восстанавливает сессию после ошибки конвейера (снимает PendingRollback).
+
+    Если материализация/провенанс «оставили» сессию в неактивном состоянии,
+    ``save_calc`` упадёт. Откат здесь возвращает сессию в рабочее состояние;
+    расчёт и сохранение отчёта продолжаются, провенанс фрагмента теряется.
+    """
+    if session is None or session.is_active:
+        return
+    try:
+        session.rollback()
+    except Exception as exc:  # откат не должен маскировать исходную ошибку
+        logger.warning("не удалось откатить сессию после ошибки конвейера: %s", exc)
+
+
 def _prepare_remote_parts(
     query: BaseGeometry,
     aoi_geometries: Mapping[str, BaseGeometry],
@@ -1088,18 +1103,22 @@ def _prepare_remote_parts(
         except remote_part.RemotePartUncovered as exc:
             # Остаток был, но покрытия источников для него нет: не теряем
             # его молча — стабильное предупреждение + причина статуса.
+            _restore_session(session)
             logger.warning("%s", exc.reason)
             warnings.append(exc.reason)
             warnings.extend(_dedupe(exc.warnings))
             reasons.append(exc.reason)
             continue
         except remote_part.RemotePartError as exc:
+            _restore_session(session)
             reason = f"расчёт по территории вне AOI недоступен: {exc.reason}"
             logger.warning("%s", reason)
             warnings.append(reason)
             reasons.append(reason)
             continue
         except Exception as exc:  # непредвиденный сбой конвейера — fallback
+            # Конвейер мог уронить внешнюю сессию: без отката save_calc упадёт.
+            _restore_session(session)
             logger.warning("сетевой конвейер вне AOI упал: %s", exc)
             reason = (
                 "расчёт по территории вне AOI недоступен: "
@@ -1114,6 +1133,9 @@ def _prepare_remote_parts(
         parts.append(part)
         warnings.extend(part.warnings)
 
+    # Любая ошибка части могла оставить сессию неактивной: save_calc должен
+    # получить рабочую сессию даже ценой потери провенанса фрагментов.
+    _restore_session(session)
     return parts, _dedupe(warnings), _dedupe(reasons)
 
 
@@ -1793,7 +1815,13 @@ def calculate_and_save(
 
 
 def _save_report(report: Report, session: Session) -> Report:
-    """Сохраняет отчёт через репозиторий и возвращает актуальную версию."""
+    """Сохраняет отчёт через репозиторий и возвращает актуальную версию.
+
+    Перед записью сессия восстанавливается, если прошлые ошибки (например,
+    провенанс фрагмента с FK на отсутствующий источник) оставили её в
+    состоянии ``PendingRollback``: отчёт важнее журнала фрагментов.
+    """
+    _restore_session(session)
     stored_id = repository.save_calc(
         report.model_dump(mode="json"), session=session
     )

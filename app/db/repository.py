@@ -1076,6 +1076,16 @@ def _fragment_row_to_dict(row: models.DataFragment) -> dict:
     }
 
 
+def source_exists(source_id: str, session: Session | None = None) -> bool:
+    """Есть ли источник в справочнике ``sources`` (FK для ``data_fragment``).
+
+    ``data_fragment.source_id`` ссылается на ``sources.source_id``; писать
+    провенанс без источника нельзя. Проверка не создаёт «фейковых» строк.
+    """
+    with _session_scope(session, write=False) as (sess, _owned):
+        return sess.get(models.Source, source_id) is not None
+
+
 def upsert_data_fragment(
     fragment: Mapping[str, Any], session: Session | None = None
 ) -> dict:
@@ -1083,6 +1093,11 @@ def upsert_data_fragment(
 
     Ключ идемпотентности — ``(source_id, tile_key, role, request_hash)``:
     при повторе поля обновляются, ``id`` и ``created_at`` сохраняются.
+
+    При внешней сессии запись выполняется в **SAVEPOINT**: ошибка (например,
+    FK на отсутствующий ``sources.source_id``) откатывает только вставку и не
+    оставляет сессию в состоянии ``PendingRollback`` — после неё вызывающий
+    код может сохранить отчёт и закоммитить.
     """
     row = _normalize_fragment_row(fragment)
     with _session_scope(session) as (sess, owned):
@@ -1095,10 +1110,14 @@ def upsert_data_fragment(
         stmt = stmt.on_conflict_do_update(
             index_elements=list(_FRAGMENT_KEY), set_=update_cols
         )
-        sess.execute(stmt)
-        # Внешняя сессия: flush, чтобы строка была видна до её commit.
         if not owned:
-            sess.flush()
+            # Внешняя сессия: SAVEPOINT + flush, чтобы ошибка вставки не
+            # «отравляла» всю транзакцию, а строка была видна до её commit.
+            with sess.begin_nested():
+                sess.execute(stmt)
+                sess.flush()
+        else:
+            sess.execute(stmt)
     saved = get_data_fragment(
         row["source_id"],
         row["tile_key"],
@@ -1611,6 +1630,7 @@ __all__ = [
     "load_parameters",
     "load_sources",
     "save_calc",
+    "source_exists",
     "upsert_aoi",
     "upsert_baseline",
     "upsert_catalog",
