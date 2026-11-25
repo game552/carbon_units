@@ -45,8 +45,18 @@ def test_calculate_returns_valid_report(client: TestClient, valid_payload: dict[
     assert report.status.value in {"ok", "partial", "failed"}
 
 
-def test_calculate_without_aoi_ids(client: TestClient, valid_payload: dict[str, Any]) -> None:
-    """aoi_ids опционален: отчёт всё равно содержит непустой список AOI."""
+def test_calculate_without_aoi_ids(
+    client: TestClient,
+    valid_payload: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """aoi_ids опционален: отчёт всё равно содержит непустой список AOI.
+
+    Без ``aoi_ids`` «остаток» прямоугольника вне AOI обслуживается сетевым
+    конвейером. В тесте сеть выключена: проверяем fallback и валидность
+    ответа, а не реальную загрузку (см. ``tests/test_live_download.py``).
+    """
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "0")
     payload = {key: value for key, value in valid_payload.items() if key != "aoi_ids"}
     response = client.post("/calculate", json=payload)
     assert response.status_code == 200

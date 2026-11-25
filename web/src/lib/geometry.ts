@@ -1,4 +1,4 @@
-import type { Geometry, Position } from '../types';
+import type { Bbox, Geometry, PolygonGeometry, Position } from '../types';
 
 const EARTH_RADIUS_M = 6371008.8;
 
@@ -112,4 +112,64 @@ export const centroid = (geometry: Geometry): Position | null => {
   const lng = sum[0] / sample.length;
   const lat = sum[1] / sample.length;
   return Number.isFinite(lng) && Number.isFinite(lat) ? [lng, lat] : null;
+};
+
+/**
+ * Корректный невырожденный bbox [w, s, e, n]: 4 конечных числа и площадь > 0.
+ * Нужен, чтобы не рисовать нулевые/битые контуры покрытия.
+ */
+export const isValidBbox = (bbox: Bbox | null | undefined): bbox is Bbox =>
+  Array.isArray(bbox) &&
+  bbox.length === 4 &&
+  bbox.every(isFiniteNumber) &&
+  bbox[2] > bbox[0] &&
+  bbox[3] > bbox[1];
+
+/** Кольцо прямоугольника (5 точек, замкнутое) из bbox [w, s, e, n]. */
+export const bboxRing = (bbox: Bbox): Position[] => {
+  const [west, south, east, north] = bbox;
+  return [
+    [west, south],
+    [east, south],
+    [east, north],
+    [west, north],
+    [west, south],
+  ];
+};
+
+/** GeoJSON Polygon прямоугольника по bbox. */
+export const bboxPolygon = (bbox: Bbox): PolygonGeometry => ({
+  type: 'Polygon',
+  coordinates: [bboxRing(bbox)],
+});
+
+/**
+ * bbox (WGS84) геометрии любого типа; null — если координат нет.
+ * Используется для превью покрытия и прямоугольного инструмента.
+ */
+export const geometryBbox = (geometry: Geometry | null): Bbox | null => {
+  if (!geometry) return null;
+  const points: Position[] = [];
+  const walk = (value: unknown): void => {
+    if (!Array.isArray(value)) return;
+    if (isPosition(value)) {
+      points.push(value);
+      return;
+    }
+    value.forEach(walk);
+  };
+  walk(geometry.coordinates);
+  if (points.length === 0) return null;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [x, y] of points) {
+    minX = Math.min(minX, x);
+    minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x);
+    maxY = Math.max(maxY, y);
+  }
+  return Number.isFinite(minX) ? [minX, minY, maxX, maxY] : null;
 };

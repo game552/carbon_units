@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Card, Empty, Kpi, StatusBadge } from '../components/ui';
 import { fetchCalcs, isStatus, type CalcSummaryDto } from '../lib/api';
-import { fmt, fmtDate, plural, shortId } from '../lib/format';
+import { displayAoiId, fmt, fmtDate, plural, shortId } from '../lib/format';
 import { history } from '../mocks/reports';
 import type { Status } from '../types';
 
@@ -170,7 +170,7 @@ export default function HistoryPage() {
                   <td>{fmtDate(row.date)}</td>
                   <td>
                     <div className="cell-main">{row.aois.length} AOI</div>
-                    <div className="cell-sub">{row.aois.join(', ')}</div>
+                    <div className="cell-sub">{row.aois.map(displayAoiId).join(', ')}</div>
                   </td>
                   <td className="num">{fmt(row.area, 1)}</td>
                   <td className="num">{fmt(row.units)}</td>

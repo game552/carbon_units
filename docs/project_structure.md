@@ -92,11 +92,13 @@ flowchart TD
 | `app/api/routes/health.py` | `GET /health`: проверка доступности процесса API. |
 | `app/api/routes/calculate.py` | `POST /calculate` запускает и сохраняет расчёт; `GET /calc/{calc_id}` читает отчёт. |
 | `app/api/routes/history.py` | `GET /calcs` возвращает историю, `GET /aoi` — список участков и их геометрии. |
+| `app/api/routes/coverage.py` | `GET /coverage` (покрытие по bbox) и `POST /coverage` (по реальной GeoJSON-геометрии; per-part выбор тайлов). |
 | `app/api/schemas/__init__.py` | Публичный экспорт схем и типов API. |
 | `app/api/schemas/request.py` | Pydantic-модель и валидация запроса на расчёт. |
 | `app/api/schemas/report.py` | Источник истины для отчёта версии 1.2: статусы, поля, ограничения и генерация JSON Schema. |
 | `app/api/schemas/report.schema.json` | JSON Schema для внешних клиентов; должна соответствовать Pydantic-моделям. |
 | `app/api/schemas/lists.py` | Схемы ответов списка AOI и истории расчётов. |
+| `app/api/schemas/coverage.py` | Схемы покрытия: `CoverageRequest` (GeoJSON-геометрия) и `CoverageResponse`. |
 
 Основные маршруты:
 
@@ -107,6 +109,8 @@ flowchart TD
 | `GET /calc/{calc_id}` | Получение сохранённого отчёта по UUID. |
 | `GET /calcs` | История с фильтром по статусу и пагинацией. |
 | `GET /aoi` | Справочник участков для формы и карты. |
+| `GET /coverage` | Покрытие источников для bbox; per-part MVP по прямоугольнику. |
+| `POST /coverage` | Покрытие источников для реальной GeoJSON-геометрии; тайлы по каждой части. |
 
 ## 5. Backend: сервисы и расчётное ядро
 
@@ -114,7 +118,8 @@ flowchart TD
 
 | Файл | Назначение |
 | --- | --- |
-| `app/service/calc_service.py` | Оркестрация расчёта: собирает геометрию, baseline, параметры, растровые измерения, метрики, неопределённость и отчёт; поддерживает чистый режим и режим расчёта с записью в БД. |
+| `app/service/calc_service.py` | Оркестрация расчёта: собирает геометрию, baseline, параметры, растровые измерения, метрики, неопределённость и отчёт; поддерживает чистый режим и режим расчёта с записью в БД. Без `aoi_ids` добавляет «остаток» запроса вне AOI через сетевой конвейер. |
+| `app/service/remote_part.py` | Сетевой конвейер E2b-2 для «остатка» вне AOI: проверка покрытия, материализация CCI/GFC/MODIS в `REQUESTS_DIR`, базовая линия «на лету» и провенанс `(скачано)`; ошибки — `RemotePartError` и fallback. |
 | `app/service/aoi_service.py` | Возвращает список AOI; API читает его из БД, прямые вызовы без сессии могут использовать `areas.geojson` как резервный источник. |
 
 ### `app/core`
@@ -122,6 +127,7 @@ flowchart TD
 | Файл | Назначение |
 | --- | --- |
 | `app/core/baseline.py` | Загрузка и проверка базовой линии, построение таблицы и расчёт опорных значений. |
+| `app/core/baseline_onthefly.py` | Базовая линия «на лету» (E2b-1): исторические средние CCI по произвольному полигону и таблица по формуле `baseline.csv`; используется сетевым конвейером E2b-2 для «остатка» вне AOI. |
 | `app/core/stock.py` | Чтение ESA CCI Biomass по годам, маскирование по AOI, расчёт запасов и изменений запасов. |
 | `app/core/changes.py` | Поиск и агрегация свидетельств изменений по GFC, MODIS и Sentinel-2; формирует признаки изменений для отчёта. |
 | `app/core/uncertainty.py` | Оценка диапазона неопределённости и анализ чувствительности растровых данных. |
@@ -133,7 +139,102 @@ flowchart TD
 | `app/core/cache.py` | Безопасное файловое кеширование и манифесты с проверкой целостности. |
 | `app/core/fetch.py` | Интерфейс загрузчиков источников; внешние загрузчики сейчас не настроены, есть заглушки и реестр. |
 | `app/core/report.py` | Агрегация рядов запасов и сборка блоков отчёта. |
+| `app/core/coverage.py` | Офлайновый реестр тайлов CCI/GFC/MODIS и проверка покрытия; per-part выбор тайла по каждой части `Polygon`/`MultiPolygon`. |
+| `app/core/fragments.py` | Материализация фрагментов растров в `var/fragments`: раскладка, SHA-256/размер, переиспользование без перезаписи. |
+| `app/core/settings.py` | Настройки сетевого слоя из env: `DOWNLOAD_ENABLED`, `CCI_LICENSE_ACCEPTED`, `DOWNLOAD_TIMEOUT`, `FRAGMENTS_DIR`, `REQUESTS_DIR`. |
+| `app/core/download.py` | Сетевой фундамент E2a: шаблоны URL CCI/GFC/MODIS, подпись PC `/sign` с кэшем по `msft:expiry`, HTTP HEAD и открытие COG через `/vsicurl/`. |
+| `app/core/clip.py` | Материализация окон растров (CCI/GFC/MODIS) в layout `stock`/`changes`; провенанс в `data_fragment`, безопасная валидация `aoi_key`. |
 | `app/core/io.py` | Устаревший вспомогательный CSV I/O-модуль; по проектным заметкам не используется как основной путь. |
+
+### Базовая линия «на лету» (E2b-1)
+
+`app/core/baseline_onthefly.py` строит таблицу базовой линии прямо из локальных
+растров CCI, без `baseline.csv` и без сети. Исторические средние
+`reference_mean_2015/2019_tc_ha` — это площадно-взвешенное `AGB × CF` по
+полигону (`stock.read_cci_year(...).carbon_tc_ha`); далее повторяется формула
+методики: `g = (ref_hist_end - ref_hist_start) / (hist_end - hist_start)`,
+`c_base(y) = max(0, ref_hist_end + g·(y - hist_end))`, строки `[y, y+1]` с
+`rate = g`. Годы берутся из `MethodologyParams` (`history_start_year`,
+`history_end_year`, `scenario_end_year`), поэтому смена горизонта не требует
+правок кода. Метаданные (`g`, `clipped_at_zero`, `ref_start/ref_end`) отдаёт
+`baseline_table_with_metadata()`/`build_metadata()`.
+
+Модуль подключён к `calculate()` через `app/service/remote_part.py`: для
+«остатка» запроса вне AOI (когда `aoi_ids` не задан) базовая линия строится
+по скачанным окнам CCI. Строки синтетических частей добавляются в копию
+общей таблицы, исходный `ReferenceData.baseline_table` не мутируется. На
+реальных данных расчётные средние совпадают с `baseline.csv` в пределах
+~1.2e-4 относительно, а при подстановке средних из CSV формула воспроизводит
+все строки с точностью `≤1e-9` (допуск теста `1e-6`).
+
+### Сетевой конвейер E2b-2: режимы `aoi_ids`
+
+- `aoi_ids` **задан** — прежнее поведение: считаются только выбранные AOI,
+  сеть не используется (даже если полигон выходит за их пределы).
+- `aoi_ids` **не задан** — запрос делится на пересечения с AOI и «остаток»
+  (`query − объединение AOI`). Остаток обслуживает `remote_part`:
+  `coverage.coverage_for_polygon` обрезает его по покрытию источников,
+  `clip.materialize_*` пишет окна CCI/GFC/MODIS в `REQUESTS_DIR`, а
+  `baseline_onthefly` строит базовую линию. Крошечные осколки (< 0.01 га)
+  отбрасываются. При обрезке в `report.warnings` попадает стабильный текст
+  «территория обрезана до покрытия источников: запрошено X га, использовано
+  Y га». Если остаток есть, но эффективная территория пустая/крошечная,
+  `prepare_remote_part` поднимает `RemotePartUncovered`: сервис добавляет в
+  `warnings`/`status_reason` строку «часть запроса вне покрытия источников не
+  рассчитана: X га» и не теряет территорию молча (локальные части → `partial`,
+  без них → `failed`). `input.area_ha` — сумма посчитанных частей и может быть
+  меньше площади `input.geometry`; синтетические ключи видны в `input.aoi_ids`
+  как `RECT_<hash>` (маркер «вне AOI», семантика согласуется отдельно).
+- **Защита синхронного POST**: `REMOTE_MAX_AREA_HA` (по умолчанию 20000 га)
+  ограничивает площадь одной части остатка, `REMOTE_MAX_PARTS` (по умолчанию 4)
+  — число частей; превышение даёт доменную ошибку и `warning`/`reason`, а не
+  HTTP 500. `REMOTE_CACHE_TTL_DAYS` (по умолчанию 14) — при подготовке
+  best-effort удаляются подкаталоги `REQUESTS_DIR` старше TTL. `baseline`
+  проверяется до сетевого конвейера: без таблицы окна не материализуются и
+  `data_fragment` не пишется.
+- **Fallback**: если сеть/лицензия недоступны или конвейер упал, синтетическая
+  часть отбрасывается, причина пишется в `status_reason`/`warnings`, расчёт
+  продолжается по локальным AOI (`partial`); если локальных частей нет —
+  `failed` с причиной. MODIS/GFC — вспомогательные слои: их сбой только
+  добавляет предупреждение.
+- Провенанс скачанных фрагментов пишется в `data_fragment`, если в
+  `calculate()` передана сессия (`calculate_and_save` передаёт её); без
+  сессии расчёт не открывает БД. В `report.sources` фрагменты попадают как
+  записи `... (скачано)` с не подписанным `uri` и SHA-256 файла.
+
+### Сетевой слой E2a (`settings`/`download`/`clip`)
+
+Флаги окружения читаются на каждом обращении (без кэша), поэтому тесты
+переопределяют их через `monkeypatch.setenv`:
+
+- `DOWNLOAD_ENABLED=0` — сетевые вызовы запрещены (`DownloadError`);
+- `CCI_LICENSE_ACCEPTED=0` — загрузка CCI отключена (`LicenseNotAccepted`);
+- `DOWNLOAD_TIMEOUT` — таймаут HTTP/TIFF-запросов, секунды (по умолчанию 60);
+  для `open_remote` он же задаёт `GDAL_HTTP_TIMEOUT`,
+  `GDAL_HTTP_CONNECTTIMEOUT` и `CPL_VSIL_CURL_*` в `rasterio.Env`;
+- `FRAGMENTS_DIR` / `REQUESTS_DIR` — корни `var/fragments` и `var/requests`;
+- `REMOTE_MAX_AREA_HA` / `REMOTE_MAX_PARTS` / `REMOTE_CACHE_TTL_DAYS` —
+  лимиты площади/числа частей остатка и TTL кэша запросов.
+
+`download.build_hrefs()` строит не подписанные URL по известным шаблонам
+(CCI `dap.ceda.ac.uk`, GFC GCS, MODIS в контейнере `modis-061-cogs`).
+`download.sign_modis()` подписывает MODIS через публичный PC и держит кэш
+только в памяти процесса (подписанные URL не персистятся). `open_remote()`
+читает удалённый COG окном через GDAL `/vsicurl/`.
+
+`clip.materialize_cci/gfc/modis()` воспроизводят схему локальных клипов
+(`CCI_Biomass_{year}.tif` 2×`uint16` AGB/AGB_SD; `GFC_2025_v1_13.tif`
+`treecover2000`/`lossyear`/`datamask`; MODIS в нативном sinusoidal-гриде).
+Провенанс (не подписанный `url`, `bbox`, `crs`, `sha256`, `size_bytes`,
+`local_path`, `status="ok"`, `license_accepted`, детерминированный
+`request_hash` с версией продукта) пишется в `data_fragment` через
+`repository.upsert_data_fragment`. Повторный вызов переиспользует валидный
+файл и не дублирует строки; при `DOWNLOAD_ENABLED=0` уже материализованные
+CCI/GFC/MODIS-файлы тоже переиспользуются (флаг гейтит только реальную
+загрузку). `aoi_key` проверяется `validate_aoi_id`, запись — только в
+`REQUESTS_DIR`/`FRAGMENTS_DIR`, `app/data` не изменяется. Имена источников в
+отчёте включают `tile_key`; для MODIS `uri` — не подписанный href из тега
+`source_url` (или `null`, если тега нет).
 
 ### Формулы и вспомогательные скрипты
 
@@ -160,6 +261,9 @@ flowchart TD
 `catalog`, `cache_manifest`, `reference_import`. Результат расчёта хранится
 в `calc` и дочерних таблицах `calc_*`; связанный отчёт восстанавливается из
 нормализованных записей, а JSON-снимок используется как резервный источник.
+Таблица `data_fragment` хранит журнал провенанса скачанных/материализованных
+фрагментов растров с уникальным ключом
+`(source_id, tile_key, role, request_hash)`.
 
 ### Alembic
 
@@ -169,6 +273,7 @@ flowchart TD
 | `alembic/script.py.mako` | Шаблон для новых файлов ревизий Alembic. |
 | `alembic/versions/0001_initial.py` | Начальная схема: участки, источники, параметры, baseline, каталог, результаты и манифест кеша. |
 | `alembic/versions/0002_calc_normalization.py` | Миграция нормализованных таблиц отчёта и расширений справочников; в текущей рабочей копии это незакоммиченное изменение. |
+| `alembic/versions/0003_data_fragments.py` | Таблица `data_fragment` — журнал провенанса фрагментов растров с уникальным ключом. |
 
 По умолчанию локальная БД расположена в `var/app.db`; в Docker файл находится
 в записываемом томе `/app/var`. Для миграций каталог назначения должен быть
@@ -266,9 +371,16 @@ flowchart TD
 | `tests/test_api_lists.py` | API-ответы списков AOI и истории. |
 | `tests/test_api_stub.py` | Поведение API на упрощённых/подменённых зависимостях. |
 | `tests/test_baseline.py` | Загрузка baseline, ряды и формулы базовых выбросов. |
+| `tests/test_baseline_onthefly.py` | Базовая линия «на лету»: сверка средних/строк с `baseline.csv`, синтетика (рост, падение до 0, постоянство) и доменные ошибки. |
 | `tests/test_cache.py` | Кеш, манифесты, проверка целостности и атомарная запись. |
 | `tests/test_catalog.py` | Каталог данных и проверка файлов/провенанса. |
 | `tests/test_changes.py` | GFC/MODIS/Sentinel-2 анализ, причины изменений и GeoJSON-фичи. |
+| `tests/test_api_coverage.py` | `GET`/`POST /coverage`: контракт ответа, per-part мультиполигон, валидация bbox и геометрии (`422`). |
+| `tests/test_coverage.py` | Реестр покрытия и `coverage_for_polygon`: per-part выбор тайлов, обрезка, стык, детерминизм. |
+| `tests/test_data_fragment.py` | Материализация фрагментов, SHA-256/размер, переиспользование файлов и провенанс в `data_fragment`. |
+| `tests/test_download.py` | Шаблоны URL CCI/GFC/MODIS, подпись MODIS с кэшем/обновлением, запрет сети при `DOWNLOAD_ENABLED=0`. |
+| `tests/test_clip.py` | Материализация CCI/GFC/MODIS на синтетических тайлах, совместимость со `stock`/`changes`, провенанс и идемпотентность. |
+| `tests/test_live_download.py` | Живой smoke материализации крошечного bbox; по умолчанию пропускается (`RUN_NETWORK_TESTS=1`). |
 | `tests/test_contract.py` | Совместимость моделей, JSON Schema и образцов отчёта. |
 | `tests/test_db.py` | CRUD и репозиторий справочников/расчётов. |
 | `tests/test_db_normalization.py` | Round-trip нормализованного отчёта, идемпотентность и fallback на JSON-снимок. |
@@ -276,6 +388,7 @@ flowchart TD
 | `tests/test_geometry.py` | Проверка геометрий, площадей, проекций и разбиения по AOI. |
 | `tests/test_methodology.py` | Параметры, допущения, ограничения и тексты методики. |
 | `tests/test_migration_0002.py` | Применение/откат миграции нормализации. |
+| `tests/test_migration_0003.py` | Применение/откат миграции `0003` (таблица `data_fragment`). |
 | `tests/test_reference.py` | Контрольный арифметический пример формул (`c_from_biomass`, `calc_units`), не тест `ReferenceData`. |
 | `tests/test_params_reference.py` | Разбор параметров методики (необязательные цены, `44/0`, диапазоны), строки baseline, отпечаток справочников и битая геометрия AOI. |
 | `tests/test_reference_db_source.py` | Сверка расчёта на справочниках из БД и CSV, влияние правок и неполных данных. |

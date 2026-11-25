@@ -956,8 +956,76 @@ code {
   color: var(--muted);
 }
 
-/* ---------- responsive ---------- */
+/* ---------- split-view расчёта ---------- */
 
+/* Слева — форма и крупная карта, справа — inline-отчёт. */
+.calc-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.calc-split-left,
+.calc-split-right {
+  min-width: 0;
+}
+
+.calc-split-left form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* Крупная карта — визуально первой в левой колонке. */
+.calc-split-left form > .card:first-child {
+  order: 2;
+}
+
+.calc-split-left form > .card:nth-child(2) {
+  order: 1;
+}
+
+/* Карта в split-view крупнее обычной карточки. */
+.calc-split .map3d {
+  height: 520px;
+}
+
+.report-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.report-panel-head .btn {
+  white-space: nowrap;
+}
+
+/* ReportView — набор блоков без обёртки, поэтому задаём отступы панели. */
+.report-panel > .card {
+  margin-bottom: 14px;
+}
+
+/* Draggable-угол прямоугольника (DOM-маркер MapLibre). */
+.map-corner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid #a8641a;
+  border-radius: 3px;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(19, 32, 24, 0.35);
+  cursor: grab;
+  touch-action: none;
+}
+
+.map-corner:active {
+  cursor: grabbing;
+}
+
+/* ---------- responsive ---------- */
 @media (max-width: 1180px) {
   .kpis {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -965,6 +1033,10 @@ code {
 
   .grid-2,
   .prov {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .calc-split {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -997,6 +1069,10 @@ code {
 
   .main {
     padding: 20px 16px 40px;
+  }
+
+  .calc-split .map3d {
+    height: 420px;
   }
 
   .page-head {

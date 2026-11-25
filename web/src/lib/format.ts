@@ -34,6 +34,14 @@ export const shortId = (id: string): string =>
 export const shortHash = (hash: string): string =>
   hash.length > 18 ? `${hash.slice(0, 18)}…` : hash;
 
+// Синтетическая область «остатка» вне AOI приходит как RECT_<hash>.
+// Для человека показываем «Вне AOI · <короткий хеш>», исходный id не меняем.
+export const displayAoiId = (id: string): string => {
+  if (!id.startsWith('RECT_')) return id;
+  const hash = id.slice('RECT_'.length);
+  return hash ? `Вне AOI · ${hash.slice(0, 6)}` : 'Вне AOI';
+};
+
 export const plural = (value: number, forms: [string, string, string]): string => {
   const mod10 = value % 10;
   const mod100 = value % 100;

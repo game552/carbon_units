@@ -1,0 +1,783 @@
+"""Материализация окон растров в layout, ожидаемый ``stock``/``changes`` (E2a).
+
+Модуль читает удалённые COG через :mod:`app.core.download` (окно по bbox
+полигона, без скачивания тайла целиком) и пишет локальные GeoTIFF в том же
+виде, что и подготовленные вручную клипы ``app/data``:
+
+* CCI — ``{base}/{aoi_key}/CCI_Biomass_{year}.tif``: 2 канала
+  ``AGB``/``AGB_SD``, ``uint16``, ``EPSG:4326``, scale=1/offset=0, без NoData;
+* GFC — ``{base}/{aoi_key}/GFC_2025_v1_13.tif``: 3 канала
+  ``treecover2000``/``lossyear``/``datamask``, ``uint8``, ``EPSG:4326``;
+* MODIS — ``{base}/{aoi_key}/MODIS/{item_id}_{asset}.tif``: нативный
+  sinusoidal-грид, слои ``Burn_Date``/``Burn_Date_Uncertainty``/``QA``.
+
+``base`` — явный ``data_dir`` или (по умолчанию) ``REQUESTS_DIR``. Имя
+``aoi_key`` проверяется :func:`app.core.geometry.validate_aoi_id`, поэтому
+выход за каталог невозможен. Писание в ``app/data`` не выполняется.
+
+Провенанс (URL, bbox, SHA-256, размер) пишется в таблицу ``data_fragment``
+через :func:`app.db.repository.upsert_data_fragment`, если передана сессия.
+Повторный вызов переиспользует валидный файл и не создаёт дублей провенанса.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import rasterio
+from pyproj import CRS, Transformer
+from rasterio.windows import Window, from_bounds
+from shapely.geometry.base import BaseGeometry
+
+from app.core import download, settings
+from app.core.geometry import load_polygon, validate_aoi_id
+from app.db import repository
+
+# Имена и версии продуктов (совпадают с реестром покрытия/каталогом).
+CCI_PRODUCT = "ESA CCI Biomass AGB/AGB_SD v7.0"
+GFC_PRODUCT = "Hansen GFC lossyear 2025 v1.13"
+MODIS_PRODUCT = "MODIS MCD64A1 Burn Date 061"
+
+# Версии продуктов входят в ``request_hash``: смена версии не должна
+# переиспользовать старый провенанс/кэш как тот же самый запрос.
+CCI_VERSION = "7.0"
+GFC_VERSION = "2025-v1.13"
+MODIS_VERSION = "061"
+
+# Имена выходных файлов, ожидаемые потребителями (stock.py/changes.py).
+GFC_FILENAME = "GFC_2025_v1_13.tif"
+MODIS_DIRNAME = "MODIS"
+
+# Порядок каналов стека GFC (совпадает с локальными клипами).
+GFC_BAND_ORDER = ("treecover2000", "lossyear", "datamask")
+
+# Номинальные разрешения для провенанса, метров.
+CCI_RESOLUTION_M = 100.0
+GFC_RESOLUTION_M = 30.0
+MODIS_RESOLUTION_M = 463.0
+
+# NoData по ролям MODIS: Burn_Date допускает -1, прочие NoData не задают.
+_MODIS_NODATA = {"Burn_Date": -1.0}
+
+# Тип входа для bbox/полигона.
+BBox = tuple[float, float, float, float]
+GeometryInput = BaseGeometry | Mapping[str, Any] | str | os.PathLike[str] | Sequence[float]
+
+
+# ------------------------------- утилиты -------------------------------
+
+
+def _sha256_file(path: Path) -> tuple[str, int]:
+    """SHA-256 и размер файла потоком (без загрузки целиком в память)."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest(), path.stat().st_size
+
+
+def _resolve_base(data_dir: str | os.PathLike[str] | None) -> Path:
+    """Корень вывода: явный ``data_dir`` или ``REQUESTS_DIR``; без обхода."""
+    return Path(data_dir) if data_dir is not None else settings.requests_dir()
+
+
+def _aoi_dir(base: Path, aoi_key: str) -> Path:
+    """Каталог AOI с защитой от выхода за пределы ``base``."""
+    aoi_key = validate_aoi_id(aoi_key)
+    target = (base / aoi_key).resolve()
+    root = base.resolve()
+    if target != root and root not in target.parents:
+        raise ValueError(f"aoi_key {aoi_key!r} выводит за пределы каталога материализации")
+    return target
+
+
+def _as_bbox(source: GeometryInput) -> BBox:
+    """Приводит полигон/bbox к ``(west, south, east, north)`` в EPSG:4326."""
+    if isinstance(source, (tuple, list)) and len(source) == 4:
+        west, south, east, north = (float(value) for value in source)
+        return (west, south, east, north)
+    if isinstance(source, BaseGeometry):
+        polygon = source
+    else:
+        polygon = load_polygon(source)
+    west, south, east, north = (float(value) for value in polygon.bounds)
+    return (west, south, east, north)
+
+
+def _crs_label(crs: CRS) -> str:
+    """Короткая метка CRS для провенанса (EPSG или «MODIS sinusoidal»)."""
+    epsg = crs.to_epsg()
+    return f"EPSG:{epsg}" if epsg else "MODIS sinusoidal"
+
+
+def _bbox_in_crs(bbox: BBox, dst_crs: CRS) -> BBox:
+    """Перепроецирует bbox (EPSG:4326) в CRS растра по углам и серединам."""
+    src = CRS.from_epsg(4326)
+    if dst_crs is None or dst_crs.equals(src):
+        return bbox
+    transformer = Transformer.from_crs(src, dst_crs, always_xy=True)
+    west, south, east, north = bbox
+    xs: list[float] = []
+    ys: list[float] = []
+    for lon in (west, (west + east) / 2.0, east):
+        for lat in (south, (south + north) / 2.0, north):
+            x, y = transformer.transform(lon, lat)
+            xs.append(x)
+            ys.append(y)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _window_for_bbox(src: rasterio.DatasetReader, bbox: BBox) -> Window | None:
+    """Окно растра, покрывающее bbox (в CRS растра), выровненное по пикселям.
+
+    Смещения округляются вниз, концы — вверх; окно обрезается по границам
+    растра. ``None``, если пересечения нет.
+    """
+    local = _bbox_in_crs(bbox, src.crs)
+    raw = from_bounds(*local, transform=src.transform)
+    row_off = max(0, int(np.floor(raw.row_off)))
+    col_off = max(0, int(np.floor(raw.col_off)))
+    row_end = min(src.height, int(np.ceil(raw.row_off + raw.height)))
+    col_end = min(src.width, int(np.ceil(raw.col_off + raw.width)))
+    if row_end <= row_off or col_end <= col_off:
+        return None
+    return Window(col_off, row_off, col_end - col_off, row_end - row_off)
+
+
+def _valid_existing(path: Path) -> bool:
+    """Существует ли файл и открывается ли он как растр."""
+    if not path.is_file():
+        return False
+    try:
+        with rasterio.open(path):
+            return True
+    except rasterio.errors.RasterioIOError:
+        return False
+
+
+def _write_raster(
+    path: Path,
+    array: np.ndarray,
+    *,
+    crs: Any,
+    transform: Any,
+    dtype: str,
+    nodata: float | None,
+    descriptions: Sequence[str | None],
+    dataset_tags: Mapping[str, str],
+    band_tags: Mapping[int, Mapping[str, str]],
+    scales: Sequence[float] | None = None,
+    offsets: Sequence[float] | None = None,
+) -> None:
+    """Пишет GeoTIFF атомарно (временный файл + ``os.replace``)."""
+    count, height, width = array.shape
+    profile = {
+        "driver": "GTiff",
+        "width": int(width),
+        "height": int(height),
+        "count": int(count),
+        "dtype": dtype,
+        "crs": crs,
+        "transform": transform,
+        "nodata": nodata,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_name(path.name + ".tmp")
+    try:
+        with rasterio.open(temp_path, "w", **profile) as dst:
+            dst.write(array)
+            for index, description in enumerate(descriptions, start=1):
+                if description:
+                    dst.set_band_description(index, description)
+            if scales is not None:
+                dst.scales = tuple(float(value) for value in scales)
+            if offsets is not None:
+                dst.offsets = tuple(float(value) for value in offsets)
+            dst.update_tags(**dict(dataset_tags))
+            for index, tags in band_tags.items():
+                dst.update_tags(int(index), **dict(tags))
+        os.replace(temp_path, path)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
+def _request_hash(
+    source_id: str,
+    tile_key: str,
+    role: str,
+    bbox: BBox,
+    extra: Mapping[str, Any],
+) -> str:
+    """Детерминированный хеш запроса фрагмента (source/tile/role/bbox/годы)."""
+    payload = {
+        "source_id": source_id,
+        "tile_key": tile_key,
+        "role": role,
+        "bbox": [round(float(value), 9) for value in bbox],
+        **{key: extra[key] for key in sorted(extra)},
+    }
+    canonical = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _record(
+    session: Any,
+    *,
+    source_id: str,
+    product: str,
+    role: str,
+    url: str,
+    tile_key: str,
+    bbox: BBox,
+    crs: str,
+    resolution_m: float,
+    path: Path,
+    license_accepted: bool,
+    request_hash: str,
+) -> None:
+    """Пишет провенанс фрагмента, если передана сессия."""
+    if session is None:
+        return
+    sha256, size_bytes = _sha256_file(path)
+    repository.upsert_data_fragment(
+        {
+            "source_id": source_id,
+            "product": product,
+            "role": role,
+            "url": url,
+            "tile_key": tile_key,
+            "bbox_west": bbox[0],
+            "bbox_south": bbox[1],
+            "bbox_east": bbox[2],
+            "bbox_north": bbox[3],
+            "crs": crs,
+            "resolution_m": resolution_m,
+            "sha256": sha256,
+            "size_bytes": size_bytes,
+            "local_path": str(path),
+            "status": "ok",
+            "license_accepted": license_accepted,
+            "request_hash": request_hash,
+        },
+        session=session,
+    )
+
+
+def _check_grid(
+    a: rasterio.DatasetReader, b: rasterio.DatasetReader, *, url: str
+) -> None:
+    """Сверяет сетку двух удалённых слоёв (CRS/transform/shape)."""
+    same = (
+        a.crs == b.crs
+        and a.shape == b.shape
+        and np.allclose(tuple(a.transform)[:6], tuple(b.transform)[:6], atol=1e-9)
+    )
+    if not same:
+        raise download.DownloadError(
+            f"сетки слоёв не совпадают, нельзя объединить в стек: {url}"
+        )
+
+
+# ------------------------------- CCI -------------------------------
+
+
+def materialize_cci(
+    data_dir: str | os.PathLike[str] | None,
+    aoi_key: str,
+    polygon_or_bbox: GeometryInput,
+    years: Sequence[int],
+    *,
+    session: Any = None,
+    tile_key: str = "N60E030",
+) -> list[Path]:
+    """Материализует двухканальные клипы CCI за указанные годы.
+
+    Возвращает пути в порядке ``years``. Уже существующие валидные файлы
+    переиспользуются (сеть не вызывается). При ``CCI_LICENSE_ACCEPTED=0``
+    или ``DOWNLOAD_ENABLED=0`` — соответствующее доменное исключение.
+    """
+    if not years:
+        raise ValueError("пустой список лет CCI")
+    base = _resolve_base(data_dir)
+    target_dir = _aoi_dir(base, aoi_key)
+    bbox = _as_bbox(polygon_or_bbox)
+
+    paths: list[Path] = []
+    used_roles = ("AGB", "AGB_SD")
+    for year in years:
+        year = int(year)
+        path = target_dir / f"CCI_Biomass_{year}.tif"
+        hrefs = download.build_hrefs(
+            download.CCI_SOURCE_ID, "AGB", tile_key, years=[year]
+        )
+        href_agb = hrefs[0]
+        href_sd = download.build_hrefs(
+            download.CCI_SOURCE_ID, "AGB_SD", tile_key, years=[year]
+        )[0]
+
+        if _valid_existing(path):
+            for role, url in zip(used_roles, (href_agb, href_sd)):
+                _record(
+                    session,
+                    source_id=download.CCI_SOURCE_ID,
+                    product=CCI_PRODUCT,
+                    role=role,
+                    url=url,
+                    tile_key=tile_key,
+                    bbox=bbox,
+                    crs="EPSG:4326",
+                    resolution_m=CCI_RESOLUTION_M,
+                    path=path,
+                    license_accepted=settings.cci_license_accepted(),
+                    request_hash=_request_hash(
+                        download.CCI_SOURCE_ID, tile_key, role, bbox,
+                        {"years": [year], "version": CCI_VERSION},
+                    ),
+                )
+            paths.append(path)
+            continue
+
+        if not settings.cci_license_accepted():
+            raise download.LicenseNotAccepted(
+                "лицензия CCI не принята (CCI_LICENSE_ACCEPTED=0)"
+            )
+        download.ensure_network_enabled()
+
+        # Таймауты GDAL должны действовать и на чтение окна, не только на open.
+        with rasterio.Env(**download.gdal_timeout_env()):
+            with download.open_remote(href_agb) as agb_src:
+                window = _window_for_bbox(agb_src, bbox)
+                if window is None:
+                    raise download.DownloadError(
+                        f"bbox не пересекается с тайлом CCI за {year}: {href_agb}"
+                    )
+                agb = agb_src.read(1, window=window)
+                transform = agb_src.window_transform(window)
+                crs = agb_src.crs
+                dtype = agb_src.dtypes[0]
+                with download.open_remote(href_sd) as sd_src:
+                    _check_grid(agb_src, sd_src, url=href_sd)
+                    sd = sd_src.read(1, window=window)
+
+        array = np.stack([agb, sd])
+        _write_raster(
+            path,
+            array,
+            crs=crs,
+            transform=transform,
+            dtype=dtype,
+            nodata=None,
+            descriptions=("AGB", "AGB_SD"),
+            dataset_tags={
+                "aoi_id": aoi_key,
+                "processing": (
+                    "native-grid rectangular crop; two original variables stacked; "
+                    "no resampling"
+                ),
+                "product": "ESA CCI Biomass",
+                "product_version": "7.0",
+                "source_doi": "10.5285/6429d1aafe1e43b9b414e4a5a7f8b903",
+                "temporal_meaning": "annual average estimate, not exact acquisition date",
+                "year": str(year),
+                "AREA_OR_POINT": "Area",
+            },
+            band_tags={
+                1: {
+                    "units": "Mg dry matter ha-1",
+                    "scale_factor": "1",
+                    "add_offset": "0",
+                    "source_url": href_agb,
+                },
+                2: {
+                    "units": "Mg dry matter ha-1",
+                    "scale_factor": "1",
+                    "add_offset": "0",
+                    "source_url": href_sd,
+                },
+            },
+            scales=(1.0, 1.0),
+            offsets=(0.0, 0.0),
+        )
+
+        for role, url in zip(used_roles, (href_agb, href_sd)):
+            _record(
+                session,
+                source_id=download.CCI_SOURCE_ID,
+                product=CCI_PRODUCT,
+                role=role,
+                url=url,
+                tile_key=tile_key,
+                bbox=bbox,
+                crs="EPSG:4326",
+                resolution_m=CCI_RESOLUTION_M,
+                path=path,
+                license_accepted=settings.cci_license_accepted(),
+                request_hash=_request_hash(
+                    download.CCI_SOURCE_ID, tile_key, role, bbox,
+                    {"years": [year], "version": CCI_VERSION},
+                ),
+            )
+        paths.append(path)
+    return paths
+
+
+# ------------------------------- GFC -------------------------------
+
+
+def materialize_gfc(
+    data_dir: str | os.PathLike[str] | None,
+    aoi_key: str,
+    polygon_or_bbox: GeometryInput,
+    *,
+    session: Any = None,
+    tile_key: str = "60N_030E",
+) -> Path:
+    """Материализует трёхканальный клип GFC ``treecover2000/lossyear/datamask``."""
+    base = _resolve_base(data_dir)
+    target_dir = _aoi_dir(base, aoi_key)
+    bbox = _as_bbox(polygon_or_bbox)
+    path = target_dir / GFC_FILENAME
+
+    if _valid_existing(path):
+        for role in GFC_BAND_ORDER:
+            url = download.build_hrefs(download.GFC_SOURCE_ID, role, tile_key)[0]
+            _record(
+                session,
+                source_id=download.GFC_SOURCE_ID,
+                product=GFC_PRODUCT,
+                role=role,
+                url=url,
+                tile_key=tile_key,
+                bbox=bbox,
+                crs="EPSG:4326",
+                resolution_m=GFC_RESOLUTION_M,
+                path=path,
+                license_accepted=True,
+                request_hash=_request_hash(
+                    download.GFC_SOURCE_ID, tile_key, role, bbox,
+                    {"version": GFC_VERSION},
+                ),
+            )
+        return path
+
+    download.ensure_network_enabled()
+
+    arrays: list[np.ndarray] = []
+    crs: Any = None
+    transform: Any = None
+    dtype: str | None = None
+    band_tags: dict[int, dict[str, str]] = {}
+    # Таймауты GDAL должны действовать и на чтение окон, не только на open.
+    with rasterio.Env(**download.gdal_timeout_env()):
+        with download.open_remote(
+            download.build_hrefs(download.GFC_SOURCE_ID, "treecover2000", tile_key)[0]
+        ) as first:
+            window = _window_for_bbox(first, bbox)
+            if window is None:
+                raise download.DownloadError(
+                    f"bbox не пересекается с тайлом GFC {tile_key}"
+                )
+            crs = first.crs
+            transform = first.window_transform(window)
+            dtype = first.dtypes[0]
+
+        for index, role in enumerate(GFC_BAND_ORDER, start=1):
+            url = download.build_hrefs(download.GFC_SOURCE_ID, role, tile_key)[0]
+            with download.open_remote(url) as src:
+                local_window = _window_for_bbox(src, bbox)
+                if local_window is None or local_window != window:
+                    raise download.DownloadError(
+                        f"сетки слоёв GFC не совпадают для роли {role}: {url}"
+                    )
+                arrays.append(src.read(1, window=window))
+                band_tags[index] = {"source_url": url}
+
+    array = np.stack(arrays)
+    _write_raster(
+        path,
+        array,
+        crs=crs,
+        transform=transform,
+        dtype=dtype or "uint8",
+        nodata=None,
+        descriptions=GFC_BAND_ORDER,
+        dataset_tags={
+            "aoi_id": aoi_key,
+            "processing": "native-grid crop and lossless three-band stack; all loss years retained",
+            "product": "Hansen GFC",
+            "version": "2025-v1.13",
+            "AREA_OR_POINT": "Area",
+        },
+        band_tags=band_tags,
+        scales=(1.0, 1.0, 1.0),
+        offsets=(0.0, 0.0, 0.0),
+    )
+
+    for role in GFC_BAND_ORDER:
+        url = download.build_hrefs(download.GFC_SOURCE_ID, role, tile_key)[0]
+        _record(
+            session,
+            source_id=download.GFC_SOURCE_ID,
+            product=GFC_PRODUCT,
+            role=role,
+            url=url,
+            tile_key=tile_key,
+            bbox=bbox,
+            crs="EPSG:4326",
+            resolution_m=GFC_RESOLUTION_M,
+            path=path,
+            license_accepted=True,
+            request_hash=_request_hash(
+                download.GFC_SOURCE_ID, tile_key, role, bbox,
+                {"version": GFC_VERSION},
+            ),
+        )
+    return path
+
+
+# ------------------------------- MODIS -------------------------------
+
+
+def _iso_date(value: Any, *, end: bool) -> str:
+    """Нормализует дату/год к ``YYYY-MM-DD`` для STAC ``datetime``."""
+    if isinstance(value, bool):
+        raise ValueError(f"недопустимая дата MODIS: {value!r}")
+    if isinstance(value, int):
+        return f"{value}-12-31" if end else f"{value}-01-01"
+    if hasattr(value, "isoformat"):
+        return value.isoformat()[:10]
+    text = str(value).strip().replace("/", "-")
+    if len(text) == 4 and text.isdigit():
+        return f"{text}-12-31" if end else f"{text}-01-01"
+    return text[:10]
+
+
+def existing_modis_paths(
+    data_dir: str | os.PathLike[str] | None, aoi_key: str
+) -> list[Path]:
+    """Валидные уже материализованные MODIS-файлы (без обращения к сети).
+
+    Нужны для cache-first режима: при ``DOWNLOAD_ENABLED=0`` файлы прошлого
+    расчёта переиспользуются, а флаг запрещает только реальную загрузку.
+    Возвращает пустой список, если нет хотя бы ``Burn_Date``.
+    """
+    modis_dir = _aoi_dir(_resolve_base(data_dir), aoi_key) / MODIS_DIRNAME
+    if not modis_dir.is_dir():
+        return []
+    paths = [
+        path for path in sorted(modis_dir.glob("*.tif")) if _valid_existing(path)
+    ]
+    if not any(path.stem.endswith("_Burn_Date") for path in paths):
+        return []
+    return paths
+
+
+def _record_existing_modis(
+    paths: Sequence[Path],
+    *,
+    aoi_key: str,
+    bbox: BBox,
+    tile_key: str,
+    session: Any,
+) -> None:
+    """Пишет провенанс переиспользованных MODIS-файлов (best-effort)."""
+    for path in paths:
+        role = next(
+            (
+                asset
+                for asset in download.MODIS_ASSETS
+                if path.stem.endswith("_" + asset)
+            ),
+            None,
+        )
+        if role is None:
+            continue
+        item_id = path.stem[: -(len(role) + 1)]
+        try:
+            url = download.build_hrefs(
+                download.MODIS_SOURCE_ID, role, tile_key, dates=[item_id]
+            )[0]
+        except (KeyError, TypeError, ValueError):
+            url = ""
+        try:
+            with rasterio.open(path) as src:
+                crs_label = _crs_label(CRS.from_user_input(src.crs))
+        except rasterio.errors.RasterioIOError:
+            crs_label = "MODIS sinusoidal"
+        _record(
+            session,
+            source_id=download.MODIS_SOURCE_ID,
+            product=MODIS_PRODUCT,
+            role=role,
+            url=url,
+            tile_key=tile_key,
+            bbox=bbox,
+            crs=crs_label,
+            resolution_m=MODIS_RESOLUTION_M,
+            path=path,
+            license_accepted=True,
+            request_hash=_request_hash(
+                download.MODIS_SOURCE_ID, tile_key, role, bbox,
+                {"dates": [item_id], "version": MODIS_VERSION},
+            ),
+        )
+
+
+def materialize_modis(
+    data_dir: str | os.PathLike[str] | None,
+    aoi_key: str,
+    polygon_or_bbox: GeometryInput,
+    date_start: Any,
+    date_end: Any,
+    *,
+    session: Any = None,
+    tile_key: str = "h20v03",
+) -> list[Path]:
+    """Материализует окна MODIS (Burn_Date/Uncertainty/QA) в нативном гриде.
+
+    Айтемы ищутся в PC STAC по bbox и диапазону дат; href-ы подписываются
+    через :func:`app.core.download.sign_modis`. Слои сохраняются в
+    ``{aoi_key}/MODIS/{item_id}_{asset}.tif`` с общей сеткой, поэтому
+    проверка сеток в :func:`app.core.changes.modis_burn` проходит.
+    """
+    base = _resolve_base(data_dir)
+    target_dir = _aoi_dir(base, aoi_key)
+    bbox = _as_bbox(polygon_or_bbox)
+    start = _iso_date(date_start, end=False)
+    end = _iso_date(date_end, end=True)
+    if end < start:
+        raise ValueError("date_end не может быть раньше date_start")
+
+    # Cache-first: уже материализованные файлы переиспользуются без сети,
+    # ``DOWNLOAD_ENABLED`` запрещает только реальную загрузку.
+    existing = existing_modis_paths(base, aoi_key)
+    if existing and not settings.download_enabled():
+        _record_existing_modis(
+            existing, aoi_key=aoi_key, bbox=bbox, tile_key=tile_key, session=session
+        )
+        return existing
+
+    download.ensure_network_enabled()
+
+    items = download.search_modis_items(bbox, start, end)
+    modis_dir = target_dir / MODIS_DIRNAME
+    written: list[Path] = []
+
+    for item in items:
+        item_id = str(item["id"])
+        assets = item.get("assets", {})
+        base_hrefs = {
+            asset: str((assets.get(asset) or {}).get("href", ""))
+            for asset in download.MODIS_ASSETS
+        }
+        if not base_hrefs["Burn_Date"]:
+            continue
+
+        # Окно определяется по Burn_Date; прочие слои должны лечь на ту же сетку.
+        signed = download.sign_modis(base_hrefs["Burn_Date"])
+        # Таймауты GDAL действуют и на чтение окна, не только на open.
+        with rasterio.Env(**download.gdal_timeout_env()):
+            with download.open_remote(signed) as src:
+                window = _window_for_bbox(src, bbox)
+                if window is None:
+                    continue
+                reference = {
+                    "crs": src.crs,
+                    "shape": (int(window.height), int(window.width)),
+                    "transform": src.window_transform(window),
+                }
+
+        item_paths: list[Path] = []
+        for asset in download.MODIS_ASSETS:
+            href = base_hrefs[asset]
+            if not href:
+                continue
+            signed = download.sign_modis(href)
+            with rasterio.Env(**download.gdal_timeout_env()):
+                with download.open_remote(signed) as src:
+                    local_window = _window_for_bbox(src, bbox)
+                    if local_window is None:
+                        raise download.DownloadError(
+                            f"слой MODIS {asset} не пересекается с bbox: {href}"
+                        )
+                    array = src.read(window=local_window)
+                    transform = src.window_transform(local_window)
+                    crs = src.crs
+                    dtype = src.dtypes[0]
+                    shape = (int(local_window.height), int(local_window.width))
+                    if crs != reference["crs"] or shape != reference["shape"]:
+                        raise download.DownloadError(
+                            f"сетка MODIS {asset} не совпадает с Burn_Date: {href}"
+                        )
+                    if not np.allclose(
+                        tuple(transform)[:6],
+                        tuple(reference["transform"])[:6],
+                        atol=1e-6,
+                    ):
+                        raise download.DownloadError(
+                            f"transform MODIS {asset} не совпадает с Burn_Date: {href}"
+                        )
+
+            path = modis_dir / f"{item_id}_{asset}.tif"
+            reused = _valid_existing(path)
+            if not reused:
+                _write_raster(
+                    path,
+                    array,
+                    crs=crs,
+                    transform=transform,
+                    dtype=dtype,
+                    nodata=_MODIS_NODATA.get(asset),
+                    descriptions=(None,),
+                    dataset_tags={
+                        "aoi_id": aoi_key,
+                        "item_id": item_id,
+                        "processing": "native sinusoidal grid crop; no resampling",
+                        "source_asset": asset,
+                        "source_url": href,
+                        "AREA_OR_POINT": "Area",
+                    },
+                    band_tags={},
+                )
+
+            _record(
+                session,
+                source_id=download.MODIS_SOURCE_ID,
+                product=MODIS_PRODUCT,
+                role=asset,
+                url=href,
+                tile_key=tile_key,
+                bbox=bbox,
+                crs=_crs_label(CRS.from_user_input(crs)),
+                resolution_m=MODIS_RESOLUTION_M,
+                path=path,
+                license_accepted=True,
+                request_hash=_request_hash(
+                    download.MODIS_SOURCE_ID, tile_key, asset, bbox,
+                    {"dates": [item_id], "version": MODIS_VERSION},
+                ),
+            )
+            item_paths.append(path)
+        written.extend(item_paths)
+
+    return written
+
+
+__all__ = [
+    "CCI_VERSION",
+    "GFC_FILENAME",
+    "GFC_VERSION",
+    "MODIS_VERSION",
+    "existing_modis_paths",
+    "materialize_cci",
+    "materialize_gfc",
+    "materialize_modis",
+]

@@ -31,6 +31,7 @@ from typing import Any, Mapping, Sequence
 from uuid import UUID, uuid4
 
 import rasterio
+import shapely
 from shapely.geometry.base import BaseGeometry
 from sqlalchemy.orm import Session
 
@@ -53,7 +54,12 @@ from app.api.schemas.report import (
     YearlySeries,
 )
 from app.api.schemas.request import CalculateRequest
-from app.core.baseline import BaselineError, load_baseline_table
+from app.core import settings
+from app.core.baseline import (
+    BaselineError,
+    BaselineTable,
+    load_baseline_table,
+)
 from app.core.catalog import load_catalog, sha256_file
 from app.core.changes import changes_features
 from app.core.geometry import load_polygon, polygon_area_ha, split_by_aoi
@@ -79,6 +85,7 @@ from app.core.stock import (
 )
 from app.core.uncertainty import uncertainty_range
 from app.db import repository
+from app.service import remote_part
 from scripts.carbon_units import (
     Params,
     Part,
@@ -128,6 +135,9 @@ class _PartData:
     aoi_id: str
     geometry: BaseGeometry
     area_ha: float
+    # Каталог растров части: известные AOI читают общий ``data_dir``,
+    # синтетический остаток — свой каталог материализованных окон.
+    data_dir: Path | None = None
     series: dict[int, YearlyStock] = field(default_factory=dict)
     e_base: float | None = None
     e_proj: float | None = None
@@ -533,7 +543,10 @@ def _change_features(
             continue
         try:
             raw = _cached_changes(
-                part.aoi_id, part.geometry.wkb_hex, str(data_dir), float(cf)
+                part.aoi_id,
+                part.geometry.wkb_hex,
+                str(part.data_dir or data_dir),
+                float(cf),
             )
         except Exception as exc:  # изменения вспомогательные: расчёт не рушим
             logger.warning(
@@ -618,6 +631,31 @@ def _projected_emissions(
     return -(end_total - start_total) * params.c_to_co2
 
 
+def _baseline_period_reason(
+    table: Any,
+    aoi_id: str,
+    year_start: int,
+    year_end: int,
+    fallback: str,
+) -> str:
+    """Понятная причина, если период запроса вне покрытия baseline-таблицы.
+
+    Таблица может быть непустой, но не содержать запрошенные годы (например,
+    горизонт методики закончился раньше). Тогда общее «базовая линия
+    недоступна» скрывает реальную причину — показываем покрытие таблицы.
+    """
+    try:
+        lo, hi = table.coverage(aoi_id, "AGB")
+    except (AttributeError, BaselineError, KeyError, TypeError, ValueError):
+        return fallback
+    if year_start < lo or year_end > hi:
+        return (
+            f"период {year_start}–{year_end} вне покрытия базовой линии "
+            f"методики ({lo}–{hi}); единицы не рассчитываются"
+        )
+    return fallback
+
+
 def _collect_part(
     aoi_id: str,
     geometry: BaseGeometry,
@@ -628,7 +666,9 @@ def _collect_part(
     data_dir: Path,
 ) -> _PartData:
     """Собирает наблюдаемые данные и ``E_base``/``E_proj`` одной части."""
-    part = _PartData(aoi_id=aoi_id, geometry=geometry, area_ha=area_ha)
+    part = _PartData(
+        aoi_id=aoi_id, geometry=geometry, area_ha=area_ha, data_dir=data_dir
+    )
 
     try:
         part.series = _observed_series(aoi_id, geometry, data_dir, params.cf_agb)
@@ -647,8 +687,11 @@ def _collect_part(
             params,
         )
     except BaselineError as exc:
+        reason = _baseline_period_reason(
+            table, aoi_id, request.year_start, request.year_end, str(exc)
+        )
         logger.warning("%s: базовая линия недоступна: %s", aoi_id, exc)
-        part.errors.append(f"{aoi_id}: {exc}")
+        part.errors.append(f"{aoi_id}: {reason}")
 
     if part.has_observations:
         part.e_proj = _projected_emissions(
@@ -813,7 +856,7 @@ def _build_uncertainty(
                 year_start,
                 year_end,
                 part.geometry.wkb_hex,
-                str(data_dir),
+                str(part.data_dir or data_dir),
                 float(params.cf_agb),
                 float(params.c_to_co2),
             )
@@ -874,13 +917,21 @@ def _price_or_none(value: Any) -> float | None:
 # Абсолютные пути в текстах исключений: в отчёт попадает только имя файла.
 _WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s;,'\"()]+")
 _POSIX_PATH_RE = re.compile(r"(?<![:/\w])/(?:[^\s;,'\"()]+/)+[^\s;,'\"()]+")
+# Подпись/SAS в query удалённого URL не должна попадать в отчёт.
+_URL_QUERY_RE = re.compile(r"(?P<base>https?://[^\s\"'<>?]+)\?[^\s\"'<>]*")
+
+
+def _mask_query(text: str) -> str:
+    """Маскирует query у http(s)-URL: ``?...`` → ``?…`` (без SAS/подписи)."""
+    return _URL_QUERY_RE.sub(r"\g<base>?…", text)
 
 
 def _short_reason(text: str) -> str:
-    """Убирает абсолютные пути из причины, оставляя имя файла.
+    """Убирает абсолютные пути и подписанные query из причины статуса.
 
-    Полный текст исключения пишется в лог; в отчёте путь раскрывать незачем
-    и небезопасно, поэтому от него остаётся только ``basename``.
+    Полный текст исключения пишется в лог; в отчёте путь и SAS-параметры
+    раскрывать незачем и небезопасно, поэтому от пути остаётся только
+    ``basename``, а query URL маскируется.
     """
     def _basename(match: re.Match[str]) -> str:
         value = match.group(0).rstrip(".,:;")
@@ -891,7 +942,179 @@ def _short_reason(text: str) -> str:
         return name or value
 
     shortened = _WINDOWS_PATH_RE.sub(_basename, text)
-    return _POSIX_PATH_RE.sub(_basename, shortened)
+    shortened = _POSIX_PATH_RE.sub(_basename, shortened)
+    return _mask_query(shortened)
+
+
+# --------------------------------------------------------------------------
+# Синтетические части вне AOI (сетевой конвейер E2b-2)
+# --------------------------------------------------------------------------
+
+# Крошечные осколки разности «запрос минус AOI» не запускают конвейер.
+MIN_REMOTE_AREA_HA = remote_part.MIN_REMOTE_AREA_HA
+
+
+def _dedupe(values: Sequence[str]) -> list[str]:
+    """Стабильная дедупликация строк с сохранением порядка."""
+    return list(dict.fromkeys(value for value in values if value))
+
+
+def _merge_sources(
+    primary: Sequence[SourceInfo], extra: Sequence[SourceInfo]
+) -> list[SourceInfo]:
+    """Объединяет провенанс и убирает дубли по (name, version, sha256, date)."""
+    result: list[SourceInfo] = []
+    seen: set[tuple[str, str, str, date]] = set()
+    for source in list(primary) + list(extra):
+        key = (source.name, source.version, source.sha256.lower(), source.date)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(source)
+    return result
+
+
+def _polygonal_parts(geometry: BaseGeometry) -> list[BaseGeometry]:
+    """Полигональные компоненты геометрии (для ``Polygon``/``MultiPolygon``)."""
+    if geometry is None or geometry.is_empty:
+        return []
+    if geometry.geom_type == "Polygon":
+        return [geometry]
+    if geometry.geom_type == "MultiPolygon":
+        return [part for part in geometry.geoms if not part.is_empty]
+    parts: list[BaseGeometry] = []
+    for part in shapely.get_parts(geometry):
+        if part.is_empty:
+            continue
+        if part.geom_type == "Polygon":
+            parts.append(part)
+        elif part.geom_type == "MultiPolygon":
+            parts.extend(item for item in part.geoms if not item.is_empty)
+    return parts
+
+
+def _leftover_geometries(
+    query: BaseGeometry, aoi_geometries: Mapping[str, BaseGeometry]
+) -> list[BaseGeometry]:
+    """Части запроса вне объединения AOI с ненулевой площадью.
+
+    Крошечные осколки отбрасываются: они не стоят сетевых вызовов и легко
+    возникают из-за погрешности пересечения полигонов.
+    """
+    if aoi_geometries:
+        union = shapely.union_all(list(aoi_geometries.values()))
+        leftover = shapely.difference(query, union)
+    else:
+        leftover = query
+
+    result: list[BaseGeometry] = []
+    for part in _polygonal_parts(leftover):
+        try:
+            area = float(polygon_area_ha(part))
+        except Exception:  # некорректный осколок — не повод ронять запрос
+            continue
+        if area < MIN_REMOTE_AREA_HA:
+            continue
+        result.append(part)
+    return result
+
+
+def _merge_baseline_tables(
+    primary: BaselineTable | None,
+    extras: Sequence[BaselineTable | None],
+) -> BaselineTable | None:
+    """Копия таблицы primary плюс строки синтетических частей.
+
+    Общая таблица ``ReferenceData`` не мутируется: строки переносятся в
+    новую ``BaselineTable`` (объекты ``Row`` не изменяются).
+    """
+    if primary is None:
+        return None
+    merged = BaselineTable(primary.hist_start, primary.hist_end)
+    for aoi_id, pool in primary.keys():
+        for row in primary.rows(aoi_id, pool):
+            merged.add(aoi_id, pool, row)
+    for extra in extras:
+        if extra is None:
+            continue
+        for aoi_id, pool in extra.keys():
+            for row in extra.rows(aoi_id, pool):
+                merged.add(aoi_id, pool, row)
+    return merged
+
+
+def _prepare_remote_parts(
+    query: BaseGeometry,
+    aoi_geometries: Mapping[str, BaseGeometry],
+    request: CalculateRequest,
+    params: Any,
+    *,
+    session: Session | None,
+) -> tuple[list[remote_part.RemotePart], list[str], list[str]]:
+    """Готовит синтетические части «остатка» запроса вне AOI.
+
+    Возвращает ``(части, предупреждения, причины)``. Ошибка конвейера не
+    поднимается наружу: она становится предупреждением и причиной, а расчёт
+    продолжается по локально доступным AOI (fallback).
+    """
+    parts: list[remote_part.RemotePart] = []
+    warnings: list[str] = []
+    reasons: list[str] = []
+    seen_keys: set[str] = set()
+
+    try:
+        leftovers = _leftover_geometries(query, aoi_geometries)
+    except Exception as exc:  # разность геометрий не должна давать 500
+        logger.warning("не удалось выделить остаток вне AOI: %s", exc)
+        reason = f"не удалось выделить территорию вне AOI: {_short_reason(str(exc))}"
+        return [], [reason], [reason]
+
+    # Защита синхронного POST: общий лимит числа частей остатка.
+    max_parts = settings.remote_max_parts()
+    if len(leftovers) > max_parts:
+        reason = (
+            "остаток вне AOI разбит на "
+            f"{len(leftovers)} частей, превышен лимит "
+            f"REMOTE_MAX_PARTS={max_parts}; расчёт разбит на части не выполняется"
+        )
+        logger.warning("%s", reason)
+        return [], [reason], [reason]
+
+    for geometry in leftovers:
+        try:
+            part = remote_part.prepare_remote_part(
+                geometry, request, params, session=session
+            )
+        except remote_part.RemotePartUncovered as exc:
+            # Остаток был, но покрытия источников для него нет: не теряем
+            # его молча — стабильное предупреждение + причина статуса.
+            logger.warning("%s", exc.reason)
+            warnings.append(exc.reason)
+            warnings.extend(_dedupe(exc.warnings))
+            reasons.append(exc.reason)
+            continue
+        except remote_part.RemotePartError as exc:
+            reason = f"расчёт по территории вне AOI недоступен: {exc.reason}"
+            logger.warning("%s", reason)
+            warnings.append(reason)
+            reasons.append(reason)
+            continue
+        except Exception as exc:  # непредвиденный сбой конвейера — fallback
+            logger.warning("сетевой конвейер вне AOI упал: %s", exc)
+            reason = (
+                "расчёт по территории вне AOI недоступен: "
+                f"{_short_reason(str(exc))}"
+            )
+            warnings.append(reason)
+            reasons.append(reason)
+            continue
+        if part is None or part.key in seen_keys:
+            continue
+        seen_keys.add(part.key)
+        parts.append(part)
+        warnings.extend(part.warnings)
+
+    return parts, _dedupe(warnings), _dedupe(reasons)
 
 
 def _units_metrics(
@@ -990,6 +1213,7 @@ def _failed_report(
     methodology: Any,
     computed_at: datetime,
     sources: list[SourceInfo],
+    extra_warnings: Sequence[str] | None = None,
 ) -> Report:
     """Валидный по контракту отчёт со статусом ``failed``.
 
@@ -1032,7 +1256,7 @@ def _failed_report(
         params=_params_info(methodology, params),
         schema_version=SCHEMA_VERSION,
         # Предупреждение по площади не зависит от статуса расчёта.
-        warnings=area_warnings(area_ha),
+        warnings=_dedupe([*area_warnings(area_ha), *(extra_warnings or [])]),
         methodology=_methodology_info(methodology),
     )
 
@@ -1079,17 +1303,25 @@ def calculate(
     catalog_path: str | Path | None = None,
     computed_at: datetime | None = None,
     calc_id: UUID | None = None,
+    session: Session | None = None,
 ) -> Report:
-    """Считает отчёт по валидированному запросу, не обращаясь к БД.
+    """Считает отчёт по валидированному запросу.
 
     Справочники приходят готовым :class:`ReferenceData`; без него они
-    читаются из CSV/GeoJSON (прежнее поведение CLI и тестов). Внутри функции
-    нет обращений к репозиторию/БД: загрузка из БД — забота вызывающего кода
-    (:func:`calculate_and_save`).
+    читаются из CSV/GeoJSON (прежнее поведение CLI и тестов).
 
-    Возвращает всегда валидный ``Report``: ошибки данных отражаются в
-    ``status``/``status_reason``, а не исключениями. Параметры ``*_path``
-    позволяют подменить файлы данных в тестах.
+    При ``aoi_ids`` в запросе расчёт идёт только по выбранным AOI и сеть не
+    используется. Без ``aoi_ids`` «остаток» запроса вне AOI обслуживается
+    сетевым конвейером (:mod:`app.service.remote_part`): CCI/GFC/MODIS
+    материализуются в ``REQUESTS_DIR``, базовая линия строится «на лету».
+    Необязательная ``session`` используется **только** для журнала
+    фрагментов (``data_fragment``) внутри материализации; без неё расчёт
+    остаётся полностью чистым и не открывает БД.
+
+    Возвращает всегда валидный ``Report``: ошибки данных и падения сетевого
+    конвейера отражаются в ``status``/``status_reason``/``warnings``, а не
+    исключениями. Параметры ``*_path`` позволяют подменить файлы данных в
+    тестах.
     """
     base = _resolve_data_dir(data_dir)
     when = computed_at or datetime.now(timezone.utc)
@@ -1188,7 +1420,46 @@ def calculate(
         [str(part["aoi_id"]) for part in raw_parts] or requested_aoi_ids
     )
 
-    if not raw_parts:
+    # Проверяем baseline ДО сетевого конвейера: без таблицы остаток всё равно
+    # не посчитать, а материализация окон и запись ``data_fragment`` не нужны.
+    if reference.baseline_table is None:
+        reason = reference.baseline_error or "данные базовой линии недоступны"
+        logger.warning("не удалось прочитать таблицу базовой линии: %s", reason)
+        raw_area = sum(float(part["area_ha"]) for part in raw_parts)
+        return _failed_report(
+            request,
+            reason=f"не удалось прочитать таблицу базовой линии: {reason}",
+            area_ha=raw_area if raw_area > 0 else query_area,
+            params=params,
+            methodology=methodology,
+            computed_at=when,
+            sources=sources,
+        )
+
+    # Синтетический остаток запроса вне AOI: только если ``aoi_ids`` не задан.
+    # Режим старых клиентов (``aoi_ids`` задан) не меняется — сеть не нужна.
+    remote_parts: list[remote_part.RemotePart] = []
+    remote_warnings: list[str] = []
+    remote_reasons: list[str] = []
+    if not requested_set:
+        remote_parts, remote_warnings, remote_reasons = _prepare_remote_parts(
+            query,
+            aoi_geometries,
+            request,
+            methodology if methodology is not None else params,
+            session=session,
+        )
+        if remote_parts:
+            sources = _merge_sources(
+                sources,
+                [
+                    source
+                    for part in remote_parts
+                    for source in part.sources
+                ],
+            )
+
+    if not raw_parts and not remote_parts:
         if reference.is_db:
             no_intersection = (
                 "полигон запроса не пересекается ни с одним AOI из "
@@ -1199,29 +1470,28 @@ def calculate(
                 "полигон запроса не пересекается ни с одним AOI из "
                 "areas.geojson; расчёт единиц невозможен"
             )
+        if remote_reasons:
+            # Остаток был, но сетевой конвейер недоступен/вне покрытия:
+            # честный failed с причиной вместо прежнего «нет пересечения».
+            reason = "; ".join([*remote_reasons, no_intersection, *missing_reasons])
+        else:
+            reason = "; ".join([no_intersection, *missing_reasons])
         return _failed_report(
             request,
-            reason="; ".join([no_intersection, *missing_reasons]),
+            reason=reason,
             area_ha=query_area,
             params=params,
             methodology=methodology,
             computed_at=when,
             sources=sources,
+            extra_warnings=remote_warnings,
         )
 
-    if reference.baseline_table is None:
-        reason = reference.baseline_error or "данные базовой линии недоступны"
-        logger.warning("не удалось прочитать таблицу базовой линии: %s", reason)
-        return _failed_report(
-            request,
-            reason=f"не удалось прочитать таблицу базовой линии: {reason}",
-            area_ha=sum(float(part["area_ha"]) for part in raw_parts),
-            params=params,
-            methodology=methodology,
-            computed_at=when,
-            sources=sources,
-        )
-    table = reference.baseline_table
+    # Строки синтетических частей добавляются в копию общей таблицы.
+    table = _merge_baseline_tables(
+        reference.baseline_table,
+        [part.baseline_table for part in remote_parts],
+    )
 
     parts = [
         _collect_part(
@@ -1235,11 +1505,25 @@ def calculate(
         )
         for raw in raw_parts
     ]
+    parts.extend(
+        _collect_part(
+            part.key,
+            part.geometry,
+            part.area_ha,
+            request,
+            table,
+            params,
+            part.data_dir,
+        )
+        for part in remote_parts
+    )
 
     reasons: list[str] = []
     if params_fallback_reason:
         reasons.append(params_fallback_reason)
     reasons.extend(missing_reasons)
+    # Падения сетевого конвейера видны в отчёте и понижают «ok» до «partial».
+    reasons.extend(remote_reasons)
     for part in parts:
         reasons.extend(part.errors)
     forecast = request.year_end > CCI_LAST_YEAR
@@ -1267,8 +1551,17 @@ def calculate(
     stocks = _stocks_mapping(parts)
     stock_ok = stocks is not None
     missing = bool(missing_reasons)
+    remote_incomplete = bool(remote_reasons)
 
-    if base_ok and proj_ok and stock_ok and not forecast and period_ok and not missing:
+    if (
+        base_ok
+        and proj_ok
+        and stock_ok
+        and not forecast
+        and period_ok
+        and not missing
+        and not remote_incomplete
+    ):
         status = ReportStatus.OK
         status_reason = None
     elif not base_ok and not proj_ok:
@@ -1281,7 +1574,7 @@ def calculate(
         status_reason = "; ".join(dict.fromkeys(reasons)) or (
             "базовая линия недоступна для запрошенного периода"
         )
-    elif not proj_ok or not stock_ok or missing:
+    elif not proj_ok or not stock_ok or missing or remote_incomplete:
         status = ReportStatus.PARTIAL
         status_reason = "; ".join(dict.fromkeys(reasons)) or (
             "нет наблюдаемых данных CCI для части участков"
@@ -1419,7 +1712,9 @@ def calculate(
         dates=_dates_info(methodology, when, request.year_end),
         params=_params_info(methodology, params),
         schema_version=SCHEMA_VERSION,
-        warnings=area_warnings(input_area),
+        # Предупреждения по площади и синтетическому остатку (обрезка по
+        # покрытию, недоступные вспомогательные слои) — без дублей.
+        warnings=_dedupe([*area_warnings(input_area), *remote_warnings]),
         methodology=_methodology_info(methodology),
     )
 
@@ -1474,6 +1769,10 @@ def calculate_and_save(
     функция только делает ``flush`` через репозиторий, коммит — на вызывающем.
     Если для входа уже есть запись (идемпотентность по хешу), возвращается
     сохранённый отчёт с тем же ``calc_id``.
+
+    Сессия передаётся и в :func:`calculate` — там она используется **только**
+    для журнала скачанных фрагментов (``data_fragment``) при расчёте
+    «остатка» вне AOI; без сессии расчёт остаётся без обращений к БД.
     """
     reference = options.pop("reference", None)
     when = options.get("computed_at") or datetime.now(timezone.utc)
@@ -1489,7 +1788,7 @@ def calculate_and_save(
                 request, reason=exc.reason, computed_at=when
             )
             return _save_report(report, session)
-    report = calculate(request, reference=reference, **options)
+    report = calculate(request, reference=reference, session=session, **options)
     return _save_report(report, session)
 
 

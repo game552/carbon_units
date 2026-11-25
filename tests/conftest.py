@@ -46,6 +46,10 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "requires_data: тест требует реальные данные app/data и пропускается без них",
     )
+    config.addinivalue_line(
+        "markers",
+        "requires_network: тест делает реальные сетевые вызовы; по умолчанию пропускается",
+    )
 
 
 def pytest_collection_modifyitems(

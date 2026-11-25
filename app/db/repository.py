@@ -16,7 +16,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -969,6 +969,186 @@ def upsert_reference_import(
     return _upsert(models.ReferenceImport, rows, ["relative_path"], {}, session)
 
 
+# ------------------------- провенанс фрагментов -------------------------
+
+# Уникальный ключ фрагмента: повторная запись обновляет строку.
+_FRAGMENT_KEY = ("source_id", "tile_key", "role", "request_hash")
+
+# Поля, которые можно записывать в ``data_fragment`` (без ``id``/``created_at``).
+_FRAGMENT_FIELDS = (
+    "source_id",
+    "product",
+    "role",
+    "url",
+    "tile_key",
+    "bbox_west",
+    "bbox_south",
+    "bbox_east",
+    "bbox_north",
+    "crs",
+    "resolution_m",
+    "sha256",
+    "size_bytes",
+    "local_path",
+    "status",
+    "license_accepted",
+    "request_hash",
+)
+
+_FRAGMENT_FLOAT_FIELDS = (
+    "bbox_west",
+    "bbox_south",
+    "bbox_east",
+    "bbox_north",
+    "resolution_m",
+)
+
+
+def _parse_license_accepted(value: Any) -> bool:
+    """Строгий разбор флага принятия лицензии.
+
+    Принимает ``bool``, числа ``0``/``1`` и строки ``"true"``/``"false"``/
+    ``"1"``/``"0"`` (без учёта регистра). Иначе — ``ValueError``: строки
+    ``"false"``/``"0"`` не должны молча трактоваться как ``True``.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"true", "1"}:
+            return True
+        if text in {"false", "0"}:
+            return False
+    raise ValueError(
+        f"недопустимое значение license_accepted: {value!r}; "
+        "ожидается bool или строка 'true'/'false'/'1'/'0'"
+    )
+
+
+def _normalize_fragment_row(value: Mapping[str, Any]) -> dict:
+    """Строка фрагмента: фильтр полей, проверка ключа и приведение типов."""
+    unknown = set(value) - set(_FRAGMENT_FIELDS)
+    if unknown:
+        raise ValueError(
+            "неизвестные поля фрагмента: " + ", ".join(sorted(unknown))
+        )
+    row = {field: value.get(field) for field in _FRAGMENT_FIELDS}
+    for key in _FRAGMENT_KEY:
+        if row[key] is None or str(row[key]).strip() == "":
+            raise ValueError(f"во фрагменте отсутствует обязательное поле {key}")
+        row[key] = str(row[key])
+
+    for field in _FRAGMENT_FLOAT_FIELDS:
+        if row[field] is not None:
+            row[field] = float(row[field])
+    if row["size_bytes"] is not None:
+        row["size_bytes"] = int(row["size_bytes"])
+    row["license_accepted"] = _parse_license_accepted(row["license_accepted"])
+    if not row["status"]:
+        row["status"] = "ok"
+    return row
+
+
+def _fragment_row_to_dict(row: models.DataFragment) -> dict:
+    """ORM-строка фрагмента -> словарь (все поля таблицы)."""
+    return {
+        "id": row.id,
+        "source_id": row.source_id,
+        "product": row.product,
+        "role": row.role,
+        "url": row.url,
+        "tile_key": row.tile_key,
+        "bbox_west": row.bbox_west,
+        "bbox_south": row.bbox_south,
+        "bbox_east": row.bbox_east,
+        "bbox_north": row.bbox_north,
+        "crs": row.crs,
+        "resolution_m": row.resolution_m,
+        "sha256": row.sha256,
+        "size_bytes": row.size_bytes,
+        "local_path": row.local_path,
+        "status": row.status,
+        "license_accepted": row.license_accepted,
+        "request_hash": row.request_hash,
+        "created_at": row.created_at,
+    }
+
+
+def upsert_data_fragment(
+    fragment: Mapping[str, Any], session: Session | None = None
+) -> dict:
+    """Идемпотентно пишет фрагмент и возвращает сохранённую строку.
+
+    Ключ идемпотентности — ``(source_id, tile_key, role, request_hash)``:
+    при повторе поля обновляются, ``id`` и ``created_at`` сохраняются.
+    """
+    row = _normalize_fragment_row(fragment)
+    with _session_scope(session) as (sess, owned):
+        stmt = sqlite_insert(models.DataFragment).values(**row)
+        update_cols = {
+            key: getattr(stmt.excluded, key)
+            for key in row
+            if key not in _FRAGMENT_KEY
+        }
+        stmt = stmt.on_conflict_do_update(
+            index_elements=list(_FRAGMENT_KEY), set_=update_cols
+        )
+        sess.execute(stmt)
+        # Внешняя сессия: flush, чтобы строка была видна до её commit.
+        if not owned:
+            sess.flush()
+    saved = get_data_fragment(
+        row["source_id"],
+        row["tile_key"],
+        row["role"],
+        row["request_hash"],
+        session=session,
+    )
+    if saved is None:
+        raise RuntimeError("фрагмент записан, но не читается по ключу")
+    return saved
+
+
+def get_data_fragment(
+    source_id: str,
+    tile_key: str,
+    role: str,
+    request_hash: str,
+    session: Session | None = None,
+) -> dict | None:
+    """Фрагмент по уникальному ключу (или ``None``)."""
+    with _session_scope(session, write=False) as (sess, _owned):
+        row = sess.scalar(
+            select(models.DataFragment).where(
+                models.DataFragment.source_id == source_id,
+                models.DataFragment.tile_key == tile_key,
+                models.DataFragment.role == role,
+                models.DataFragment.request_hash == request_hash,
+            )
+        )
+        return None if row is None else _fragment_row_to_dict(row)
+
+
+def list_data_fragments(
+    source_id: str | None = None,
+    tile_key: str | None = None,
+    role: str | None = None,
+    session: Session | None = None,
+) -> list[dict]:
+    """Список фрагментов (фильтры необязательны), порядок — по ``id``."""
+    stmt = select(models.DataFragment).order_by(models.DataFragment.id)
+    if source_id is not None:
+        stmt = stmt.where(models.DataFragment.source_id == source_id)
+    if tile_key is not None:
+        stmt = stmt.where(models.DataFragment.tile_key == tile_key)
+    if role is not None:
+        stmt = stmt.where(models.DataFragment.role == role)
+    with _session_scope(session, write=False) as (sess, _owned):
+        return [_fragment_row_to_dict(row) for row in sess.scalars(stmt).all()]
+
+
 # ----------------------- чтение справочников из файлов -----------------------
 
 def _read_csv_rows(path: Path) -> list[dict[str, str]]:
@@ -1421,7 +1601,10 @@ __all__ = [
     "ensure_reference_data",
     "find_by_input_hash",
     "get_calc",
+    "get_data_fragment",
     "is_reference_complete",
+    "list_calcs",
+    "list_data_fragments",
     "load_aois",
     "load_baseline",
     "load_catalog_records",
@@ -1431,6 +1614,7 @@ __all__ = [
     "upsert_aoi",
     "upsert_baseline",
     "upsert_catalog",
+    "upsert_data_fragment",
     "upsert_parameters",
     "upsert_reference_import",
     "upsert_sources",

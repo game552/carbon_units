@@ -19,7 +19,7 @@ from typing import AsyncIterator
 
 from fastapi import FastAPI
 
-from app.api.routes import analytics, calculate, health, history
+from app.api.routes import analytics, calculate, coverage, health, history
 from app.db import repository
 
 # Переменная окружения для отключения авто-сидинга справочников.
@@ -73,4 +73,5 @@ app.include_router(health.router)
 app.include_router(calculate.router)
 app.include_router(history.router)
 app.include_router(analytics.router)
+app.include_router(coverage.router)
 

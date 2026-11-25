@@ -1,0 +1,181 @@
+"""Тесты сетевого фундамента E2a без реальной сети.
+
+Проверяются шаблоны URL, подпись MODIS с кэшем/обновлением по ``msft:expiry``
+и запрет сетевых вызовов при ``DOWNLOAD_ENABLED=0``.
+"""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from app.core import download, settings
+
+
+@pytest.fixture(autouse=True)
+def _clean_sign_cache():
+    """Каждый тест видит пустой кэш подписей."""
+    download._reset_sign_cache()
+    yield
+    download._reset_sign_cache()
+
+
+def test_build_hrefs_cci():
+    """CCI: по URL на год, роль входит в имя файла."""
+    hrefs = download.build_hrefs("CCI_V7", "AGB", "N60E030", years=[2019, 2020])
+    assert hrefs == [
+        "https://dap.ceda.ac.uk/neodc/esacci/biomass/data/agb/maps/v7.0/"
+        "geotiff/2019/N60E030_ESACCI-BIOMASS-L4-AGB-MERGED-100m-2019-fv7.0.tif",
+        "https://dap.ceda.ac.uk/neodc/esacci/biomass/data/agb/maps/v7.0/"
+        "geotiff/2020/N60E030_ESACCI-BIOMASS-L4-AGB-MERGED-100m-2020-fv7.0.tif",
+    ]
+
+
+def test_build_hrefs_gfc():
+    """GFC: один URL на роль и тайл."""
+    href = download.build_hrefs("GFC_2025_V113", "lossyear", "60N_030E")[0]
+    assert href == (
+        "https://storage.googleapis.com/earthenginepartners-hansen/GFC-2025-v1.13/"
+        "Hansen_GFC-2025-v1.13_lossyear_60N_030E.tif"
+    )
+
+
+def test_build_hrefs_modis_from_item_id():
+    """MODIS: URL собирается из id айтема (дата, тайл, prodtime)."""
+    item_id = "MCD64A1.A2021213.h20v03.061.2021309115600"
+    href = download.build_hrefs(
+        "MODIS_MCD64A1_061", "Burn_Date", "h20v03", dates=[item_id]
+    )[0]
+    assert href == (
+        "https://modiseuwest.blob.core.windows.net/modis-061-cogs/"
+        "MCD64A1/20/03/2021213/"
+        "MCD64A1.A2021213.h20v03.061.2021309115600_Burn_Date.tif"
+    )
+
+
+def test_build_hrefs_rejects_unknown_source():
+    with pytest.raises(ValueError):
+        download.build_hrefs("NOPE", "AGB", "N60E030", years=[2019])
+
+
+class _FakeResponse:
+    """Минимальная заглушка httpx.Response для тестов подписи."""
+
+    def __init__(self, status_code: int, payload: dict | None = None) -> None:
+        self.status_code = status_code
+        self._payload = payload or {}
+
+    def json(self) -> dict:
+        return self._payload
+
+
+def test_sign_modis_caches_and_refreshes_on_expiry(monkeypatch):
+    """Подпись кэшируется; при истечении ``msft:expiry`` берётся новая."""
+    calls: list[str] = []
+
+    def fake_get(url, params, timeout, follow_redirects):
+        calls.append(params["href"])
+        # Срок подписи в будущем: кэш должен её переиспользовать.
+        signed = (
+            "https://blob.example/x.tif?sv=1&sig=abc&"
+            "msft:expiry=2099-01-01T00%3A00%3A00Z"
+        )
+        return _FakeResponse(200, {"href": signed})
+
+    monkeypatch.setattr(download.httpx, "get", fake_get)
+    unsigned = "https://blob.example/x.tif"
+
+    first = download.sign_modis(unsigned)
+    second = download.sign_modis(unsigned)
+    assert first == second
+    assert len(calls) == 1
+
+    # Искусственно состариваем кэш — подпись обновляется повторным запросом.
+    download._SIGN_CACHE[unsigned] = (first, time.time() - 10)
+    third = download.sign_modis(unsigned)
+    assert third == first
+    assert len(calls) == 2
+
+
+def test_sign_modis_maps_forbidden_to_license(monkeypatch):
+    """HTTP 403 при подписи -> ``LicenseNotAccepted``."""
+    monkeypatch.setattr(
+        download.httpx, "get", lambda *a, **k: _FakeResponse(403)
+    )
+    with pytest.raises(download.LicenseNotAccepted):
+        download.sign_modis("https://blob.example/x.tif")
+
+
+def test_gdal_timeout_env_from_settings(monkeypatch):
+    """Публичный helper отдаёт GDAL-опции из ``DOWNLOAD_TIMEOUT``."""
+    monkeypatch.setenv("DOWNLOAD_TIMEOUT", "7.5")
+    options = download.gdal_timeout_env()
+
+    assert options["GDAL_HTTP_TIMEOUT"] == "7.5"
+    assert options["GDAL_HTTP_CONNECTTIMEOUT"] == "7.5"
+    assert options["CPL_VSIL_CURL_USE_HEAD"] == "NO"
+
+
+def test_open_remote_applies_gdal_timeouts(monkeypatch):
+    """``open_remote`` ограничивает таймауты GDAL значениями из окружения."""
+    monkeypatch.setenv("DOWNLOAD_TIMEOUT", "12.5")
+    captured: dict[str, str] = {}
+
+    class _FakeEnv:
+        def __init__(self, **options):
+            captured.update(options)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(download.rasterio, "Env", _FakeEnv)
+    monkeypatch.setattr(download.rasterio, "open", lambda vsi: object())
+
+    download.open_remote("https://blob.example/x.tif")
+
+    assert captured["GDAL_HTTP_TIMEOUT"] == "12.5"
+    assert captured["GDAL_HTTP_CONNECTTIMEOUT"] == "12.5"
+    assert captured["CPL_VSIL_CURL_USE_HEAD"] == "NO"
+
+
+def test_network_disabled_raises_without_http(monkeypatch):
+    """При DOWNLOAD_ENABLED=0 сеть не вызывается, поднимается DownloadError."""
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "0")
+
+    def boom(*args, **kwargs):
+        raise AssertionError("сетевой вызов при отключённой сети")
+
+    monkeypatch.setattr(download.httpx, "get", boom)
+    monkeypatch.setattr(download.httpx, "post", boom)
+    monkeypatch.setattr(download.httpx, "head", boom)
+
+    with pytest.raises(download.DownloadError, match="сеть отключена"):
+        download.sign_modis("https://blob.example/x.tif")
+    with pytest.raises(download.DownloadError, match="сеть отключена"):
+        download.open_remote("https://blob.example/x.tif")
+    with pytest.raises(download.DownloadError, match="сеть отключена"):
+        download.head_check("https://blob.example/x.tif")
+    with pytest.raises(download.DownloadError, match="сеть отключена"):
+        download.search_modis_items((32.9, 56.6, 33.0, 56.7), "2021-01-01", "2021-12-31")
+
+
+def test_settings_defaults_and_flags(monkeypatch):
+    """Флаги читаются из env каждый раз; значения по умолчанию совпадают."""
+    monkeypatch.delenv("DOWNLOAD_ENABLED", raising=False)
+    monkeypatch.delenv("CCI_LICENSE_ACCEPTED", raising=False)
+    assert settings.download_enabled() is True
+    assert settings.cci_license_accepted() is True
+
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "0")
+    monkeypatch.setenv("CCI_LICENSE_ACCEPTED", "false")
+    assert settings.download_enabled() is False
+    assert settings.cci_license_accepted() is False
+
+    monkeypatch.setenv("DOWNLOAD_TIMEOUT", "12.5")
+    assert settings.download_timeout() == 12.5
+    monkeypatch.setenv("DOWNLOAD_TIMEOUT", "bad")
+    assert settings.download_timeout() == settings.DEFAULT_DOWNLOAD_TIMEOUT

@@ -134,27 +134,50 @@ docker compose exec api python scripts/load_reference_data.py --force --prune
 ошибка (нет файлов/БД). `--force` переимпортирует данные даже при свежем
 журнале, `--prune` удаляет строки, которых нет в CSV.
 
-### Миграция 0002 на существующем томе
+### Миграции 0002/0003 на существующем томе
 
 `0002_calc_normalization` переименовывает `calc_results` → `calc`,
 нормализует сохранённые отчёты в дочерние `calc_*`-таблицы и расширяет
-справочники. На существующем томе `var_data` она применяется автоматически
-при старте нового образа. Перед обновлением обязательно сделайте бэкап
-(см. раздел 6): миграция переписывает схему, а downgrade восстанавливает
-только схему 0001.
+справочники. `0003_data_fragments` добавляет таблицу `data_fragment` с
+уникальным ключом `(source_id, tile_key, role, request_hash)` — журнал
+провенанса скачанных фрагментов растров (source_id ссылается на `sources`).
+Обе миграции применяются автоматически при старте нового образа на
+существующем томе `var_data` (контейнер выполняет `alembic upgrade head`).
+Перед обновлением обязательно сделайте бэкап (см. раздел 6): миграции
+переписывают схему, а downgrade восстанавливает только схему предыдущей
+ревизии.
 
 Проверки после обновления:
 
 ```bash
-docker compose exec api alembic current          # ожидается 0002 (head)
+docker compose exec api alembic current          # ожидается 0003 (head)
 docker compose exec api python scripts/load_reference_data.py --check
 docker compose logs --tail=100 api               # миграция, сидинг, нет ошибок
-# число расчётов и дочерних строк (пример для sqlite3 внутри контейнера)
+# число расчётов, дочерних строк и фрагментов (пример для sqlite3 внутри контейнера)
 docker compose exec api python - <<'PY'
 import sqlite3
 c = sqlite3.connect("/app/var/app.db")
-for table in ("calc", "calc_stock", "calc_yearly", "calc_change", "calc_units"):
+tables = (
+    "calc",
+    "calc_stock",
+    "calc_yearly",
+    "calc_change",
+    "calc_units",
+    "data_fragment",
+)
+for table in tables:
     print(table, c.execute(f"select count(*) from {table}").fetchone()[0])
+PY
+```
+
+Таблица `data_fragment` создаётся пустой: строки появляются по мере
+материализации фрагментов (E1/E2). Проверить её схему можно так:
+
+```bash
+docker compose exec api python - <<'PY'
+import sqlite3
+c = sqlite3.connect("/app/var/app.db")
+print(c.execute("select sql from sqlite_master where name='data_fragment'").fetchone()[0])
 PY
 ```
 

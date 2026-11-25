@@ -2,6 +2,9 @@ export type Status = 'ok' | 'partial' | 'failed';
 
 export type Position = [number, number];
 
+// Ось-ориентированный bbox в WGS84: [запад, юг, восток, север].
+export type Bbox = [number, number, number, number];
+
 export interface PolygonGeometry {
   type: 'Polygon';
   coordinates: Position[][];

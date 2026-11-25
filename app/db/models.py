@@ -7,7 +7,8 @@
 - ``baseline`` — базовая линия по участку и пулу (референсные годы/средние);
 - ``catalog`` — каталог файлов данных с провенансом (SHA-256, CRS, dtype);
 - ``cache_manifest`` — манифест кеша скачанных/производных данных;
-- ``reference_import`` — журнал импорта справочников (путь, SHA-256, строки).
+- ``reference_import`` — журнал импорта справочников (путь, SHA-256, строки);
+- ``data_fragment`` — провенанс скачанных фрагментов растров (E1/E2).
 
 Таблицы расчёта:
 - ``calc`` — сохранённые отчёты расчётов (идемпотентность по хешу входа);
@@ -213,6 +214,53 @@ class ReferenceImport(Base):
     size_bytes: Mapped[int | None] = mapped_column(BigInteger)
     row_count: Mapped[int | None] = mapped_column(Integer)
     imported_at: Mapped[datetime] = mapped_column(
+        DateTime(), default=utcnow, server_default=func.now()
+    )
+
+
+class DataFragment(Base):
+    """Провенанс скачанного фрагмента растра (E1/E2).
+
+    Идемпотентность задаёт уникальный ключ
+    ``(source_id, tile_key, role, request_hash)``: повторная загрузка того же
+    фрагмента обновляет запись, а не создаёт дубль.
+    """
+
+    __tablename__ = "data_fragment"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_id",
+            "tile_key",
+            "role",
+            "request_hash",
+            name="uq_data_fragment_identity",
+        ),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("sources.source_id"), nullable=False
+    )
+    product: Mapped[str | None] = mapped_column(String(255))
+    role: Mapped[str] = mapped_column(String(64), nullable=False)
+    url: Mapped[str | None] = mapped_column(Text)
+    tile_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    bbox_west: Mapped[float | None] = mapped_column(Float)
+    bbox_south: Mapped[float | None] = mapped_column(Float)
+    bbox_east: Mapped[float | None] = mapped_column(Float)
+    bbox_north: Mapped[float | None] = mapped_column(Float)
+    crs: Mapped[str | None] = mapped_column(String(64))
+    resolution_m: Mapped[float | None] = mapped_column(Float)
+    sha256: Mapped[str | None] = mapped_column(String(64))
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    local_path: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="ok")
+    license_accepted: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(), default=utcnow, server_default=func.now()
     )
 
@@ -451,6 +499,7 @@ __all__ = [
     "CalcWarning",
     "CalcYearly",
     "Catalog",
+    "DataFragment",
     "Parameter",
     "ReferenceImport",
     "Source",

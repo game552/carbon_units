@@ -133,6 +133,8 @@ def test_out_of_table_coverage_skips_units(data_dir: Path):
     assert report.status_reason
     assert "2030" in report.status_reason
     assert "покрыт" in report.status_reason
+    # Причина конкретна: период вне горизонта методики, а не общий отказ.
+    assert "вне покрытия базовой линии методики" in report.status_reason
     # failed здесь только из-за базовой линии: наблюдения остаются реальными.
     assert report.stock.current_tc_ha is not None
     assert report.yearly.points
