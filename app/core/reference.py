@@ -22,6 +22,7 @@ import csv
 import hashlib
 import json
 import logging
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,6 +60,18 @@ MODE_DB = "db"
 DB_SOURCE_NAME = "Справочники БД"
 
 logger = logging.getLogger(__name__)
+
+# Кэш справочников по (метка движка, поколение импорта, data_dir). Метка
+# движка не даёт кэшу переехать между базами; поколение меняется при импорте.
+_DB_CACHE: dict[tuple[str, Any, str], "ReferenceData"] = {}
+_DB_CACHE_LIMIT = 8
+_DB_CACHE_LOCK = threading.Lock()
+
+
+def clear_db_cache() -> None:
+    """Сбрасывает кэш справочников из БД (тесты, ручная инвалидация)."""
+    with _DB_CACHE_LOCK:
+        _DB_CACHE.clear()
 
 
 class ReferenceDataUnavailable(RuntimeError):
@@ -219,6 +232,19 @@ class ReferenceData:
         # пока справочники читаются из CSV.
         from app.db import repository
 
+        bind = session.get_bind() if hasattr(session, "get_bind") else None
+        token = getattr(bind, "_cache_token", None)
+        cache_key: tuple[str, Any, str] | None = None
+        if token is not None:
+            cache_key = (
+                str(token),
+                repository.reference_generation(session),
+                str(data_dir),
+            )
+            cached = _DB_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+
         aois = repository.load_aois(session=session)
         baseline_rows = repository.load_baseline(session=session)
         parameter_values = repository.load_parameters(session=session)
@@ -284,7 +310,7 @@ class ReferenceData:
                 f"параметры методики в БД неполны или некорректны: {exc}"
             ) from exc
 
-        return cls(
+        result = cls(
             baseline_table=table,
             params=params,
             aoi_geometries=geometries,
@@ -295,6 +321,12 @@ class ReferenceData:
             params_error=None,
             data_dir=Path(data_dir) if data_dir is not None else None,
         )
+        if cache_key is not None:
+            with _DB_CACHE_LOCK:
+                if len(_DB_CACHE) >= _DB_CACHE_LIMIT:
+                    _DB_CACHE.pop(next(iter(_DB_CACHE)))
+                _DB_CACHE[cache_key] = result
+        return result
 
     # ------------------------------------------------------------ отпечаток
 
@@ -425,4 +457,5 @@ __all__ = [
     "PARAMS_RELPATH",
     "ReferenceData",
     "ReferenceDataUnavailable",
+    "clear_db_cache",
 ]

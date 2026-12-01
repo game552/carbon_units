@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -85,28 +85,10 @@ def _session_scope(
 
 # ------------------------------- JSON-хелперы -------------------------------
 
-def _json_dumps(value: Any) -> str:
-    """Канонический JSON (UTF-8, без лишних пробелов) в строку."""
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def _json_loads(value: str | None, default: Any = None) -> Any:
-    """JSON из TEXT; ``None``/пустая строка/битый JSON дают ``default``.
-
-    Толерантность к битому ``report_json`` повторяет :mod:`app.db.normalize`:
-    повреждённый снапшот не должен ронять чтение истории 500-й ошибкой.
-    """
-    if value is None or value == "":
-        return default
-    try:
-        return json.loads(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _canonical_json(value: Any) -> str:
-    """Стабильная строка для хеширования (порядок ключей не важен)."""
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+# Канонический JSON — один на слой БД (см. :mod:`app.db.normalize`).
+_json_dumps = normalize.json_dumps
+_json_loads = normalize.json_loads
+_canonical_json = normalize.json_dumps
 
 
 def _dict_or_empty(value: Any) -> dict:
@@ -1387,6 +1369,16 @@ def is_reference_complete(session: Session | None = None) -> bool:
         return _counts_complete(_reference_counts(sess))
 
 
+def reference_generation(session: Session | None = None) -> Any:
+    """Метка версии справочников: последний ``imported_at`` журнала импорта.
+
+    Меняется при каждом импорте, поэтому кэш ``ReferenceData`` не отдаёт
+    устаревшие данные после обновления справочников.
+    """
+    with _session_scope(session, write=False) as (sess, _owned):
+        return sess.scalar(select(func.max(models.ReferenceImport.imported_at)))
+
+
 def _ledger_is_fresh(session: Session, file_meta: dict[str, dict]) -> bool:
     """Совпадает ли журнал импорта с текущими файлами (путь, SHA-256, размер)."""
     ledger = {
@@ -1441,6 +1433,15 @@ def _prune_reference(
     session: Session, datasets: dict[str, list[dict]], file_meta: dict[str, dict]
 ) -> dict[str, int]:
     """Удаляет строки, отсутствующие в CSV (сначала дочерние таблицы)."""
+    # ``data_fragment.source_id`` — FK на ``sources``: сначала убираем
+    # провенанс скачанных фрагментов для источников, которых больше нет,
+    # иначе удаление ``sources`` упадёт на внешнем ключе.
+    valid_sources = {row["source_id"] for row in datasets["sources"]}
+    session.execute(
+        delete(models.DataFragment).where(
+            models.DataFragment.source_id.notin_(valid_sources)
+        )
+    )
     plan = (
         (
             models.Catalog,
@@ -1629,6 +1630,7 @@ __all__ = [
     "load_catalog_records",
     "load_parameters",
     "load_sources",
+    "reference_generation",
     "save_calc",
     "source_exists",
     "upsert_aoi",

@@ -1,18 +1,21 @@
-"""Сетевой фундамент загрузки тайлов (E2a): URL, подпись PC, HTTP/COG.
+"""Сетевой фундамент загрузки тайлов (E2a): URL, подпись, HTTP/COG.
 
 Модуль не читает БД и не материализует файлы — это задачи
 :mod:`app.core.clip`. Здесь собраны:
 
 * построение не подписанных URL по известным шаблонам
-  (:func:`build_hrefs`) для CCI, GFC и MODIS;
-* подпись MODIS через публичный Planetary Computer
+  (:func:`build_hrefs`) и всех зеркал (:func:`href_candidates`) для CCI,
+  GFC и MODIS;
+* подпись MODIS через первый доступный сервис из ``MODIS_SIGN_URLS``
   (:func:`sign_modis`) с кэшем в памяти и обновлением по ``msft:expiry``;
+* поиск айтемов MODIS через ``MODIS_STAC_URLS`` с переходом на следующую
+  точку при сбое (:func:`search_modis_items`);
 * лёгкие HTTP-проверки (:func:`head_check`) и открытие удалённого COG
   через ``/vsicurl/`` (:func:`open_remote`).
 
-Сетевые вызовы запрещены при ``DOWNLOAD_ENABLED=0``: тогда поднимается
-:class:`DownloadError` с сообщением «сеть отключена». Подписанные URL не
-персистятся: кэш живёт только в процессе.
+Сетевые вызовы запрещены при ``DOWNLOAD_ENABLED=0`` (боевой дефолт): тогда
+поднимается :class:`DownloadError` с сообщением «сеть отключена».
+Подписанные URL не персистятся: кэш живёт только в процессе.
 """
 
 from __future__ import annotations
@@ -70,6 +73,8 @@ _SIGN_FALLBACK_TTL = 300.0
 
 # Кэш подписей в процессе: href -> (signed_href, expiry_unix_ts).
 _SIGN_CACHE: dict[str, tuple[str, float]] = {}
+# Предел числа подписей в памяти (старые/просроченные вытесняются).
+_SIGN_CACHE_LIMIT = 512
 
 
 class DownloadError(RuntimeError):
@@ -114,18 +119,22 @@ def _check_status(status: int, url: str) -> None:
 # --------------------------- построение URL ---------------------------
 
 
-def _cci_href(year: int, role: str, tile_key: str) -> str:
+def _cci_href(
+    year: int, role: str, tile_key: str, template: str = CCI_URL_TEMPLATE
+) -> str:
     """URL одного канала CCI за год (без подписи)."""
     if role not in CCI_ROLES:
         raise ValueError(f"недопустимая роль CCI {role!r}; ожидается {CCI_ROLES}")
-    return CCI_URL_TEMPLATE.format(year=int(year), role=role, tile=tile_key)
+    return template.format(year=int(year), role=role, tile=tile_key)
 
 
-def _gfc_href(role: str, tile_key: str) -> str:
+def _gfc_href(
+    role: str, tile_key: str, template: str = GFC_URL_TEMPLATE
+) -> str:
     """URL одного слоя GFC (без подписи)."""
     if role not in GFC_ROLES:
         raise ValueError(f"недопустимая роль GFC {role!r}; ожидается {GFC_ROLES}")
-    return GFC_URL_TEMPLATE.format(role=role, tile=tile_key)
+    return template.format(role=role, tile=tile_key)
 
 
 def _parse_modis_item_id(item_id: str) -> tuple[str, str, str]:
@@ -158,6 +167,15 @@ def _modis_href(
     )
 
 
+def _templates(source_id: str) -> tuple[str, ...]:
+    """URL-шаблоны источника в порядке приоритета (зеркала из env)."""
+    if source_id == CCI_SOURCE_ID:
+        return settings.cci_url_mirrors((CCI_URL_TEMPLATE,))
+    if source_id == GFC_SOURCE_ID:
+        return settings.gfc_url_mirrors((GFC_URL_TEMPLATE,))
+    raise ValueError(f"у источника {source_id!r} нет URL-шаблонов")
+
+
 def build_hrefs(
     source_id: str,
     role: str,
@@ -178,10 +196,12 @@ def build_hrefs(
     if source_id == CCI_SOURCE_ID:
         if years is None:
             raise ValueError("для CCI необходимо передать years")
-        return [_cci_href(year, role, tile_key) for year in years]
+        template = _templates(source_id)[0]
+        return [_cci_href(year, role, tile_key, template) for year in years]
 
     if source_id == GFC_SOURCE_ID:
-        return [_gfc_href(role, tile_key)]
+        template = _templates(source_id)[0]
+        return [_gfc_href(role, tile_key, template)]
 
     if source_id == MODIS_SOURCE_ID:
         if dates is None:
@@ -208,6 +228,60 @@ def build_hrefs(
     raise ValueError(f"неизвестный источник {source_id!r}")
 
 
+def href_candidates(
+    source_id: str,
+    role: str,
+    tile_key: str,
+    *,
+    years: Iterable[int] | None = None,
+    dates: Sequence[str | Mapping[str, Any]] | None = None,
+) -> list[list[str]]:
+    """Варианты URL по каждому году/айтему: первый — основной, далее зеркала.
+
+    В отличие от :func:`build_hrefs`, возвращает все зеркала для каждого
+    элемента, чтобы ``clip`` мог переключиться на другое зеркало при сбое.
+    """
+    if source_id == CCI_SOURCE_ID:
+        if years is None:
+            raise ValueError("для CCI необходимо передать years")
+        templates = _templates(source_id)
+        return [
+            [_cci_href(year, role, tile_key, template) for template in templates]
+            for year in years
+        ]
+
+    if source_id == GFC_SOURCE_ID:
+        templates = _templates(source_id)
+        return [[_gfc_href(role, tile_key, template) for template in templates]]
+
+    if source_id == MODIS_SOURCE_ID:
+        if dates is None:
+            raise ValueError("для MODIS необходимо передать dates")
+        return [
+            modis_asset_hrefs(entry, role, tile_key=tile_key)
+            for entry in dates
+        ]
+
+    raise ValueError(f"неизвестный источник {source_id!r}")
+
+
+def modis_asset_hrefs(
+    item: str | Mapping[str, Any], asset: str, *, tile_key: str | None = None
+) -> list[str]:
+    """Сконструированные URL ассета MODIS (резерв, если STAC href не открылся)."""
+    if isinstance(item, Mapping):
+        item_id = str(item.get("item_id") or "").strip()
+        if not item_id:
+            date_token = str(item["date"])
+            prodtime = str(item["prodtime"])
+            tile = str(item.get("tile_key") or tile_key or "")
+            item_id = f"MCD64A1.A{date_token}.{tile}.061.{prodtime}"
+    else:
+        item_id = str(item)
+    date_token, tile, prodtime = _parse_modis_item_id(item_id)
+    return [_modis_href(item_id, tile_key or tile, date_token, prodtime, asset)]
+
+
 # --------------------------- подпись MODIS ---------------------------
 
 
@@ -224,11 +298,43 @@ def _signed_expiry(signed_href: str) -> float | None:
     return moment.timestamp()
 
 
-def sign_modis(href: str) -> str:
-    """Подписывает href через Planetary Computer ``/sign`` с кэшем в памяти.
+def _sign_once(url: str, href: str) -> str:
+    """Один запрос подписи к конкретной конечной точке."""
+    timeout = settings.download_timeout()
+    try:
+        response = httpx.get(
+            url,
+            params={"href": href},
+            timeout=timeout,
+            follow_redirects=True,
+        )
+    except httpx.HTTPError as exc:
+        raise _http_error(exc, url) from exc
+    _check_status(response.status_code, url)
+    try:
+        payload = response.json()
+        return str(payload["href"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise DownloadError(f"некорректный ответ подписи {url}: {exc}") from exc
 
-    Подпись переиспользуется, пока до истечения не осталось меньше
-    ``_SIGN_MARGIN`` секунд. При ``DOWNLOAD_ENABLED=0`` — :class:`DownloadError`.
+
+def _trim_sign_cache(now: float) -> None:
+    """Удаляет просроченные подписи и держит размер кэша ограниченным."""
+    if len(_SIGN_CACHE) <= _SIGN_CACHE_LIMIT:
+        return
+    for key, (_, expiry) in list(_SIGN_CACHE.items()):
+        if expiry <= now:
+            _SIGN_CACHE.pop(key, None)
+    while len(_SIGN_CACHE) > _SIGN_CACHE_LIMIT:
+        _SIGN_CACHE.pop(next(iter(_SIGN_CACHE)))
+
+
+def sign_modis(href: str) -> str:
+    """Подписывает href через первую доступную конечную точку подписи.
+
+    Конечные точки берутся из ``MODIS_SIGN_URLS`` (по умолчанию Planetary
+    Computer). Если одна недоступна, пробуется следующая; подпись кэшируется
+    в памяти до ``msft:expiry``. При ``DOWNLOAD_ENABLED=0`` — :class:`DownloadError`.
     """
     ensure_network_enabled()
     now = time.time()
@@ -236,28 +342,30 @@ def sign_modis(href: str) -> str:
     if cached is not None and cached[1] - _SIGN_MARGIN > now:
         return cached[0]
 
-    timeout = settings.download_timeout()
-    try:
-        response = httpx.get(
-            PC_SIGN_URL,
-            params={"href": href},
-            timeout=timeout,
-            follow_redirects=True,
-        )
-    except httpx.HTTPError as exc:
-        raise _http_error(exc, PC_SIGN_URL) from exc
-    _check_status(response.status_code, PC_SIGN_URL)
-    try:
-        payload = response.json()
-        signed = str(payload["href"])
-    except (ValueError, KeyError, TypeError) as exc:
-        raise DownloadError(f"некорректный ответ подписи PC: {exc}") from exc
+    last_error: DownloadError | None = None
+    license_error: LicenseNotAccepted | None = None
+    for url in settings.modis_sign_urls((PC_SIGN_URL,)):
+        try:
+            signed = _sign_once(url, href)
+        except LicenseNotAccepted as exc:
+            license_error = exc
+            continue
+        except DownloadError as exc:
+            last_error = exc
+            continue
+        expiry = _signed_expiry(signed)
+        if expiry is None:
+            expiry = now + _SIGN_FALLBACK_TTL
+        _SIGN_CACHE[href] = (signed, expiry)
+        _trim_sign_cache(now)
+        return signed
 
-    expiry = _signed_expiry(signed)
-    if expiry is None:
-        expiry = now + _SIGN_FALLBACK_TTL
-    _SIGN_CACHE[href] = (signed, expiry)
-    return signed
+    if license_error is not None:
+        raise license_error
+    if last_error is not None:
+        raise last_error
+    raise DownloadError("не удалось подписать URL MODIS: нет конечных точек подписи")
+
 
 
 # --------------------------- HTTP / COG ---------------------------
@@ -312,36 +420,20 @@ def open_remote(url: str) -> rasterio.DatasetReader:
         raise DownloadError(f"не удалось открыть удалённый растр {url}: {exc}") from exc
 
 
-def search_modis_items(
-    bbox: Sequence[float],
-    date_start: str,
-    date_end: str,
-    *,
-    limit: int = 100,
-) -> list[dict[str, Any]]:
-    """Ищет айтемы ``modis-64A1-061`` в PC STAC по bbox и диапазону дат.
-
-    Возвращает список словарей вида ``{"id": ..., "assets": {имя: {"href": ...}}}``.
-    """
-    ensure_network_enabled()
-    payload = {
-        "collections": [MODIS_COLLECTION],
-        "bbox": [float(value) for value in bbox],
-        "datetime": f"{date_start}/{date_end}",
-        "limit": int(limit),
-    }
+def _search_modis_once(url: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Один запрос STAC; возвращает нормализованные айтемы."""
     timeout = settings.download_timeout()
     try:
         response = httpx.post(
-            PC_STAC_SEARCH_URL, json=payload, timeout=timeout, follow_redirects=True
+            url, json=payload, timeout=timeout, follow_redirects=True
         )
     except httpx.HTTPError as exc:
-        raise _http_error(exc, PC_STAC_SEARCH_URL) from exc
-    _check_status(response.status_code, PC_STAC_SEARCH_URL)
+        raise _http_error(exc, url) from exc
+    _check_status(response.status_code, url)
     try:
         features = response.json().get("features", [])
     except (ValueError, AttributeError) as exc:
-        raise DownloadError(f"некорректный ответ STAC поиска: {exc}") from exc
+        raise DownloadError(f"некорректный ответ STAC {url}: {exc}") from exc
     items: list[dict[str, Any]] = []
     for feature in features:
         if not isinstance(feature, Mapping):
@@ -352,6 +444,47 @@ def search_modis_items(
             continue
         items.append({"id": str(item_id), "assets": dict(assets)})
     return items
+
+
+def search_modis_items(
+    bbox: Sequence[float],
+    date_start: str,
+    date_end: str,
+    *,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Ищет айтемы ``modis-64A1-061`` в STAC, перебирая зеркала.
+
+    Конечные точки — ``MODIS_STAC_URLS`` (по умолчанию Planetary Computer).
+    Если одна недоступна, пробуется следующая; пустой ответ не считается
+    успехом, пока есть непроверенные зеркала.
+    """
+    ensure_network_enabled()
+    payload = {
+        "collections": [MODIS_COLLECTION],
+        "bbox": [float(value) for value in bbox],
+        "datetime": f"{date_start}/{date_end}",
+        "limit": int(limit),
+    }
+    last_error: DownloadError | None = None
+    license_error: LicenseNotAccepted | None = None
+    for url in settings.modis_stac_urls((PC_STAC_SEARCH_URL,)):
+        try:
+            items = _search_modis_once(url, payload)
+        except LicenseNotAccepted as exc:
+            license_error = exc
+            continue
+        except DownloadError as exc:
+            last_error = exc
+            continue
+        if items:
+            return items
+    if last_error is not None:
+        raise last_error
+    if license_error is not None:
+        raise license_error
+    return []
+
 
 
 __all__ = [
@@ -367,6 +500,8 @@ __all__ = [
     "ensure_network_enabled",
     "gdal_timeout_env",
     "head_check",
+    "href_candidates",
+    "modis_asset_hrefs",
     "open_remote",
     "search_modis_items",
     "sign_modis",

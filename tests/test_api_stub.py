@@ -120,6 +120,19 @@ def test_invalid_payload_returns_422(
     assert response.status_code == 422
 
 
+def test_request_rejects_too_many_vertices() -> None:
+    """Огромная геометрия отвергается до расчёта (защита синхронного API)."""
+    from app.api.schemas.request import MAX_GEOMETRY_POINTS, CalculateRequest
+
+    ring = [[0.0, 0.0]] * (MAX_GEOMETRY_POINTS + 1)
+    with pytest.raises(ValueError, match="лимит"):
+        CalculateRequest(
+            geometry={"type": "Polygon", "coordinates": [ring]},
+            year_start=2019,
+            year_end=2020,
+        )
+
+
 def test_openapi_is_available(client: TestClient) -> None:
     """Схема OpenAPI доступна и содержит маршруты расчёта."""
     response = client.get("/openapi.json")

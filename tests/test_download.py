@@ -21,6 +21,13 @@ def _clean_sign_cache():
     download._reset_sign_cache()
 
 
+@pytest.fixture(autouse=True)
+def _network_opt_in(monkeypatch):
+    """Сетевые тесты включают загрузку явно: по умолчанию она выключена."""
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "1")
+    monkeypatch.setenv("CCI_LICENSE_ACCEPTED", "1")
+
+
 def test_build_hrefs_cci():
     """CCI: по URL на год, роль входит в имя файла."""
     hrefs = download.build_hrefs("CCI_V7", "AGB", "N60E030", years=[2019, 2020])
@@ -167,8 +174,8 @@ def test_settings_defaults_and_flags(monkeypatch):
     """Флаги читаются из env каждый раз; значения по умолчанию совпадают."""
     monkeypatch.delenv("DOWNLOAD_ENABLED", raising=False)
     monkeypatch.delenv("CCI_LICENSE_ACCEPTED", raising=False)
-    assert settings.download_enabled() is True
-    assert settings.cci_license_accepted() is True
+    assert settings.download_enabled() is False
+    assert settings.cci_license_accepted() is False
 
     monkeypatch.setenv("DOWNLOAD_ENABLED", "0")
     monkeypatch.setenv("CCI_LICENSE_ACCEPTED", "false")
@@ -179,3 +186,72 @@ def test_settings_defaults_and_flags(monkeypatch):
     assert settings.download_timeout() == 12.5
     monkeypatch.setenv("DOWNLOAD_TIMEOUT", "bad")
     assert settings.download_timeout() == settings.DEFAULT_DOWNLOAD_TIMEOUT
+
+def test_href_candidates_include_mirrors(monkeypatch):
+    """Зеркала из env идут после основного URL, порядок сохраняется."""
+    monkeypatch.setenv(
+        "CCI_URL_MIRRORS",
+        "https://a.example/{year}/{tile}_{role}.tif,"
+        "https://b.example/{year}/{tile}_{role}.tif",
+    )
+    candidates = download.href_candidates(
+        "CCI_V7", "AGB", "N60E030", years=[2019]
+    )
+    assert candidates == [
+        [
+            "https://a.example/2019/N60E030_AGB.tif",
+            "https://b.example/2019/N60E030_AGB.tif",
+        ]
+    ]
+
+
+def test_search_modis_items_falls_back_to_next_stac(monkeypatch):
+    """Сбой первой STAC-точки переключает поиск на следующую."""
+    monkeypatch.setenv(
+        "MODIS_STAC_URLS",
+        "https://bad.example/search,https://good.example/search",
+    )
+    calls: list[str] = []
+
+    def fake_post(url, json, timeout, follow_redirects):
+        calls.append(url)
+        if "bad.example" in url:
+            return _FakeResponse(500)
+        return _FakeResponse(
+            200,
+            {"features": [{"id": "X", "assets": {"Burn_Date": {"href": "u"}}}]},
+        )
+
+    monkeypatch.setattr(download.httpx, "post", fake_post)
+    items = download.search_modis_items(
+        (1.0, 2.0, 3.0, 4.0), "2021-01-01", "2021-12-31"
+    )
+    assert [item["id"] for item in items] == ["X"]
+    assert calls == ["https://bad.example/search", "https://good.example/search"]
+
+
+def test_sign_modis_falls_back_to_next_endpoint(monkeypatch):
+    """Сбой первой точки подписи переключает подпись на следующую."""
+    monkeypatch.setenv(
+        "MODIS_SIGN_URLS", "https://bad-sign.example,https://good-sign.example"
+    )
+    calls: list[str] = []
+
+    def fake_get(url, params, timeout, follow_redirects):
+        calls.append(url)
+        if "bad-sign" in url:
+            return _FakeResponse(500)
+        return _FakeResponse(
+            200,
+            {
+                "href": (
+                    "https://signed.example/x.tif?"
+                    "msft:expiry=2099-01-01T00%3A00%3A00Z"
+                )
+            },
+        )
+
+    monkeypatch.setattr(download.httpx, "get", fake_get)
+    signed = download.sign_modis("https://blob.example/x.tif")
+    assert "signed.example" in signed
+    assert calls == ["https://bad-sign.example", "https://good-sign.example"]

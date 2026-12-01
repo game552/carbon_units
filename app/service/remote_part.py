@@ -30,7 +30,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Sequence
 
 import rasterio
 from shapely.geometry.base import BaseGeometry
@@ -43,6 +43,8 @@ from app.core.catalog import sha256_file
 from app.core.changes import DEFAULT_GFC_YEARS
 from app.core.geometry import polygon_area_ha, validate_aoi_id
 from app.core.params import MethodologyParams
+from app.core.redact import dedupe as _dedupe
+from app.core.redact import short_reason as _safe
 from app.core.stock import (
     DEFAULT_FIRST_YEAR,
     DEFAULT_LAST_YEAR,
@@ -74,11 +76,6 @@ DEFAULT_MODIS_TILE = "h20v03"
 
 logger = logging.getLogger(__name__)
 
-# Абсолютные пути в текстах исключений не должны попадать в отчёт.
-_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s;,'\"()]+")
-_POSIX_PATH_RE = re.compile(r"(?<![:/\w])/(?:[^\s;,'\"()]+/)+[^\s;,'\"()]+")
-# Подпись/SAS в query удалённого URL не должна попадать в отчёт.
-_URL_QUERY_RE = re.compile(r"(?P<base>https?://[^\s\"'<>?]+)\?[^\s\"'<>]*")
 # Имя подкаталога кэша запроса: ``request_hash`` из 16 hex-символов.
 _REQUEST_DIR_RE = re.compile(r"^[0-9a-f]{16}$")
 
@@ -124,33 +121,6 @@ class RemotePart:
     baseline_table: BaselineTable
     sources: list[SourceInfo] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-
-
-def _basename(match: re.Match[str]) -> str:
-    """Оставляет от абсолютного пути только имя файла."""
-    value = match.group(0).rstrip(".,:;")
-    try:
-        name = Path(value).name
-    except (OSError, ValueError):
-        return value
-    return name or value
-
-
-def _mask_query(text: str) -> str:
-    """Маскирует query у http(s)-URL: ``?...`` → ``?…`` (без SAS/подписи)."""
-    return _URL_QUERY_RE.sub(r"\g<base>?…", text)
-
-
-def _safe(text: str) -> str:
-    """Короткий безопасный текст причины: без путей и подписанных query."""
-    shortened = _WINDOWS_PATH_RE.sub(_basename, str(text))
-    shortened = _POSIX_PATH_RE.sub(_basename, shortened)
-    return _mask_query(shortened)
-
-
-def _dedupe(values: Sequence[str]) -> list[str]:
-    """Стабильная дедупликация строк с сохранением порядка."""
-    return list(dict.fromkeys(value for value in values if value))
 
 
 def _dedupe_sources(values: Sequence[SourceInfo]) -> list[SourceInfo]:

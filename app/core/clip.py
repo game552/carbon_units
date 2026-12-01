@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -190,7 +191,11 @@ def _write_raster(
         "nodata": nodata,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_name(path.name + ".tmp")
+    descriptor, temp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    os.close(descriptor)
+    temp_path = Path(temp_name)
     try:
         with rasterio.open(temp_path, "w", **profile) as dst:
             dst.write(array)
@@ -206,8 +211,7 @@ def _write_raster(
                 dst.update_tags(int(index), **dict(tags))
         os.replace(temp_path, path)
     finally:
-        if temp_path.exists():
-            temp_path.unlink()
+        temp_path.unlink(missing_ok=True)
 
 
 def _request_hash(
@@ -326,6 +330,46 @@ def _check_grid(
         )
 
 
+def _read_cci_pair(
+    agb_candidates: Sequence[str],
+    sd_candidates: Sequence[str],
+    bbox: BBox,
+    year: int,
+) -> tuple[np.ndarray, np.ndarray, Any, Any, str, str, str]:
+    """Читает пару AGB/AGB_SD с первого доступного зеркала.
+
+    Возвращает ``(agb, sd, transform, crs, dtype, href_agb, href_sd)``.
+    ``LicenseNotAccepted`` не глотается: лицензия не зависит от зеркала.
+    """
+    last_error: Exception | None = None
+    for href_agb, href_sd in zip(agb_candidates, sd_candidates):
+        try:
+            # Таймауты GDAL должны действовать и на чтение окна, не только на open.
+            with rasterio.Env(**download.gdal_timeout_env()):
+                with download.open_remote(href_agb) as agb_src:
+                    window = _window_for_bbox(agb_src, bbox)
+                    if window is None:
+                        raise download.DownloadError(
+                            f"bbox не пересекается с тайлом CCI за {year}: {href_agb}"
+                        )
+                    agb = agb_src.read(1, window=window)
+                    transform = agb_src.window_transform(window)
+                    crs = agb_src.crs
+                    dtype = agb_src.dtypes[0]
+                    with download.open_remote(href_sd) as sd_src:
+                        _check_grid(agb_src, sd_src, url=href_sd)
+                        sd = sd_src.read(1, window=window)
+            return agb, sd, transform, crs, dtype, href_agb, href_sd
+        except download.LicenseNotAccepted:
+            raise
+        except (download.DownloadError, rasterio.errors.RasterioIOError) as exc:
+            last_error = exc
+            continue
+    raise download.DownloadError(
+        f"все зеркала CCI за {year} недоступны: {last_error}"
+    ) from last_error
+
+
 # ------------------------------- CCI -------------------------------
 
 
@@ -355,13 +399,14 @@ def materialize_cci(
     for year in years:
         year = int(year)
         path = target_dir / f"CCI_Biomass_{year}.tif"
-        hrefs = download.build_hrefs(
+        agb_candidates = download.href_candidates(
             download.CCI_SOURCE_ID, "AGB", tile_key, years=[year]
-        )
-        href_agb = hrefs[0]
-        href_sd = download.build_hrefs(
+        )[0]
+        sd_candidates = download.href_candidates(
             download.CCI_SOURCE_ID, "AGB_SD", tile_key, years=[year]
         )[0]
+        href_agb = agb_candidates[0]
+        href_sd = sd_candidates[0]
 
         if _valid_existing(path):
             for role, url in zip(used_roles, (href_agb, href_sd)):
@@ -391,22 +436,9 @@ def materialize_cci(
             )
         download.ensure_network_enabled()
 
-        # Таймауты GDAL должны действовать и на чтение окна, не только на open.
-        with rasterio.Env(**download.gdal_timeout_env()):
-            with download.open_remote(href_agb) as agb_src:
-                window = _window_for_bbox(agb_src, bbox)
-                if window is None:
-                    raise download.DownloadError(
-                        f"bbox не пересекается с тайлом CCI за {year}: {href_agb}"
-                    )
-                agb = agb_src.read(1, window=window)
-                transform = agb_src.window_transform(window)
-                crs = agb_src.crs
-                dtype = agb_src.dtypes[0]
-                with download.open_remote(href_sd) as sd_src:
-                    _check_grid(agb_src, sd_src, url=href_sd)
-                    sd = sd_src.read(1, window=window)
-
+        agb, sd, transform, crs, dtype, href_agb, href_sd = _read_cci_pair(
+            agb_candidates, sd_candidates, bbox, year
+        )
         array = np.stack([agb, sd])
         _write_raster(
             path,
@@ -472,6 +504,51 @@ def materialize_cci(
 # ------------------------------- GFC -------------------------------
 
 
+def _read_gfc_stack(
+    bbox: BBox, tile_key: str
+) -> tuple[list[np.ndarray], Any, Any, str | None, dict[int, dict[str, str]], list[str]]:
+    """Читает стек GFC с первого зеркала, где все три слоя совпали по сетке."""
+    role_urls = [
+        download.href_candidates(download.GFC_SOURCE_ID, role, tile_key)[0]
+        for role in GFC_BAND_ORDER
+    ]
+    last_error: Exception | None = None
+    for index in range(min(len(urls) for urls in role_urls)):
+        urls = [candidates[index] for candidates in role_urls]
+        try:
+            # Таймауты GDAL должны действовать и на чтение окон, не только на open.
+            with rasterio.Env(**download.gdal_timeout_env()):
+                with download.open_remote(urls[0]) as first:
+                    window = _window_for_bbox(first, bbox)
+                    if window is None:
+                        raise download.DownloadError(
+                            f"bbox не пересекается с тайлом GFC {tile_key}"
+                        )
+                    crs = first.crs
+                    transform = first.window_transform(window)
+                    dtype = first.dtypes[0]
+
+                arrays: list[np.ndarray] = []
+                for role, url in zip(GFC_BAND_ORDER, urls):
+                    with download.open_remote(url) as src:
+                        local_window = _window_for_bbox(src, bbox)
+                        if local_window is None or local_window != window:
+                            raise download.DownloadError(
+                                f"сетки слоёв GFC не совпадают для роли {role}: {url}"
+                            )
+                        arrays.append(src.read(1, window=window))
+            band_tags = {
+                index + 1: {"source_url": url} for index, url in enumerate(urls)
+            }
+            return arrays, crs, transform, dtype, band_tags, urls
+        except (download.DownloadError, rasterio.errors.RasterioIOError) as exc:
+            last_error = exc
+            continue
+    raise download.DownloadError(
+        f"все зеркала GFC недоступны: {last_error}"
+    ) from last_error
+
+
 def materialize_gfc(
     data_dir: str | os.PathLike[str] | None,
     aoi_key: str,
@@ -510,35 +587,7 @@ def materialize_gfc(
 
     download.ensure_network_enabled()
 
-    arrays: list[np.ndarray] = []
-    crs: Any = None
-    transform: Any = None
-    dtype: str | None = None
-    band_tags: dict[int, dict[str, str]] = {}
-    # Таймауты GDAL должны действовать и на чтение окон, не только на open.
-    with rasterio.Env(**download.gdal_timeout_env()):
-        with download.open_remote(
-            download.build_hrefs(download.GFC_SOURCE_ID, "treecover2000", tile_key)[0]
-        ) as first:
-            window = _window_for_bbox(first, bbox)
-            if window is None:
-                raise download.DownloadError(
-                    f"bbox не пересекается с тайлом GFC {tile_key}"
-                )
-            crs = first.crs
-            transform = first.window_transform(window)
-            dtype = first.dtypes[0]
-
-        for index, role in enumerate(GFC_BAND_ORDER, start=1):
-            url = download.build_hrefs(download.GFC_SOURCE_ID, role, tile_key)[0]
-            with download.open_remote(url) as src:
-                local_window = _window_for_bbox(src, bbox)
-                if local_window is None or local_window != window:
-                    raise download.DownloadError(
-                        f"сетки слоёв GFC не совпадают для роли {role}: {url}"
-                    )
-                arrays.append(src.read(1, window=window))
-                band_tags[index] = {"source_url": url}
+    arrays, crs, transform, dtype, band_tags, urls = _read_gfc_stack(bbox, tile_key)
 
     array = np.stack(arrays)
     _write_raster(
@@ -561,8 +610,7 @@ def materialize_gfc(
         offsets=(0.0, 0.0, 0.0),
     )
 
-    for role in GFC_BAND_ORDER:
-        url = download.build_hrefs(download.GFC_SOURCE_ID, role, tile_key)[0]
+    for role, url in zip(GFC_BAND_ORDER, urls):
         _record(
             session,
             source_id=download.GFC_SOURCE_ID,
@@ -671,6 +719,81 @@ def _record_existing_modis(
         )
 
 
+def _modis_candidates(item_id: str, asset: str, base_href: str, tile_key: str) -> list[str]:
+    """Кандидаты URL ассета: STAC href, затем сконструированный URL."""
+    candidates: list[str] = []
+    if base_href:
+        candidates.append(base_href)
+    for href in download.modis_asset_hrefs(item_id, asset, tile_key=tile_key):
+        if href not in candidates:
+            candidates.append(href)
+    return candidates
+
+
+def _open_asset(href: str):
+    """Открывает ассет MODIS: подписанный URL, при сбое — исходный (публичный)."""
+    try:
+        signed = download.sign_modis(href)
+    except download.DownloadError:
+        signed = href
+    return download.open_remote(signed)
+
+
+def _read_modis_asset(
+    item_id: str,
+    asset: str,
+    base_href: str,
+    tile_key: str,
+    bbox: BBox,
+    reference: dict[str, Any] | None,
+) -> tuple[np.ndarray, Any, Any, str, dict[str, Any], str]:
+    """Читает слой MODIS с первого доступного источника.
+
+    ``reference`` (CRS/форма/transform Burn_Date) сверяется для остальных
+    слоёв. Возвращает ``(array, transform, crs, dtype, reference, href)``.
+    """
+    last_error: Exception | None = None
+    for href in _modis_candidates(item_id, asset, base_href, tile_key):
+        try:
+            with rasterio.Env(**download.gdal_timeout_env()):
+                with _open_asset(href) as src:
+                    local_window = _window_for_bbox(src, bbox)
+                    if local_window is None:
+                        raise download.DownloadError(
+                            f"слой MODIS {asset} не пересекается с bbox: {href}"
+                        )
+                    array = src.read(window=local_window)
+                    transform = src.window_transform(local_window)
+                    crs = src.crs
+                    dtype = src.dtypes[0]
+                    shape = (int(local_window.height), int(local_window.width))
+                    if reference is None:
+                        reference = {
+                            "crs": crs,
+                            "shape": shape,
+                            "transform": transform,
+                        }
+                    elif crs != reference["crs"] or shape != reference["shape"]:
+                        raise download.DownloadError(
+                            f"сетка MODIS {asset} не совпадает с Burn_Date: {href}"
+                        )
+                    elif not np.allclose(
+                        tuple(transform)[:6],
+                        tuple(reference["transform"])[:6],
+                        atol=1e-6,
+                    ):
+                        raise download.DownloadError(
+                            f"transform MODIS {asset} не совпадает с Burn_Date: {href}"
+                        )
+            return array, transform, crs, dtype, reference, href
+        except (download.DownloadError, rasterio.errors.RasterioIOError) as exc:
+            last_error = exc
+            continue
+    raise download.DownloadError(
+        f"все источники слоя MODIS {asset} недоступны: {last_error}"
+    ) from last_error
+
+
 def materialize_modis(
     data_dir: str | os.PathLike[str] | None,
     aoi_key: str,
@@ -718,53 +841,18 @@ def materialize_modis(
             asset: str((assets.get(asset) or {}).get("href", ""))
             for asset in download.MODIS_ASSETS
         }
-        if not base_hrefs["Burn_Date"]:
-            continue
-
-        # Окно определяется по Burn_Date; прочие слои должны лечь на ту же сетку.
-        signed = download.sign_modis(base_hrefs["Burn_Date"])
-        # Таймауты GDAL действуют и на чтение окна, не только на open.
-        with rasterio.Env(**download.gdal_timeout_env()):
-            with download.open_remote(signed) as src:
-                window = _window_for_bbox(src, bbox)
-                if window is None:
-                    continue
-                reference = {
-                    "crs": src.crs,
-                    "shape": (int(window.height), int(window.width)),
-                    "transform": src.window_transform(window),
-                }
 
         item_paths: list[Path] = []
+        reference: dict[str, Any] | None = None
         for asset in download.MODIS_ASSETS:
-            href = base_hrefs[asset]
-            if not href:
-                continue
-            signed = download.sign_modis(href)
-            with rasterio.Env(**download.gdal_timeout_env()):
-                with download.open_remote(signed) as src:
-                    local_window = _window_for_bbox(src, bbox)
-                    if local_window is None:
-                        raise download.DownloadError(
-                            f"слой MODIS {asset} не пересекается с bbox: {href}"
-                        )
-                    array = src.read(window=local_window)
-                    transform = src.window_transform(local_window)
-                    crs = src.crs
-                    dtype = src.dtypes[0]
-                    shape = (int(local_window.height), int(local_window.width))
-                    if crs != reference["crs"] or shape != reference["shape"]:
-                        raise download.DownloadError(
-                            f"сетка MODIS {asset} не совпадает с Burn_Date: {href}"
-                        )
-                    if not np.allclose(
-                        tuple(transform)[:6],
-                        tuple(reference["transform"])[:6],
-                        atol=1e-6,
-                    ):
-                        raise download.DownloadError(
-                            f"transform MODIS {asset} не совпадает с Burn_Date: {href}"
-                        )
+            array, transform, crs, dtype, reference, href = _read_modis_asset(
+                item_id,
+                asset,
+                base_hrefs[asset],
+                tile_key,
+                bbox,
+                reference,
+            )
 
             path = modis_dir / f"{item_id}_{asset}.tif"
             reused = _valid_existing(path)

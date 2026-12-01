@@ -44,7 +44,7 @@ from rasterio.windows import Window, from_bounds
 from shapely.geometry.base import BaseGeometry
 
 from app.core.baseline import load_baseline_table
-from app.core.geometry import pixel_areas_ha, validate_aoi_id
+from app.core.geometry import pixel_areas_ha_cached, validate_aoi_id
 from app.core.stock import (
     AGB_BAND,
     CURRENT_YEAR,
@@ -264,7 +264,7 @@ def uncertainty_range(
         sd_end = _read_band(src_end, SD_BAND, window)
         raster_crs = src_start.crs
 
-    areas = pixel_areas_ha(transform, shape, polygon, raster_crs=raster_crs)
+    areas = pixel_areas_ha_cached(transform, shape, polygon, raster_crs=raster_crs)
     # Маски разной строгости: mid (—ΔC) — по пикселям с валидным AGB обоих
     # лет (как в app.core.stock), SD — по тем же пикселям с валидным SD.
     agb_valid = np.isfinite(agb_start) & np.isfinite(agb_end)

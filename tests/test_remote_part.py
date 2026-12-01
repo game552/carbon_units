@@ -17,17 +17,23 @@ import pytest
 import shapely
 from shapely.geometry import MultiPolygon, box, shape
 
-from app.api.schemas.report import Report, ReportStatus
+from app.api.schemas.report import ReportStatus
 from app.api.schemas.request import CalculateRequest
 from app.core import clip, download
 from app.core.coverage import CoverageResult
-from app.core.geometry import polygon_area_ha
 from app.core.params import load_params
 from app.core.reference import ReferenceData
 from app.service import calc_service, remote_part
 from app.service.calc_service import calculate
 from conftest import requires_data
 from scripts.carbon_units import Params
+
+
+@pytest.fixture(autouse=True)
+def _network_opt_in(monkeypatch):
+    """Конвейер в тестах включён явно: боевой дефолт — офлайн."""
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "1")
+    monkeypatch.setenv("CCI_LICENSE_ACCEPTED", "1")
 
 # Квадрат на западной кромке растра CCI Твери: внутри покрытия источников,
 # но вне полигона AOI (AOI начинается с 32.91).

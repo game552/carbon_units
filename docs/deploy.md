@@ -72,6 +72,12 @@ cp .env.example .env
 | `WEB_PORT` | `8080` | Порт SPA/прокси nginx на хосте |
 | `DATABASE_URL` | `sqlite:////app/var/app.db` | URL SQLAlchemy для SQLite внутри контейнера |
 | `AUTO_SEED_REFERENCE` | `1` | Авто-импорт справочников на старте; `0` отключает |
+| `DOWNLOAD_ENABLED` | `0` | Сетевые источники; включайте явно |
+| `CCI_LICENSE_ACCEPTED` | `0` | Принятие лицензии ESA CCI Biomass |
+| `CCI_URL_MIRRORS` | — | Зеркала URL CCI через запятую (резерв) |
+| `GFC_URL_MIRRORS` | — | Зеркала URL GFC через запятую (резерв) |
+| `MODIS_STAC_URLS` | — | Конечные точки STAC MODIS через запятую |
+| `MODIS_SIGN_URLS` | — | Конечные точки подписи MODIS через запятую |
 
 По умолчанию оба порта публикуются только на loopback (`127.0.0.1`): снаружи
 сервисы недоступны, пока не задан `BIND_ADDR=0.0.0.0`. Публиковать порты в

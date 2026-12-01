@@ -228,6 +228,19 @@ def _compute_region(products: Sequence[ProductCoverage]) -> BBox:
 REGION_BBOX: BBox = _compute_region(PRODUCTS)
 
 
+def _tile_hits(
+    product: ProductCoverage, polygon: BaseGeometry
+) -> list[tuple[float, TileSpec]]:
+    """Пары (площадь пересечения, тайл) в порядке приоритета MVP."""
+    candidates: list[tuple[float, TileSpec]] = []
+    for tile in product.tiles:
+        intersection = shapely.intersection(polygon, box(*tile.bounds))
+        if not intersection.is_empty and intersection.area > 0:
+            candidates.append((float(intersection.area), tile))
+    candidates.sort(key=lambda item: (-item[0], item[1].tile_key))
+    return candidates
+
+
 def tiles_for_polygon(
     product: ProductCoverage, polygon: BaseGeometry
 ) -> list[TileSpec]:
@@ -235,12 +248,7 @@ def tiles_for_polygon(
 
     Функция оставлена основой для выбора тайла в E2 (загрузка и вырезка).
     """
-    result: list[TileSpec] = []
-    for tile in product.tiles:
-        intersection = shapely.intersection(polygon, box(*tile.bounds))
-        if not intersection.is_empty and intersection.area > 0:
-            result.append(tile)
-    return result
+    return [tile for _, tile in _tile_hits(product, polygon)]
 
 
 def select_tile(
@@ -251,15 +259,8 @@ def select_tile(
     При равной площади побеждает меньший ``tile_key`` — результат
     детерминирован. ``None``, если продукт с полигоном не пересекается.
     """
-    candidates: list[tuple[float, TileSpec]] = []
-    for tile in product.tiles:
-        intersection = shapely.intersection(polygon, box(*tile.bounds))
-        if not intersection.is_empty and intersection.area > 0:
-            candidates.append((float(intersection.area), tile))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: (-item[0], item[1].tile_key))
-    return candidates[0][1]
+    hits = _tile_hits(product, polygon)
+    return hits[0][1] if hits else None
 
 
 def _format_area(value: float) -> str:
@@ -328,10 +329,11 @@ def coverage_for_polygon(
         part_effectives: list[BaseGeometry] = []
         covered_parts = 0
         for part in parts:
-            selected = select_tile(product, part)
-            if selected is None:
+            hits = _tile_hits(product, part)
+            if not hits:
                 # Для этой части покрытия продукта нет.
                 continue
+            selected = hits[0][1]
             tile_box = box(*selected.bounds)
             covered = shapely.intersection(part, tile_box)
             if covered.is_empty or covered.area <= 0:
@@ -340,10 +342,7 @@ def coverage_for_polygon(
             covered_parts += 1
 
             # Стык: конкретная часть задевает несколько тайлов, а выбранный
-            # MVP-тайл не накрывает её целиком.
-            if len(tiles_for_polygon(product, part)) > 1 and not tile_box.covers(
-                part
-            ):
+            if len(hits) > 1 and not tile_box.covers(part):
                 seam_hits.append((product.source_id, selected.tile_key))
 
         available = covered_parts == len(parts)

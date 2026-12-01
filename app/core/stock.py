@@ -36,7 +36,7 @@ import rasterio
 from rasterio.windows import Window, from_bounds
 from shapely.geometry.base import BaseGeometry
 
-from app.core.geometry import load_polygon, pixel_areas_ha, validate_aoi_id
+from app.core.geometry import load_polygon, pixel_areas_ha_cached, validate_aoi_id
 from scripts.carbon_units import Params, c_from_biomass, e_per_ha_per_year
 
 # Каталог данных по умолчанию: app/core/stock.py -> app/data.
@@ -230,7 +230,7 @@ def read_cci_year(
         )
         raster_crs = src.crs
 
-    areas = pixel_areas_ha(transform, shape, polygon, raster_crs=raster_crs)
+    areas = pixel_areas_ha_cached(transform, shape, polygon, raster_crs=raster_crs)
     # Пиксели без данных (NaN) и вне полигона имеют нулевой вес.
     areas = np.where(np.isfinite(agb), areas, 0.0)
     total_area = float(areas.sum())
@@ -346,34 +346,3 @@ def stock_change(
         stock_end=end,
     )
 
-
-def cumulative_change(
-    stocks: Sequence[YearlyStock] | Mapping[int, YearlyStock],
-    *,
-    c_to_co2: float | None = None,
-) -> StockChange:
-    """Накопленное изменение за весь ряд: от первого года к последнему."""
-    index = _index_by_year(stocks)
-    years = sorted(index)
-    return stock_change(index, years[0], years[-1], c_to_co2=c_to_co2)
-
-
-def observed_stock_change(
-    aoi_id: str,
-    year_start: int = DEFAULT_FIRST_YEAR,
-    year_end: int = CURRENT_YEAR,
-    *,
-    polygon: BaseGeometry | None = None,
-    data_dir: str | Path | None = None,
-    cf: float | None = None,
-    c_to_co2: float | None = None,
-) -> StockChange:
-    """Читает два года CCI и возвращает изменение запаса и выбросы."""
-    stocks = stock_series(
-        aoi_id,
-        [year_start, year_end],
-        polygon=polygon,
-        data_dir=data_dir,
-        cf=cf,
-    )
-    return stock_change(stocks, year_start, year_end, c_to_co2=c_to_co2)

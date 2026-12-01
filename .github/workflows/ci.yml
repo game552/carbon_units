@@ -27,6 +27,9 @@ jobs:
 
       # app/data не в git: тесты с маркером requires_data пропускаются
       # в conftest.py, поэтому CI на чистом клоне не падает.
+      - name: Lint (ruff)
+        run: python -m ruff check app scripts tests --select F
+
       - name: Run tests
         run: python -m pytest -q
 

@@ -99,7 +99,7 @@ from shapely.geometry.base import BaseGeometry
 
 from app.core.geometry import (
     load_polygon,
-    pixel_areas_ha,
+    pixel_areas_ha_cached,
     polygon_area_ha,
     validate_aoi_id,
 )
@@ -321,6 +321,18 @@ def _resolve_data_dir(data_dir: str | Path | None) -> Path:
     return Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
 
 
+def _scene_path(base: Path, value: Any) -> Path:
+    """Путь сцены внутри ``base``; абсолютные пути и ``..`` запрещены."""
+    raw = Path(str(value))
+    if raw.is_absolute():
+        raise ValueError(f"путь сцены должен быть относительным: {value!r}")
+    resolved = (base / raw).resolve()
+    root = base.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise ValueError(f"путь сцены выходит за каталог данных: {value!r}")
+    return resolved
+
+
 def _project_polygon(
     polygon: BaseGeometry,
     target_crs: CRS | str,
@@ -381,7 +393,7 @@ def _center_pixel_areas(
     ``N · S_px``; пиксели с центром снаружи обнуляются.
     """
     inside = _centers_inside(polygon_raster, transform, shape)
-    areas = pixel_areas_ha(transform, shape, polygon_raster, raster_crs=raster_crs)
+    areas = pixel_areas_ha_cached(transform, shape, polygon_raster, raster_crs=raster_crs)
     return np.where(inside, areas, 0.0), inside
 
 
@@ -1103,10 +1115,15 @@ def sentinel2_dnbr(
         result.reason = "для before и after выбрана одна и та же сцена"
         return result
 
-    reflectance_before = data_path / str(before_row["reflectance_path"])
-    scl_before_path = data_path / str(before_row["scl_path"])
-    reflectance_after = data_path / str(after_row["reflectance_path"])
-    scl_after_path = data_path / str(after_row["scl_path"])
+    try:
+        reflectance_before = _scene_path(data_path, before_row["reflectance_path"])
+        scl_before_path = _scene_path(data_path, before_row["scl_path"])
+        reflectance_after = _scene_path(data_path, after_row["reflectance_path"])
+        scl_after_path = _scene_path(data_path, after_row["scl_path"])
+    except ValueError as exc:
+        result.status = "invalid_scene_path"
+        result.reason = str(exc)
+        return result
     for path in (
         reflectance_before,
         scl_before_path,

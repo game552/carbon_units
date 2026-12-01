@@ -208,6 +208,14 @@ def test_force_refreshes_without_prune_and_prune_removes_stale(session_factory):
             )
         )
         session.add(models.Catalog(relative_path="JUNK/file.tif"))
+        session.add(
+            models.DataFragment(
+                source_id="JUNK_SOURCE",
+                role="AGB",
+                tile_key="tile",
+                request_hash="a" * 16,
+            )
+        )
         session.commit()
 
         # force без prune: данные переписаны, лишние строки остаются.
@@ -231,6 +239,8 @@ def test_force_refreshes_without_prune_and_prune_removes_stale(session_factory):
         assert session.get(models.Aoi, "JUNK_AOI") is None
         assert session.get(models.Source, "JUNK_SOURCE") is None
         assert session.get(models.Parameter, "JUNK_PARAM") is None
+        # Фрагменты источника, которого больше нет, удалены до prune sources.
+        assert session.query(models.DataFragment).count() == 0
 
 
 def test_missing_data_dir_raises_clear_error(session_factory, tmp_path):

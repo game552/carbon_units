@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -237,6 +238,41 @@ def pixel_areas_ha(
 
     out[row_off : row_off + rows, col_off : col_off + cols] = areas
     return out
+
+
+@lru_cache(maxsize=128)
+def _pixel_areas_ha_cached(
+    transform: tuple[float, ...],
+    shape: tuple[int, int],
+    polygon_wkb_hex: str,
+    raster_crs: str,
+) -> np.ndarray:
+    """Кэшированная версия :func:`pixel_areas_ha` (массив only-read)."""
+    polygon = shapely.wkb.loads(bytes.fromhex(polygon_wkb_hex))
+    return pixel_areas_ha(
+        Affine(*transform), shape, polygon, raster_crs=raster_crs
+    )
+
+
+def pixel_areas_ha_cached(
+    transform: Affine,
+    shape: tuple[int, int],
+    polygon: BaseGeometry,
+    *,
+    raster_crs: CRS | str = "EPSG:4326",
+) -> np.ndarray:
+    """Площади пикселей с кэшем по сетке и полигону.
+
+    Возвращённый массив **нельзя менять на месте**: он общий для всех
+    вызовов с той же сеткой/полигоном. Читатели делают новые массивы
+    (``np.where``/``np.zeros``) и не мутируют результат.
+    """
+    return _pixel_areas_ha_cached(
+        tuple(float(value) for value in transform)[:6],
+        (int(shape[0]), int(shape[1])),
+        polygon.wkb_hex,
+        str(CRS.from_user_input(raster_crs)),
+    )
 
 
 def _candidate_window(

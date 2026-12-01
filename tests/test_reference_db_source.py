@@ -287,3 +287,28 @@ def test_from_db_raises_on_missing_geometry(session_factory: sessionmaker):
         with pytest.raises(ReferenceDataUnavailable) as exc:
             ReferenceData.from_db(session)
         assert "AOI" in exc.value.reason
+
+
+@requires_data
+def test_from_db_caches_per_engine_and_reference_generation():
+    """ReferenceData кэшируется по движку; новый импорт сбрасывает кэш."""
+    from app.db.session import make_engine
+
+    engine = make_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        with factory() as session:
+            repository.ensure_reference_data(session=session)
+            session.commit()
+
+            first = ReferenceData.from_db(session)
+            second = ReferenceData.from_db(session)
+            assert second is first
+
+            repository.ensure_reference_data(session=session, force=True)
+            session.commit()
+            third = ReferenceData.from_db(session)
+            assert third is not first
+    finally:
+        engine.dispose()

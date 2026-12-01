@@ -27,6 +27,13 @@ from app.db.base import Base
 POLYGON = box(32.92, 56.60, 32.94, 56.62)
 
 
+@pytest.fixture(autouse=True)
+def _network_opt_in(monkeypatch):
+    """Материализация в тестах идёт с явно включённой сетью/лицензией."""
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "1")
+    monkeypatch.setenv("CCI_LICENSE_ACCEPTED", "1")
+
+
 @pytest.fixture()
 def session() -> Session:
     """In-memory SQLite с источниками, на которые ссылается провенанс."""
@@ -148,6 +155,53 @@ def test_materialize_cci_schema_and_stock_compat(tmp_path, session, monkeypatch)
     assert len(opened) == calls_before  # повтор не ходит в сеть
     total = session.scalar(select(func.count()).select_from(models.DataFragment))
     assert total == 2
+
+
+def test_materialize_cci_falls_back_to_mirror(tmp_path, monkeypatch):
+    """Сбой первого зеркала CCI переключает чтение на следующее."""
+    transform = Affine(0.0008888888888888889, 0.0, 32.9, 0.0, -0.0008888888888888889, 56.65)
+    shape = (60, 60)
+    agb_path = _write_tile(
+        tmp_path / "mirror_agb.tif",
+        np.full((1, *shape), 100, dtype=np.uint16),
+        crs="EPSG:4326", transform=transform, dtype="uint16", descriptions=("AGB",),
+    )
+    sd_path = _write_tile(
+        tmp_path / "mirror_sd.tif",
+        np.full((1, *shape), 10, dtype=np.uint16),
+        crs="EPSG:4326", transform=transform, dtype="uint16", descriptions=("AGB_SD",),
+    )
+    monkeypatch.setenv(
+        "CCI_URL_MIRRORS",
+        "https://broken.example/{year}/{tile}_{role}.tif,"
+        "https://mirror.example/{year}/{tile}_{role}.tif",
+    )
+    agb_candidates = download.href_candidates(
+        "CCI_V7", "AGB", "N60E030", years=[2019]
+    )[0]
+    sd_candidates = download.href_candidates(
+        "CCI_V7", "AGB_SD", "N60E030", years=[2019]
+    )[0]
+    mapping = {
+        agb_candidates[1]: agb_path,
+        sd_candidates[1]: sd_path,
+    }
+    opened: list[str] = []
+
+    def fake_open(url):
+        opened.append(url)
+        if "broken.example" in url:
+            raise download.DownloadError("первое зеркало недоступно")
+        return rasterio.open(mapping[url])
+
+    monkeypatch.setattr(download, "open_remote", fake_open)
+
+    paths = clip.materialize_cci(tmp_path / "requests", "RU_TVER_01", POLYGON, [2019])
+    assert len(paths) == 1
+    assert agb_candidates[0] in opened
+    assert agb_candidates[1] in opened
+    with rasterio.open(paths[0]) as src:
+        assert src.count == 2
 
 
 def test_materialize_cci_rejects_bad_aoi(tmp_path, monkeypatch):

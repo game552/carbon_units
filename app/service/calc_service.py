@@ -22,7 +22,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from functools import lru_cache
@@ -65,6 +64,8 @@ from app.core.changes import changes_features
 from app.core.geometry import load_polygon, polygon_area_ha, split_by_aoi
 from app.core.methodology import area_warnings, methodology_info
 from app.core.params import load_params
+from app.core.redact import dedupe as _dedupe
+from app.core.redact import short_reason as _short_reason
 from app.core.reference import (
     AREAS_FILENAME,
     BASELINE_RELPATH,
@@ -751,66 +752,88 @@ def _build_stock(stocks: Mapping[str, Sequence[YearlyStock]] | None) -> StockInf
         return StockInfo(current_tc_ha=None, year=CCI_LAST_YEAR, total_tc=None)
 
 
+def _total_tc(parts: Sequence[_PartData], year: int) -> float:
+    """Суммарная масса углерода частей за год (наблюдение или сценарий)."""
+    return sum(part.total_tc(year) or 0.0 for part in parts)
+
+
 def _build_yearly(
     parts: Sequence[_PartData],
     stocks: Mapping[str, Sequence[YearlyStock]] | None,
+    year_start: int,
     year_end: int,
     params: Params,
     *,
     extend: bool,
 ) -> YearlySeries:
-    """Годовой ряд: наблюдения 2019–2024 и (при прогнозе) сценарий до ``year_end``.
+    """Годовой ряд за запрошенный период (наблюдения и, при прогнозе, сценарий).
 
-    Первая точка ряда имеет нулевые ``delta_tc_ha``/``emissions_t_co2e``;
-    накопленные величины лежат отдельно и не смешиваются с годовыми.
+    Ряд обрезается по ``[year_start, year_end]``: отчёт за 2019–2020 не должен
+    показывать накопленное за 2019–2024. Первая точка ряда имеет нулевые
+    ``delta_tc_ha``/``emissions_t_co2e``; накопленные величины лежат отдельно.
     Без наблюдений ряд пуст — подставлять нулевые годы не нужно.
     """
+    empty = YearlySeries(
+        points=[],
+        cumulative_delta_tc_ha=0.0,
+        cumulative_emissions_t_co2e=0.0,
+    )
     if stocks is None:
-        return YearlySeries(
-            points=[],
-            cumulative_delta_tc_ha=0.0,
-            cumulative_emissions_t_co2e=0.0,
-        )
+        return empty
 
     try:
         observed = build_yearly_series(stocks, c_to_co2=params.c_to_co2)
     except StockError:
-        return YearlySeries(
-            points=[],
-            cumulative_delta_tc_ha=0.0,
-            cumulative_emissions_t_co2e=0.0,
-        )
+        return empty
 
     points = list(observed.points)
-    first_total = sum(part.series[CCI_FIRST_YEAR].total_tc for part in parts)
-    last_total = sum(part.series[CCI_LAST_YEAR].total_tc for part in parts)
     total_area = sum(part.area_ha for part in parts)
-    prev_stock = points[-1].stock_tc_ha
-    prev_total = last_total
 
     if extend and year_end > CCI_LAST_YEAR:
         for year in range(CCI_LAST_YEAR + 1, year_end + 1):
-            total = sum(part.total_tc(year) or 0.0 for part in parts)
+            total = _total_tc(parts, year)
             raw_stock = total / total_area if total_area > 0 else 0.0
-            # Клампим один раз: и в точке, и в накопленном prev_stock, иначе
-            # delta не равна разности соседних stock на границе нуля.
-            stock_tc_ha = max(0.0, raw_stock)
             points.append(
                 YearlyPoint(
                     year=year,
-                    stock_tc_ha=stock_tc_ha,
-                    delta_tc_ha=stock_tc_ha - prev_stock,
-                    emissions_t_co2e=-(total - prev_total) * params.c_to_co2,
+                    stock_tc_ha=max(0.0, raw_stock),
+                    delta_tc_ha=0.0,
+                    emissions_t_co2e=0.0,
                 )
             )
-            prev_stock = stock_tc_ha
-            prev_total = total
-        last_total = prev_total
 
+    first_year = max(int(year_start), CCI_FIRST_YEAR)
+    points = [point for point in points if first_year <= point.year <= int(year_end)]
+    if not points:
+        return empty
+
+    rebuilt: list[YearlyPoint] = []
+    prev_stock: float | None = None
+    prev_total = 0.0
+    for point in points:
+        total = _total_tc(parts, point.year)
+        if prev_stock is None:
+            delta_tc_ha = 0.0
+            emissions = 0.0
+        else:
+            delta_tc_ha = point.stock_tc_ha - prev_stock
+            emissions = -(total - prev_total) * params.c_to_co2
+        rebuilt.append(
+            YearlyPoint(
+                year=point.year,
+                stock_tc_ha=point.stock_tc_ha,
+                delta_tc_ha=delta_tc_ha,
+                emissions_t_co2e=emissions,
+            )
+        )
+        prev_stock = point.stock_tc_ha
+        prev_total = total
+
+    first_total = _total_tc(parts, rebuilt[0].year)
     return YearlySeries(
-        points=points,
-        cumulative_delta_tc_ha=points[-1].stock_tc_ha - points[0].stock_tc_ha,
-        cumulative_emissions_t_co2e=-(last_total - first_total) * params.c_to_co2,
+        points=rebuilt,
+        cumulative_delta_tc_ha=rebuilt[-1].stock_tc_ha - rebuilt[0].stock_tc_ha,
+        cumulative_emissions_t_co2e=-(prev_total - first_total) * params.c_to_co2,
     )
 
 
@@ -914,49 +937,12 @@ def _price_or_none(value: Any) -> float | None:
     return price
 
 
-# Абсолютные пути в текстах исключений: в отчёт попадает только имя файла.
-_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s;,'\"()]+")
-_POSIX_PATH_RE = re.compile(r"(?<![:/\w])/(?:[^\s;,'\"()]+/)+[^\s;,'\"()]+")
-# Подпись/SAS в query удалённого URL не должна попадать в отчёт.
-_URL_QUERY_RE = re.compile(r"(?P<base>https?://[^\s\"'<>?]+)\?[^\s\"'<>]*")
-
-
-def _mask_query(text: str) -> str:
-    """Маскирует query у http(s)-URL: ``?...`` → ``?…`` (без SAS/подписи)."""
-    return _URL_QUERY_RE.sub(r"\g<base>?…", text)
-
-
-def _short_reason(text: str) -> str:
-    """Убирает абсолютные пути и подписанные query из причины статуса.
-
-    Полный текст исключения пишется в лог; в отчёте путь и SAS-параметры
-    раскрывать незачем и небезопасно, поэтому от пути остаётся только
-    ``basename``, а query URL маскируется.
-    """
-    def _basename(match: re.Match[str]) -> str:
-        value = match.group(0).rstrip(".,:;")
-        try:
-            name = Path(value).name
-        except (OSError, ValueError):
-            return value
-        return name or value
-
-    shortened = _WINDOWS_PATH_RE.sub(_basename, text)
-    shortened = _POSIX_PATH_RE.sub(_basename, shortened)
-    return _mask_query(shortened)
-
-
 # --------------------------------------------------------------------------
 # Синтетические части вне AOI (сетевой конвейер E2b-2)
 # --------------------------------------------------------------------------
 
 # Крошечные осколки разности «запрос минус AOI» не запускают конвейер.
 MIN_REMOTE_AREA_HA = remote_part.MIN_REMOTE_AREA_HA
-
-
-def _dedupe(values: Sequence[str]) -> list[str]:
-    """Стабильная дедупликация строк с сохранением порядка."""
-    return list(dict.fromkeys(value for value in values if value))
 
 
 def _merge_sources(
@@ -1702,6 +1688,7 @@ def calculate(
     yearly = _build_yearly(
         parts,
         stocks,
+        request.year_start,
         request.year_end,
         params,
         # Наблюдённые точки 2019–2024 реальны и не зависят от Q/uncertainty:

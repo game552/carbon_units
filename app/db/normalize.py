@@ -86,6 +86,11 @@ def _json_loads(value: str | None, default: Any = None) -> Any:
         return default
 
 
+# Публичные алиасы для соседнего репозитория: один канонический JSON-хелпер.
+json_dumps = _json_dumps
+json_loads = _json_loads
+
+
 def _serialize_datetime(value: Any) -> str | None:
     """Метка времени отчёта строкой (колонка ``computed_at``, до 40 символов)."""
     if value is None:

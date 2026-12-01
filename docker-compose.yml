@@ -16,6 +16,14 @@ services:
       - "${BIND_ADDR:-127.0.0.1}:${API_PORT:-8000}:8000"
     environment:
       DATABASE_URL: "sqlite:////app/var/app.db"
+      # Сеть и лицензия выключены по умолчанию; включайте осознанно в .env.
+      DOWNLOAD_ENABLED: "${DOWNLOAD_ENABLED:-0}"
+      CCI_LICENSE_ACCEPTED: "${CCI_LICENSE_ACCEPTED:-0}"
+      # Зеркала источников (необязательно; через запятую).
+      CCI_URL_MIRRORS: "${CCI_URL_MIRRORS:-}"
+      GFC_URL_MIRRORS: "${GFC_URL_MIRRORS:-}"
+      MODIS_STAC_URLS: "${MODIS_STAC_URLS:-}"
+      MODIS_SIGN_URLS: "${MODIS_SIGN_URLS:-}"
     volumes:
       # Данные проекта — только чтение: контейнер не может их изменить.
       - ./app/data:/app/app/data:ro

@@ -157,6 +157,26 @@ def test_forecast_is_partial_and_scenario(data_dir: Path):
 
 
 @requires_data
+@pytest.mark.parametrize("year_start,year_end", [(2019, 2020), (2020, 2022)])
+def test_yearly_series_matches_requested_period(
+    data_dir: Path, year_start: int, year_end: int
+):
+    """Годовой ряд и накопленное считаются только за запрошенный период."""
+    geometry = _aoi_geometry(data_dir, "RU_TVER_01")
+    report = calculate(_request(geometry, year_start, year_end, ["RU_TVER_01"]))
+
+    assert [point.year for point in report.yearly.points] == list(
+        range(year_start, year_end + 1)
+    )
+    first = report.yearly.points[0]
+    assert first.delta_tc_ha == 0.0
+    assert first.emissions_t_co2e == 0.0
+    assert report.yearly.cumulative_delta_tc_ha == pytest.approx(
+        report.yearly.points[-1].stock_tc_ha - report.yearly.points[0].stock_tc_ha
+    )
+
+
+@requires_data
 def test_calculate_and_save_roundtrip(session, data_dir: Path):
     """Обёртка сохраняет отчёт, и он читается из БД без потерь."""
     geometry = _aoi_geometry(data_dir, "RU_TVER_01")
@@ -466,6 +486,7 @@ def test_projected_stock_is_clamped_before_delta():
     yearly = calc_service._build_yearly(
         [part],
         {"SYNTH": [series[year] for year in sorted(series)]},
+        2019,
         2026,
         calc_service.Params(),
         extend=True,

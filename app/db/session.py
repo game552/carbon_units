@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from uuid import uuid4
 
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.engine import make_url
@@ -81,15 +82,18 @@ def _ensure_parent_dir(url: str) -> None:
     Path(database).expanduser().parent.mkdir(parents=True, exist_ok=True)
 
 
-def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
-    """Включает ``PRAGMA foreign_keys=ON`` для каждого SQLite-соединения.
+def _configure_sqlite(dbapi_connection, _connection_record) -> None:
+    """Настройки каждого SQLite-соединения: FK, WAL и ожидание блокировки.
 
-    По умолчанию SQLite не проверяет внешние ключи; без этого дочерние
-    таблицы ``calc_*`` не удалялись бы по ``ON DELETE CASCADE``.
+    ``foreign_keys`` нужен для ``ON DELETE CASCADE``; WAL позволяет читать
+    историю во время записи расчёта, ``busy_timeout`` ждёт освобождения
+    блокировки вместо мгновенной ошибки ``database is locked``.
     """
     cursor = dbapi_connection.cursor()
     try:
         cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
     finally:
         cursor.close()
 
@@ -103,15 +107,18 @@ def make_engine(url: str | None = None) -> Engine:
     url = get_database_url() if url is None else url
     kwargs: dict = {}
     if make_url(url).get_backend_name() == "sqlite":
-        kwargs["connect_args"] = {"check_same_thread": False}
+        kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
         if is_memory_url(url):
             kwargs["poolclass"] = StaticPool
         else:
             _ensure_parent_dir(url)
     engine = create_engine(url, **kwargs)
+    # Уникальная метка движка: кэш справочников не должен переезжать между
+    # базами при переиспользовании id объекта в тестах/процессе.
+    engine._cache_token = uuid4().hex  # type: ignore[attr-defined]
     if engine.dialect.name == "sqlite":
-        # Внешние ключи (CASCADE у calc_*) включаются на каждом соединении.
-        event.listen(engine, "connect", _enable_sqlite_foreign_keys)
+        # Внешние ключи, WAL и таймаут блокировки — на каждом соединении.
+        event.listen(engine, "connect", _configure_sqlite)
     return engine
 
 
