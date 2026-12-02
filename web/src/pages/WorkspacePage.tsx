@@ -29,9 +29,8 @@ import type { Geometry, Position, Report, Status } from '../types';
 
 type Tab = 'history' | 'new';
 type Mode = 'aoi' | 'manual';
-type Tool = 'rectangle' | 'polygon';
-// Вариант геометрии в компактном переключателе: AOI, свободный контур или прямоугольник.
-type GeometryChoice = 'aoi' | 'polygon' | 'rectangle';
+// Вариант геометрии в компактном переключателе: AOI или прямоугольник.
+type GeometryChoice = 'aoi' | 'rectangle';
 
 const DEFAULT_GEOMETRY_OBJ: Geometry = {
   type: 'Polygon',
@@ -180,7 +179,6 @@ export default function WorkspacePage() {
   const [background, setBackground] = useState(false);
   const [selected, setSelected] = useState<string[]>(['RU_TVER_01', 'RU_VOLOGDA_02']);
   const [mode, setMode] = useState<Mode>('aoi');
-  const [tool, setTool] = useState<Tool>('rectangle');
   const [manualGeometry, setManualGeometry] = useState<Geometry | null>(DEFAULT_GEOMETRY_OBJ);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -378,7 +376,7 @@ export default function WorkspacePage() {
       // Резервный GET по bbox допустим только для прямоугольника, где bbox
       // совпадает с геометрией; в остальных случаях превью просто скрываем.
       const fallbackBbox =
-        mode === 'manual' && tool === 'rectangle' ? geometryBbox(geometry) : null;
+        mode === 'manual' ? geometryBbox(geometry) : null;
       fetchCoverageGeometry(geometry, controller.signal)
         .catch((reason: unknown) => {
           if (controller.signal.aborted) return null;
@@ -416,8 +414,7 @@ export default function WorkspacePage() {
     [coverage],
   );
 
-  const geometryChoice: GeometryChoice =
-    mode === 'aoi' ? 'aoi' : tool === 'rectangle' ? 'rectangle' : 'polygon';
+  const geometryChoice: GeometryChoice = mode === 'aoi' ? 'aoi' : 'rectangle';
 
   const toggleAoi = (aoi: string) => {
     setSelected((current) =>
@@ -441,14 +438,12 @@ export default function WorkspacePage() {
       base = aoiGeometry ?? manualGeometry;
     }
 
-    const nextTool: Tool = choice === 'rectangle' ? 'rectangle' : 'polygon';
     let next = base;
-    if (next && nextTool === 'rectangle') {
+    if (next) {
       const bbox = geometryBbox(next);
       if (bbox) next = bboxPolygon(bbox);
     }
     if (next) setManualGeometry(next);
-    setTool(nextTool);
     setMode('manual');
   };
 
@@ -624,7 +619,7 @@ export default function WorkspacePage() {
           selectableAois={mode === 'aoi' && editing}
           onAoiToggle={toggleAoi}
           selectedIds={mapSelectedIds}
-          tool={tool}
+          tool="rectangle"
           coverage={editing ? coveragePreview : null}
           changes={changeFeatures}
           focusKey={mapFocusKey}
@@ -755,7 +750,6 @@ export default function WorkspacePage() {
                 <Seg
                   options={[
                     { key: 'aoi', label: 'По AOI' },
-                    { key: 'polygon', label: 'Свободный контур' },
                     { key: 'rectangle', label: 'Прямоугольник' },
                   ]}
                   value={geometryChoice}
@@ -764,9 +758,7 @@ export default function WorkspacePage() {
                 <p className="hint">
                   {mode === 'aoi'
                     ? 'Площадь и единицы меняются сразу при выборе участков — геометрия собирается из их полигонов.'
-                    : tool === 'rectangle'
-                      ? 'Потяните по карте от угла к противоположному; затем углы можно двигать, площадь считается сразу.'
-                      : 'Клики добавляют вершины, «Завершить» замыкает контур. Выбранные AOI вне контура в расчёт не попадут.'}
+                    : 'Потяните по карте от угла к противоположному; затем углы можно двигать, площадь считается сразу.'}
                 </p>
               </div>
 

@@ -71,6 +71,8 @@ def main() -> int:
             "https://ladsweb.modaps.eosdis.nasa.gov/archive/allData/61/MCD64A1/",
             timeout,
         ),
+        _range_check("Global Forest Watch", "https://data.globalforestwatch.org", timeout),
+        _range_check("ESA MAAP", "https://portal.maap.eo.esa.int", timeout),
     ]
     return 0 if all(results) else 1
 
