@@ -32,6 +32,7 @@ from typing import Any, Mapping
 import numpy as np
 import shapely
 from pyproj import CRS, Transformer
+from shapely import wkb
 from rasterio.transform import Affine
 from rasterio.windows import from_bounds
 from shapely.geometry import shape as geojson_shape
@@ -248,7 +249,7 @@ def _pixel_areas_ha_cached(
     raster_crs: str,
 ) -> np.ndarray:
     """Кэшированная версия :func:`pixel_areas_ha` (массив only-read)."""
-    polygon = shapely.wkb.loads(bytes.fromhex(polygon_wkb_hex))
+    polygon = wkb.loads(bytes.fromhex(polygon_wkb_hex))
     return pixel_areas_ha(
         Affine(*transform), shape, polygon, raster_crs=raster_crs
     )

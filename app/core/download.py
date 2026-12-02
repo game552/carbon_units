@@ -238,31 +238,16 @@ def href_candidates(
 ) -> list[list[str]]:
     """Варианты URL по каждому году/айтему: первый — основной, далее зеркала.
 
-    В отличие от :func:`build_hrefs`, возвращает все зеркала для каждого
-    элемента, чтобы ``clip`` мог переключиться на другое зеркало при сбое.
+    Порядок провайдеров задаётся env (``CCI_PROVIDER_ORDER`` и т.п.) и
+    реализован в :mod:`app.core.providers`; здесь оставлена совместимая
+    обёртка для ``clip`` и внешнего кода.
     """
-    if source_id == CCI_SOURCE_ID:
-        if years is None:
-            raise ValueError("для CCI необходимо передать years")
-        templates = _templates(source_id)
-        return [
-            [_cci_href(year, role, tile_key, template) for template in templates]
-            for year in years
-        ]
+    # Ленивый импорт: providers зависит от download (константы/примитивы).
+    from app.core import providers
 
-    if source_id == GFC_SOURCE_ID:
-        templates = _templates(source_id)
-        return [[_gfc_href(role, tile_key, template) for template in templates]]
-
-    if source_id == MODIS_SOURCE_ID:
-        if dates is None:
-            raise ValueError("для MODIS необходимо передать dates")
-        return [
-            modis_asset_hrefs(entry, role, tile_key=tile_key)
-            for entry in dates
-        ]
-
-    raise ValueError(f"неизвестный источник {source_id!r}")
+    return providers.href_candidates(
+        source_id, role, tile_key, years=years, dates=dates
+    )
 
 
 def modis_asset_hrefs(
@@ -279,7 +264,7 @@ def modis_asset_hrefs(
     else:
         item_id = str(item)
     date_token, tile, prodtime = _parse_modis_item_id(item_id)
-    return [_modis_href(item_id, tile_key or tile, date_token, prodtime, asset)]
+    return [_modis_href(item_id, tile, date_token, prodtime, asset)]
 
 
 # --------------------------- подпись MODIS ---------------------------
@@ -330,11 +315,12 @@ def _trim_sign_cache(now: float) -> None:
 
 
 def sign_modis(href: str) -> str:
-    """Подписывает href через первую доступную конечную точку подписи.
+    """Подписывает href через провайдеров MODIS в порядке env.
 
-    Конечные точки берутся из ``MODIS_SIGN_URLS`` (по умолчанию Planetary
-    Computer). Если одна недоступна, пробуется следующая; подпись кэшируется
-    в памяти до ``msft:expiry``. При ``DOWNLOAD_ENABLED=0`` — :class:`DownloadError`.
+    Конечные точки подписи выбираются :mod:`app.core.providers`
+    (``MODIS_PROVIDER_ORDER``; по умолчанию Planetary Computer, затем
+    custom-зеркала). Подпись кэшируется в памяти до ``msft:expiry``.
+    При ``DOWNLOAD_ENABLED=0`` — :class:`DownloadError`.
     """
     ensure_network_enabled()
     now = time.time()
@@ -342,30 +328,16 @@ def sign_modis(href: str) -> str:
     if cached is not None and cached[1] - _SIGN_MARGIN > now:
         return cached[0]
 
-    last_error: DownloadError | None = None
-    license_error: LicenseNotAccepted | None = None
-    for url in settings.modis_sign_urls((PC_SIGN_URL,)):
-        try:
-            signed = _sign_once(url, href)
-        except LicenseNotAccepted as exc:
-            license_error = exc
-            continue
-        except DownloadError as exc:
-            last_error = exc
-            continue
-        expiry = _signed_expiry(signed)
-        if expiry is None:
-            expiry = now + _SIGN_FALLBACK_TTL
-        _SIGN_CACHE[href] = (signed, expiry)
-        _trim_sign_cache(now)
-        return signed
+    # Ленивый импорт: providers зависит от download (константы/примитивы).
+    from app.core import providers
 
-    if license_error is not None:
-        raise license_error
-    if last_error is not None:
-        raise last_error
-    raise DownloadError("не удалось подписать URL MODIS: нет конечных точек подписи")
-
+    signed = providers.sign(href)
+    expiry = _signed_expiry(signed)
+    if expiry is None:
+        expiry = now + _SIGN_FALLBACK_TTL
+    _SIGN_CACHE[href] = (signed, expiry)
+    _trim_sign_cache(now)
+    return signed
 
 
 # --------------------------- HTTP / COG ---------------------------
@@ -420,20 +392,21 @@ def open_remote(url: str) -> rasterio.DatasetReader:
         raise DownloadError(f"не удалось открыть удалённый растр {url}: {exc}") from exc
 
 
-def _search_modis_once(url: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """Один запрос STAC; возвращает нормализованные айтемы."""
-    timeout = settings.download_timeout()
-    try:
-        response = httpx.post(
-            url, json=payload, timeout=timeout, follow_redirects=True
-        )
-    except httpx.HTTPError as exc:
-        raise _http_error(exc, url) from exc
-    _check_status(response.status_code, url)
-    try:
-        features = response.json().get("features", [])
-    except (ValueError, AttributeError) as exc:
-        raise DownloadError(f"некорректный ответ STAC {url}: {exc}") from exc
+def _next_modis_link(payload: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Ссылка ``rel=next`` из ответа STAC (если есть)."""
+    links = payload.get("links")
+    if not isinstance(links, list):
+        return None
+    for link in links:
+        if isinstance(link, Mapping) and link.get("rel") == "next" and link.get("href"):
+            return link
+    return None
+
+
+def _extract_modis_items(features: Any) -> list[dict[str, Any]]:
+    """Нормализует ``features`` STAC-ответа в список айтемов."""
+    if not isinstance(features, list):
+        return []
     items: list[dict[str, Any]] = []
     for feature in features:
         if not isinstance(feature, Mapping):
@@ -446,6 +419,59 @@ def _search_modis_once(url: str, payload: dict[str, Any]) -> list[dict[str, Any]
     return items
 
 
+def _search_modis_once(url: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Запрос STAC с пагинацией по ``links[rel=next]``."""
+    timeout = settings.download_timeout()
+    items: list[dict[str, Any]] = []
+    next_url: str | None = url
+    next_payload: dict[str, Any] = payload
+    method = "POST"
+    for _page in range(50):
+        try:
+            if method == "POST":
+                response = httpx.post(
+                    next_url, json=next_payload, timeout=timeout, follow_redirects=True
+                )
+            else:
+                response = httpx.get(
+                    next_url, timeout=timeout, follow_redirects=True
+                )
+        except httpx.HTTPError as exc:
+            raise _http_error(exc, next_url) from exc
+        _check_status(response.status_code, next_url)
+        try:
+            data = response.json()
+        except (ValueError, AttributeError) as exc:
+            raise DownloadError(
+                f"некорректный ответ STAC {next_url}: {exc}"
+            ) from exc
+        if not isinstance(data, Mapping):
+            raise DownloadError(f"некорректный ответ STAC {next_url}: не объект")
+        items.extend(_extract_modis_items(data.get("features")))
+        link = _next_modis_link(data)
+        if link is None:
+            return items
+        next_url = str(link["href"])
+        next_payload = dict(link.get("body") or payload)
+        method = str(link.get("method") or "GET").upper()
+    raise DownloadError(f"STAC {url}: слишком много страниц пагинации")
+
+
+def _modis_search_payload(
+    bbox: Sequence[float],
+    date_start: str,
+    date_end: str,
+    limit: int,
+) -> dict[str, Any]:
+    """Тело STAC-запроса айтемов ``modis-64A1-061``."""
+    return {
+        "collections": [MODIS_COLLECTION],
+        "bbox": [float(value) for value in bbox],
+        "datetime": f"{date_start}/{date_end}",
+        "limit": int(limit),
+    }
+
+
 def search_modis_items(
     bbox: Sequence[float],
     date_start: str,
@@ -453,38 +479,17 @@ def search_modis_items(
     *,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
-    """Ищет айтемы ``modis-64A1-061`` в STAC, перебирая зеркала.
+    """Ищет айтемы ``modis-64A1-061`` в STAC, перебирая провайдеров.
 
-    Конечные точки — ``MODIS_STAC_URLS`` (по умолчанию Planetary Computer).
-    Если одна недоступна, пробуется следующая; пустой ответ не считается
-    успехом, пока есть непроверенные зеркала.
+    Порядок провайдеров (Planetary Computer, custom-зеркала, резерв) задаётся
+    ``MODIS_PROVIDER_ORDER`` и реализован в :mod:`app.core.providers`. Если
+    все провайдеры недоступны — :class:`DownloadError`.
     """
     ensure_network_enabled()
-    payload = {
-        "collections": [MODIS_COLLECTION],
-        "bbox": [float(value) for value in bbox],
-        "datetime": f"{date_start}/{date_end}",
-        "limit": int(limit),
-    }
-    last_error: DownloadError | None = None
-    license_error: LicenseNotAccepted | None = None
-    for url in settings.modis_stac_urls((PC_STAC_SEARCH_URL,)):
-        try:
-            items = _search_modis_once(url, payload)
-        except LicenseNotAccepted as exc:
-            license_error = exc
-            continue
-        except DownloadError as exc:
-            last_error = exc
-            continue
-        if items:
-            return items
-    if last_error is not None:
-        raise last_error
-    if license_error is not None:
-        raise license_error
-    return []
+    # Ленивый импорт: providers зависит от download (константы/примитивы).
+    from app.core import providers
 
+    return providers.search_items(bbox, date_start, date_end, limit=limit)
 
 
 __all__ = [

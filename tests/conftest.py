@@ -17,6 +17,9 @@ from sqlalchemy.pool import StaticPool
 # Тесты не должны дёргать авто-сидинг справочников при старте приложения:
 # это писало бы в БД и зависело от наличия app/data.
 os.environ["AUTO_SEED_REFERENCE"] = "0"
+# In-process воркер заданий в тестах выключен: фоновый поток не должен
+# конкурировать за БД и мешать детерминированным проверкам.
+os.environ["JOB_WORKER_ENABLED"] = "0"
 
 from app.api.deps import get_session  # noqa: E402  (env задан до импорта app)
 from app.api.main import app  # noqa: E402

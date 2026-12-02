@@ -23,11 +23,24 @@
   вне AOI, га (по умолчанию ``20000``). Больше — доменная ошибка, а не 500.
 * ``REMOTE_MAX_PARTS`` — максимальное число частей «остатка» запроса вне AOI
   (по умолчанию ``4``). Больше — доменная ошибка, конвейер не запускается.
+* ``REMOTE_MAX_TILES`` — максимум тайлов на продукт в одном расчёте
+  (по умолчанию ``64``), защита от гигантских мозаик.
+* ``REMOTE_MAX_AREA_HA_ASYNC``/``REMOTE_MAX_PARTS_ASYNC``/
+  ``REMOTE_MAX_TILES_ASYNC`` — лимиты для ``POST /calculate/async`` и
+  воркера (по умолчанию больше синхронных).
 * ``REMOTE_CACHE_TTL_DAYS`` — срок хранения подкаталогов ``REQUESTS_DIR``,
   дни (по умолчанию ``14``). Старше — удаляются best-effort при подготовке.
+* ``JOB_WORKER_ENABLED`` — ``1``/``0`` (по умолчанию ``1``): in-process
+  воркер асинхронных заданий ``POST /calculate/async``.
+* ``JOB_POLL_SECONDS`` — пауза между опросами очереди заданий, секунды
+  (по умолчанию ``5``).
 * ``CCI_URL_MIRRORS``/``GFC_URL_MIRRORS`` — URL-шаблоны зеркал (через
   запятую). ``MODIS_STAC_URLS``/``MODIS_SIGN_URLS`` — конечные точки
   STAC-поиска и подписи MODIS. При сбое источника пробуется следующая.
+* ``CCI_PROVIDER_ORDER``/``GFC_PROVIDER_ORDER``/``MODIS_PROVIDER_ORDER`` —
+  порядок провайдеров-агрегаторов через запятую (E2). По умолчанию основной
+  провайдер, затем ``custom`` (зеркала из ``*_MIRRORS``/``MODIS_*_URLS``),
+  для MODIS — ещё и конструируемый URL как резерв.
 """
 
 from __future__ import annotations
@@ -46,12 +59,28 @@ FRAGMENTS_DIR_ENV = "FRAGMENTS_DIR"
 REQUESTS_DIR_ENV = "REQUESTS_DIR"
 REMOTE_MAX_AREA_HA_ENV = "REMOTE_MAX_AREA_HA"
 REMOTE_MAX_PARTS_ENV = "REMOTE_MAX_PARTS"
+REMOTE_MAX_TILES_ENV = "REMOTE_MAX_TILES"
+REMOTE_MAX_AREA_HA_ASYNC_ENV = "REMOTE_MAX_AREA_HA_ASYNC"
+REMOTE_MAX_PARTS_ASYNC_ENV = "REMOTE_MAX_PARTS_ASYNC"
+REMOTE_MAX_TILES_ASYNC_ENV = "REMOTE_MAX_TILES_ASYNC"
 REMOTE_CACHE_TTL_DAYS_ENV = "REMOTE_CACHE_TTL_DAYS"
 # Зеркала источников (через запятую): URL-шаблоны CCI/GFC и STAC/подпись MODIS.
 CCI_URL_MIRRORS_ENV = "CCI_URL_MIRRORS"
 GFC_URL_MIRRORS_ENV = "GFC_URL_MIRRORS"
 MODIS_STAC_URLS_ENV = "MODIS_STAC_URLS"
 MODIS_SIGN_URLS_ENV = "MODIS_SIGN_URLS"
+# Порядок провайдеров-агрегаторов источников (E2).
+CCI_PROVIDER_ORDER_ENV = "CCI_PROVIDER_ORDER"
+GFC_PROVIDER_ORDER_ENV = "GFC_PROVIDER_ORDER"
+MODIS_PROVIDER_ORDER_ENV = "MODIS_PROVIDER_ORDER"
+# In-process воркер асинхронных заданий (E4).
+JOB_WORKER_ENABLED_ENV = "JOB_WORKER_ENABLED"
+JOB_POLL_SECONDS_ENV = "JOB_POLL_SECONDS"
+
+# Порядок провайдеров по умолчанию: основной агрегатор, затем custom-зеркала.
+DEFAULT_CCI_PROVIDER_ORDER = ("ceda", "custom")
+DEFAULT_GFC_PROVIDER_ORDER = ("gcs", "custom")
+DEFAULT_MODIS_PROVIDER_ORDER = ("planetary_computer", "custom", "constructed")
 
 # Значения по умолчанию.
 DEFAULT_DOWNLOAD_TIMEOUT = 60.0
@@ -59,7 +88,14 @@ DEFAULT_FRAGMENTS_DIR = _REPO_ROOT / "var" / "fragments"
 DEFAULT_REQUESTS_DIR = _REPO_ROOT / "var" / "requests"
 DEFAULT_REMOTE_MAX_AREA_HA = 20000.0
 DEFAULT_REMOTE_MAX_PARTS = 4
+DEFAULT_REMOTE_MAX_TILES = 64
+# Асинхронные задания рассчитаны на крупные полигоны: лимиты выше.
+DEFAULT_REMOTE_MAX_AREA_HA_ASYNC = 2_000_000.0
+DEFAULT_REMOTE_MAX_PARTS_ASYNC = 16
+DEFAULT_REMOTE_MAX_TILES_ASYNC = 256
 DEFAULT_REMOTE_CACHE_TTL_DAYS = 14.0
+# Пауза между опросами очереди заданий, секунды.
+DEFAULT_JOB_POLL_SECONDS = 5.0
 
 # Строки, означающие «ложь» в boolean-флагах (без учёта регистра).
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -129,6 +165,32 @@ def remote_max_parts() -> int:
     return _env_positive_int(REMOTE_MAX_PARTS_ENV, DEFAULT_REMOTE_MAX_PARTS)
 
 
+def remote_max_tiles() -> int:
+    """Максимум тайлов на продукт в одном расчёте (``REMOTE_MAX_TILES``)."""
+    return _env_positive_int(REMOTE_MAX_TILES_ENV, DEFAULT_REMOTE_MAX_TILES)
+
+
+def remote_max_area_ha_async() -> float:
+    """Максимальная площадь части для async-задания (``REMOTE_MAX_AREA_HA_ASYNC``)."""
+    return _env_positive_float(
+        REMOTE_MAX_AREA_HA_ASYNC_ENV, DEFAULT_REMOTE_MAX_AREA_HA_ASYNC
+    )
+
+
+def remote_max_parts_async() -> int:
+    """Максимум частей остатка для async-задания (``REMOTE_MAX_PARTS_ASYNC``)."""
+    return _env_positive_int(
+        REMOTE_MAX_PARTS_ASYNC_ENV, DEFAULT_REMOTE_MAX_PARTS_ASYNC
+    )
+
+
+def remote_max_tiles_async() -> int:
+    """Максимум тайлов на продукт для async-задания (``REMOTE_MAX_TILES_ASYNC``)."""
+    return _env_positive_int(
+        REMOTE_MAX_TILES_ASYNC_ENV, DEFAULT_REMOTE_MAX_TILES_ASYNC
+    )
+
+
 def remote_cache_ttl_days() -> float:
     """Срок хранения каталогов ``REQUESTS_DIR``, дни (``REMOTE_CACHE_TTL_DAYS``)."""
     return _env_positive_float(
@@ -173,6 +235,21 @@ def modis_sign_urls(default: tuple[str, ...]) -> tuple[str, ...]:
     return env_list(MODIS_SIGN_URLS_ENV, default)
 
 
+def cci_provider_order() -> tuple[str, ...]:
+    """Порядок провайдеров CCI (``CCI_PROVIDER_ORDER``)."""
+    return env_list(CCI_PROVIDER_ORDER_ENV, DEFAULT_CCI_PROVIDER_ORDER)
+
+
+def gfc_provider_order() -> tuple[str, ...]:
+    """Порядок провайдеров GFC (``GFC_PROVIDER_ORDER``)."""
+    return env_list(GFC_PROVIDER_ORDER_ENV, DEFAULT_GFC_PROVIDER_ORDER)
+
+
+def modis_provider_order() -> tuple[str, ...]:
+    """Порядок провайдеров MODIS (``MODIS_PROVIDER_ORDER``)."""
+    return env_list(MODIS_PROVIDER_ORDER_ENV, DEFAULT_MODIS_PROVIDER_ORDER)
+
+
 def fragments_dir() -> Path:
     """Корень каталога фрагментов (``FRAGMENTS_DIR`` или ``var/fragments``)."""
     return _env_path(FRAGMENTS_DIR_ENV, DEFAULT_FRAGMENTS_DIR)
@@ -183,11 +260,26 @@ def requests_dir() -> Path:
     return _env_path(REQUESTS_DIR_ENV, DEFAULT_REQUESTS_DIR)
 
 
+def job_worker_enabled() -> bool:
+    """Запускать ли in-process воркер заданий (``JOB_WORKER_ENABLED``, по умолчанию да)."""
+    return _env_flag(JOB_WORKER_ENABLED_ENV, True)
+
+
+def job_poll_seconds() -> float:
+    """Пауза между опросами очереди, секунды (``JOB_POLL_SECONDS``)."""
+    return _env_positive_float(JOB_POLL_SECONDS_ENV, DEFAULT_JOB_POLL_SECONDS)
+
+
 __all__ = [
     "CCI_LICENSE_ACCEPTED_ENV",
+    "CCI_PROVIDER_ORDER_ENV",
     "CCI_URL_MIRRORS_ENV",
+    "DEFAULT_CCI_PROVIDER_ORDER",
     "DEFAULT_DOWNLOAD_TIMEOUT",
     "DEFAULT_FRAGMENTS_DIR",
+    "DEFAULT_GFC_PROVIDER_ORDER",
+    "DEFAULT_JOB_POLL_SECONDS",
+    "DEFAULT_MODIS_PROVIDER_ORDER",
     "DEFAULT_REMOTE_CACHE_TTL_DAYS",
     "DEFAULT_REMOTE_MAX_AREA_HA",
     "DEFAULT_REMOTE_MAX_PARTS",
@@ -195,24 +287,41 @@ __all__ = [
     "DOWNLOAD_ENABLED_ENV",
     "DOWNLOAD_TIMEOUT_ENV",
     "FRAGMENTS_DIR_ENV",
+    "GFC_PROVIDER_ORDER_ENV",
     "GFC_URL_MIRRORS_ENV",
+    "JOB_POLL_SECONDS_ENV",
+    "JOB_WORKER_ENABLED_ENV",
+    "MODIS_PROVIDER_ORDER_ENV",
     "MODIS_SIGN_URLS_ENV",
     "MODIS_STAC_URLS_ENV",
     "REMOTE_CACHE_TTL_DAYS_ENV",
+    "REMOTE_MAX_AREA_HA_ASYNC_ENV",
     "REMOTE_MAX_AREA_HA_ENV",
+    "REMOTE_MAX_PARTS_ASYNC_ENV",
     "REMOTE_MAX_PARTS_ENV",
+    "REMOTE_MAX_TILES_ASYNC_ENV",
+    "REMOTE_MAX_TILES_ENV",
     "REQUESTS_DIR_ENV",
     "cci_license_accepted",
+    "cci_provider_order",
     "cci_url_mirrors",
     "download_enabled",
     "download_timeout",
     "env_list",
     "fragments_dir",
+    "gfc_provider_order",
     "gfc_url_mirrors",
+    "job_poll_seconds",
+    "job_worker_enabled",
+    "modis_provider_order",
     "modis_sign_urls",
     "modis_stac_urls",
     "remote_cache_ttl_days",
     "remote_max_area_ha",
+    "remote_max_area_ha_async",
     "remote_max_parts",
+    "remote_max_parts_async",
+    "remote_max_tiles",
+    "remote_max_tiles_async",
     "requests_dir",
 ]

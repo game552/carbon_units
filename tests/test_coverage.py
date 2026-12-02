@@ -1,7 +1,7 @@
-"""Тесты реестра покрытия и ``coverage_for_polygon`` (E1).
+"""Тесты реестра покрытия и ``coverage_for_polygon`` (E1, multi-tile).
 
-Сеть не используется: границы тайлов закреплены константами и проверяются
-на правдоподобие/ожидаемые значения.
+Сеть не используется: границы тайлов строятся реестром
+:mod:`app.core.tiles` и проверяются на ожидаемые значения.
 """
 
 from __future__ import annotations
@@ -9,31 +9,35 @@ from __future__ import annotations
 import json
 
 import pytest
-from shapely.geometry import GeometryCollection, MultiPolygon, box, shape
+from shapely.geometry import GeometryCollection, MultiPolygon, Polygon, box, shape
 
 from app.core.coverage import (
     PRODUCTS,
     PRODUCTS_BY_SOURCE,
     REGION_BBOX,
+    ProductCoverage,
+    TileSpec,
     coverage_for_polygon,
     select_tile,
     tiles_for_polygon,
 )
+from app.core import tiles
 from app.core.geometry import polygon_area_ha
 
 
 def test_registry_has_expected_products_and_region():
-    """Реестр содержит три продукта, а регион — пересечение 30–50/50–60."""
+    """Реестр содержит три продукта, общий регион — Россия+Европа."""
     assert [product.source_id for product in PRODUCTS] == [
         "CCI_V7",
         "GFC_2025_V113",
         "MODIS_MCD64A1_061",
     ]
-    assert REGION_BBOX == (30.0, 50.0, 50.0, 60.0)
-    assert PRODUCTS_BY_SOURCE["CCI_V7"].bounds == (30.0, 50.0, 50.0, 60.0)
-    assert PRODUCTS_BY_SOURCE["GFC_2025_V113"].bounds == (30.0, 50.0, 50.0, 60.0)
+    assert REGION_BBOX == (-180.0, 30.0, 180.0, 80.0)
+    assert PRODUCTS_BY_SOURCE["CCI_V7"].bounds == (-180.0, 30.0, 180.0, 80.0)
+    assert PRODUCTS_BY_SOURCE["GFC_2025_V113"].bounds == (-180.0, -60.0, 180.0, 80.0)
 
     for product in PRODUCTS:
+        assert product.tiles, f"у продукта {product.source_id} нет тайлов"
         for tile in product.tiles:
             west, south, east, north = tile.bounds
             assert -180.0 <= west < east <= 180.0
@@ -43,7 +47,7 @@ def test_registry_has_expected_products_and_region():
 
 
 def test_full_coverage_returns_requested_bbox():
-    """Полигон внутри региона: без обрезки и предупреждений."""
+    """Полигон внутри одного тайла: без обрезки и предупреждений."""
     polygon = box(32.9, 56.59, 32.98, 56.63)
     result = coverage_for_polygon(polygon)
 
@@ -55,29 +59,47 @@ def test_full_coverage_returns_requested_bbox():
     assert result.effective_geometry.equals(polygon)
 
 
+def test_polygon_across_three_cci_tiles_is_fully_covered():
+    """Полоса через 3 тайла CCI покрыта целиком и не считается обрезанной."""
+    polygon = box(25.0, 55.0, 45.0, 60.0)
+
+    product = PRODUCTS_BY_SOURCE["CCI_V7"]
+    assert [tile.tile_key for tile in tiles_for_polygon(product, polygon)] == [
+        "N60E020",
+        "N60E030",
+        "N60E040",
+    ]
+
+    result = coverage_for_polygon(polygon)
+    assert result.clipped is False
+    assert result.warnings == ()
+    assert result.effective_geometry.equals(polygon)
+    assert result.effective_bbox == pytest.approx((25.0, 55.0, 45.0, 60.0))
+    assert all(status.available for status in result.products)
+
+
 def test_partial_coverage_clips_and_warns_with_areas():
-    """Запрос западнее региона: обрезается по 30° в.д., есть warning с площадями."""
-    polygon = box(28.0, 55.0, 35.0, 60.0)
+    """Запрос южнее региона: обрезается по 30° с.ш., есть warning с площадями."""
+    polygon = box(28.0, 20.0, 35.0, 60.0)
     result = coverage_for_polygon(polygon)
 
     assert result.clipped is True
-    assert result.effective_bbox == pytest.approx((30.0, 55.0, 35.0, 60.0))
+    assert result.effective_bbox == pytest.approx((28.0, 30.0, 35.0, 60.0))
 
     requested = polygon_area_ha(polygon)
     effective = polygon_area_ha(result.effective_geometry)
     assert 0.0 < effective < requested
 
-    assert len(result.warnings) == 1
     warning = result.warnings[0]
     assert warning.startswith("территория обрезана до покрытия источников:")
     assert f"запрошено {requested:.2f} га" in warning
     assert f"использовано {effective:.2f} га" in warning
-    # Все продукты частично доступны: обрезка идёт по общему региону.
-    assert all(status.available for status in result.products)
+    # CCI/MODIS не покрывают часть 20–30° с.ш., GFC глобален.
+    assert [status.available for status in result.products] == [False, True, False]
 
 
 def test_outside_coverage_is_empty_and_clipped():
-    """Запрос вне покрытия: пустая геометрия, нулевой bbox, все источники недоступны."""
+    """Запрос южнее покрытия: пустая геометрия, нулевой bbox, источники недоступны."""
     polygon = box(0.0, 0.0, 10.0, 10.0)
     result = coverage_for_polygon(polygon)
 
@@ -85,9 +107,9 @@ def test_outside_coverage_is_empty_and_clipped():
     assert result.effective_bbox == (0.0, 0.0, 0.0, 0.0)
     assert result.effective_geometry.is_empty
     assert result.effective_geometry.area == 0.0
-    assert [status.available for status in result.products] == [False, False, False]
+    # CCI и MODIS вне рабочего региона, GFC глобален в пределах -60..80.
+    assert [status.available for status in result.products] == [False, True, False]
 
-    # Первое предупреждение — обрезка, далее по одному на недоступный источник.
     assert result.warnings[0].startswith(
         "территория обрезана до покрытия источников:"
     )
@@ -95,6 +117,7 @@ def test_outside_coverage_is_empty_and_clipped():
     unavailable = {
         f"источник {status.source_id} недоступен для запрошенной территории"
         for status in result.products
+        if not status.available
     }
     assert unavailable.issubset(set(result.warnings))
 
@@ -134,41 +157,59 @@ def test_invalid_polygon_rejected():
         coverage_for_polygon(box(1.0, 1.0, 1.0, 1.0))
 
 
-def test_tile_seam_clips_to_selected_tile_and_warns():
-    """Стык 40° в.д.: effective — по выбранным тайлам CCI/GFC, есть warning."""
-    polygon = box(35.0, 55.0, 45.0, 60.0)
+def test_antimeridian_polygon_is_covered_in_two_parts():
+    """Полигон через ±180 не теряет территорию: две части, без обрезки."""
+    polygon = Polygon(
+        [(170.0, 60.0), (-170.0, 60.0), (-170.0, 70.0), (170.0, 70.0)]
+    )
+
+    parts = tiles.split_antimeridian(polygon)
+    assert len(parts) == 2
+
+    result = coverage_for_polygon(polygon)
+    assert result.clipped is False
+    assert result.warnings == ()
+    assert result.effective_geometry.geom_type == "MultiPolygon"
+    assert result.effective_bbox == pytest.approx((-180.0, 60.0, 180.0, 70.0))
+    requested = sum(polygon_area_ha(part) for part in parts)
+    assert polygon_area_ha(result.effective_geometry) == pytest.approx(
+        requested, rel=0.05
+    )
+
+
+def test_aux_product_gap_warns_without_clipping_cci(monkeypatch):
+    """Пробел вспомогательного продукта даёт warning, но не обрезает CCI."""
+    cci = PRODUCTS_BY_SOURCE["CCI_V7"]
+    far_away = ProductCoverage(
+        source_id="AUX_GAP",
+        product="вспомогательный продукт вне запроса",
+        tiles=(
+            TileSpec(
+                source_id="AUX_GAP",
+                tile_key="FAR",
+                bounds=(150.0, -60.0, 160.0, -50.0),
+                roles=("aux",),
+            ),
+        ),
+    )
+    monkeypatch.setattr("app.core.coverage.PRODUCTS", (cci, far_away))
+
+    polygon = box(32.9, 56.59, 32.98, 56.63)
     result = coverage_for_polygon(polygon)
 
-    assert result.clipped is True
-    # Выбранные тайлы CCI/GFC покрывают только 30–40° в.д.
-    assert result.effective_bbox == pytest.approx((35.0, 55.0, 40.0, 60.0))
-
-    seam = [warning for warning in result.warnings if "стык" in warning]
-    assert len(seam) == 2
-    cci = next(warning for warning in seam if "CCI_V7" in warning)
-    assert "N60E030" in cci
-    gfc = next(warning for warning in seam if "GFC_2025_V113" in warning)
-    assert "60N_030E" in gfc
-    # MODIS-тайлы перекрываются приближёнными bbox, стыка нет.
-    assert not any("MODIS" in warning for warning in seam)
-
-    # Предупреждения стабильны при повторе.
-    assert coverage_for_polygon(polygon).warnings == result.warnings
-
-
-def test_tile_seam_inside_single_tile_does_not_warn():
-    """Тверь целиком в одном тайле каждого продукта — стыка нет."""
-    result = coverage_for_polygon(box(32.9, 56.59, 32.98, 56.63))
     assert result.clipped is False
-    assert not any("стык" in warning for warning in result.warnings)
+    assert result.effective_geometry.equals(polygon)
+    statuses = {status.source_id: status.available for status in result.products}
+    assert statuses["CCI_V7"] is True
+    assert statuses["AUX_GAP"] is False
+    assert (
+        "источник AUX_GAP недоступен для запрошенной территории"
+        in result.warnings
+    )
 
 
 def test_multipolygon_parts_use_own_tiles_without_clipping():
-    """M1/M8: Тверь и Вологда лежат в разных тайлах — оба сохраняются.
-
-    Раньше выбор тайла по общему bbox терял Вологду и давал ложный
-    ``clipped``; per-part выбор обязан вернуть обе части без стыка.
-    """
+    """Тверь и Вологда в разных тайлах — обе части сохраняются."""
     tver = box(32.91, 56.59, 32.974, 56.63)
     vologda = box(40.66975, 59.43, 40.73375, 59.47)
     polygon = MultiPolygon([tver, vologda])
@@ -176,9 +217,8 @@ def test_multipolygon_parts_use_own_tiles_without_clipping():
     result = coverage_for_polygon(polygon)
 
     assert result.clipped is False
-    assert not any("стык" in warning for warning in result.warnings)
+    assert result.warnings == ()
     assert result.effective_geometry.equals(polygon)
-    # Каждая часть присутствует в эффективной геометрии своего тайла.
     assert result.effective_geometry.intersects(tver)
     assert result.effective_geometry.intersects(vologda)
     assert result.requested_bbox == pytest.approx(
@@ -188,49 +228,18 @@ def test_multipolygon_parts_use_own_tiles_without_clipping():
     assert [status.available for status in result.products] == [True, True, True]
 
 
-def test_seam_warning_deduplicated_per_part():
-    """Стык предупреждает только по конкретной части и не дублируется.
-
-    Обе части пересекают стык CCI/GFC и выбирают один и тот же тайл
-    ``N60E030``/``60N_030E`` — на продукт должна остаться одна строка.
-    """
-    crossing_a = box(35.0, 55.0, 45.0, 57.0)
-    crossing_b = box(35.0, 58.0, 45.0, 60.0)
-    polygon = MultiPolygon([crossing_a, crossing_b])
-
-    result = coverage_for_polygon(polygon)
-
-    assert result.clipped is True
-    seam = [warning for warning in result.warnings if "стык" in warning]
-    cci = [warning for warning in seam if "CCI_V7" in warning]
-    gfc = [warning for warning in seam if "GFC_2025_V113" in warning]
-    assert len(cci) == 1
-    assert len(gfc) == 1
-    assert "N60E030" in cci[0]
-    assert "60N_030E" in gfc[0]
-    assert not any("MODIS" in warning for warning in seam)
-    # Порядок стабилен при повторе.
-    assert coverage_for_polygon(polygon).warnings == result.warnings
-
-
 def test_region_bbox_is_derived_from_product_bounds():
-    """REGION_BBOX — единственный источник истины: пересечение покрытий."""
+    """REGION_BBOX — пересечение покрытий продуктов."""
     from app.core.coverage import _intersection_bounds
 
     expected = _intersection_bounds([product.bounds for product in PRODUCTS])
     assert expected == REGION_BBOX
-    assert REGION_BBOX == (30.0, 50.0, 50.0, 60.0)
-
-    # effective никогда не выходит за REGION_BBOX.
-    result = coverage_for_polygon(box(25.0, 45.0, 55.0, 65.0))
-    west, south, east, north = result.effective_bbox
-    assert REGION_BBOX[0] <= west < east <= REGION_BBOX[2]
-    assert REGION_BBOX[1] <= south < north <= REGION_BBOX[3]
+    assert REGION_BBOX == (-180.0, 30.0, 180.0, 80.0)
 
 
 def test_compute_region_rejects_disjoint_products():
     """Пустое пересечение продуктов — явная ошибка конфигурации."""
-    from app.core.coverage import ProductCoverage, TileSpec, _compute_region
+    from app.core.coverage import _compute_region
 
     left = ProductCoverage(
         source_id="LEFT",
@@ -251,22 +260,19 @@ def test_compute_region_rejects_disjoint_products():
 
 
 def test_tiles_for_polygon_returns_intersecting_tiles():
-    """MVP-выбор тайлов: только пересекающиеся, порядок реестра сохранён."""
+    """Только пересекающиеся тайлы; порядок реестра сохранён."""
     product = PRODUCTS_BY_SOURCE["CCI_V7"]
-    # Тверь (32.9° в.д.) попадает в тайл N60E030 и не попадает в N60E040.
-    tiles = tiles_for_polygon(product, box(32.9, 56.59, 32.98, 56.63))
-    assert [tile.tile_key for tile in tiles] == ["N60E030"]
+    tiles_hit = tiles_for_polygon(product, box(32.9, 56.59, 32.98, 56.63))
+    assert [tile.tile_key for tile in tiles_hit] == ["N60E030"]
 
-    # Полоса 30–50° в.д. пересекает оба тайла.
-    tiles = tiles_for_polygon(product, box(30.0, 55.0, 50.0, 60.0))
-    assert [tile.tile_key for tile in tiles] == ["N60E030", "N60E040"]
+    tiles_hit = tiles_for_polygon(product, box(30.0, 55.0, 50.0, 60.0))
+    assert [tile.tile_key for tile in tiles_hit] == ["N60E030", "N60E040"]
 
 
 def test_select_tile_returns_single_best_tile():
-    """MVP «один тайл на продукт»: максимум пересечения, детерминизм при равенстве."""
+    """``select_tile`` совместимости: максимум пересечения, детерминизм."""
     product = PRODUCTS_BY_SOURCE["CCI_V7"]
 
-    # Большая часть запроса — в N60E040.
     selected = select_tile(product, box(35.0, 55.0, 50.0, 60.0))
     assert selected is not None
     assert selected.tile_key == "N60E040"
@@ -276,7 +282,6 @@ def test_select_tile_returns_single_best_tile():
     assert selected is not None
     assert selected.tile_key == "N60E030"
 
-    # Вне покрытия — тайла нет.
     assert select_tile(product, box(0.0, 0.0, 10.0, 10.0)) is None
 
 

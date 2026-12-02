@@ -19,6 +19,21 @@ export interface CalcListDto {
   offset: number;
 }
 
+export interface JobCreatedDto {
+  job_id: string;
+  status: string;
+}
+
+export interface JobInfoDto {
+  job_id: string;
+  status: 'queued' | 'running' | 'ok' | 'failed';
+  calc_id: string | null;
+  error: string | null;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
 export interface AoiDto {
   aoi_id: string;
   area_ha: number;
@@ -89,6 +104,17 @@ export const fetchReport = (calcId: string): Promise<Report> =>
 
 export const postCalculate = (payload: CalculatePayload): Promise<Report> =>
   request<Report>('/calculate', { method: 'POST', body: JSON.stringify(payload) });
+
+export const postCalculateAsync = (
+  payload: CalculatePayload,
+): Promise<JobCreatedDto> =>
+  request<JobCreatedDto>('/calculate/async', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+export const fetchJob = (jobId: string): Promise<JobInfoDto> =>
+  request<JobInfoDto>(`/jobs/${jobId}`);
 
 // Покрытие источников по фактической геометрии (POST /coverage). В отличие от
 // bbox, мульти-AOI не даёт ложного clipped из-за промежутков между участками.

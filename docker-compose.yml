@@ -24,6 +24,13 @@ services:
       GFC_URL_MIRRORS: "${GFC_URL_MIRRORS:-}"
       MODIS_STAC_URLS: "${MODIS_STAC_URLS:-}"
       MODIS_SIGN_URLS: "${MODIS_SIGN_URLS:-}"
+      CCI_PROVIDER_ORDER: "${CCI_PROVIDER_ORDER:-ceda,custom}"
+      GFC_PROVIDER_ORDER: "${GFC_PROVIDER_ORDER:-gcs,custom}"
+      MODIS_PROVIDER_ORDER: "${MODIS_PROVIDER_ORDER:-planetary_computer,custom,constructed}"
+      JOB_WORKER_ENABLED: "${JOB_WORKER_ENABLED:-1}"
+      REMOTE_MAX_AREA_HA_ASYNC: "${REMOTE_MAX_AREA_HA_ASYNC:-2000000}"
+      REMOTE_MAX_PARTS_ASYNC: "${REMOTE_MAX_PARTS_ASYNC:-16}"
+      REMOTE_MAX_TILES_ASYNC: "${REMOTE_MAX_TILES_ASYNC:-256}"
     volumes:
       # Данные проекта — только чтение: контейнер не может их изменить.
       - ./app/data:/app/app/data:ro

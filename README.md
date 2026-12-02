@@ -71,6 +71,12 @@ npm run dev
 **В git данные не входят** (`*.csv`, `*.json`, `*.tif`, `*.geojson`
 исключены). Перед запуском положите каталог данных на место.
 
+Проверка доступности агрегаторов с целевого хоста (CEDA/GCS/PC/NASA):
+
+```bash
+.venv/Scripts/python.exe scripts/check_providers.py
+```
+
 Проверка наличия и провенанса (размер и SHA-256 по `file_catalog.csv`,
 только чтение, без скачивания):
 
@@ -123,6 +129,13 @@ SQL-аналитика по сохранённым расчётам — `GET /an
 `/analytics/aoi`, `/analytics/yearly`, `/analytics/changes` (агрегаты
 считаются в БД, описание полей — `docs/api_contract.md`).
 
+История и задания не удаляются автоматически. Для ретеншна:
+
+```bash
+.venv/Scripts/python.exe scripts/prune_history.py --days 90 --dry-run
+.venv/Scripts/python.exe scripts/prune_history.py --days 90 --apply
+```
+
 ## Docker
 
 Образ API основан на `python:3.14-slim`: версия совпадает с проверенным
@@ -157,7 +170,10 @@ curl http://127.0.0.1:8080/api/health    # то же через nginx-прокс
 | Метод | Путь | Назначение |
 | --- | --- | --- |
 | `GET` | `/health` | Проверка живости: `{"status": "ok"}` |
-| `POST` | `/calculate` | Расчёт отчёта и сохранение в БД |
+| `POST` | `/calculate` | Синхронный расчёт отчёта и сохранение в БД |
+| `POST` | `/calculate/async` | Поставить расчёт в очередь (202 + `job_id`) |
+| `GET` | `/jobs/{job_id}` | Статус задания: `queued/running/ok/failed` |
+| `GET` | `/jobs` | Список заданий (`limit`, `offset`) |
 | `GET` | `/calc/{calc_id}` | Сохранённый отчёт по UUID |
 | `GET` | `/calcs` | История расчётов: `limit`, `offset`, `status` |
 | `GET` | `/aoi` | Доступные участки AOI и их площадь (из БД) |
@@ -187,6 +203,11 @@ curl http://127.0.0.1:8080/api/health    # то же через nginx-прокс
 
 Площадь больше 2000 га не блокирует расчёт — добавляется предупреждение.
 Ошибки данных отражаются в `status_reason`, а не трейсбеком.
+
+Асинхронный расчёт нужен для больших полигонов: `POST /calculate/async`
+создаёт задание, а in-process воркер считает его в фоне. Лимиты async
+задаются `REMOTE_MAX_AREA_HA_ASYNC`, `REMOTE_MAX_PARTS_ASYNC`,
+`REMOTE_MAX_TILES_ASYNC`; воркер отключается `JOB_WORKER_ENABLED=0`.
 
 ## Ограничения
 

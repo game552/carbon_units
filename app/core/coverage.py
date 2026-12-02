@@ -1,45 +1,38 @@
-"""Покрытие спутниковых источников для региона четырёх AOI.
+"""Покрытие спутниковых источников для произвольного полигона.
 
 Модуль полностью офлайновый: при импорте ничего не читает, сеть не
-используется, ``app/data`` не требуется. Все границы зафиксированы
-константами, полученными однократным чтением метаданных удалённых тайлов:
+используется, ``app/data`` не требуется. Реестр тайлов строится в
+:mod:`app.core.tiles` из сеток:
 
-* CCI (ESA CCI Biomass v7.0) и GFC (Hansen GFC 2025 v1.13) — через
-  ``rasterio.open("/vsicurl/<url>")``, поля ``ds.crs``/``ds.bounds``
-  (пиксели не читались). Тайлы ``N60E030``/``N60E040`` и
-  ``60N_030E``/``60N_040E`` покрывают полосу 30–50° в.д., 50–60° с.ш.;
-* MODIS MCD64A1 061 — через
-  ``POST https://planetarycomputer.microsoft.com/api/stac/v1/search``
-  (коллекция ``modis-64A1-061``), поле ``bbox`` найденных айтемов.
+* CCI (ESA CCI Biomass v7.0) — 10°×10°, ключи ``N60E030``/``N60W010``;
+* GFC (Hansen GFC 2025 v1.13) — 10°×10°, ключи ``60N_030E``/``60N_010W``;
+* MODIS MCD64A1 061 — синусоидальная сетка ``hHHvVV``.
 
-Пересечение покрытий всех продуктов даёт :data:`REGION_BBOX` — рабочий
-регион MVP (4 AOI). Повторный сетевой зонд для проверки констант не нужен:
-диапазоны закреплены тестами :mod:`tests.test_coverage`.
+В отличие от прежнего MVP «один тайл на часть» эффективная территория —
+это полигон ∩ **фактическое покрытие CCI** (CCI обязателен), а для каждой
+части берутся все пересекающиеся тайлы. Поэтому полигон на стыке
+нескольких тайлов покрывается целиком и не получает ложный ``clipped``.
 
-MVP-правило: для каждого продукта и каждой части запрошенной геометрии
-(``Polygon`` — одна часть, ``MultiPolygon`` — по части на компонент)
-выбирается один тайл (см. :func:`select_tile`). Эффективная территория —
-объединение эффективных частей (часть ∩ покрытие выбранного для неё тайла),
-а не пересечение с объединением покрытия. За счёт выбора по каждой части
-мультиполигон на стыке (Тверь в ``N60E030``, Вологда в ``N60E040``) не
-теряет дальнюю часть. Предупреждение о стыке возвращается, только если
-конкретная часть пересекает несколько тайлов, а выбранный MVP-тайл не
-накрывает её целиком.
+GFC/MODIS вспомогательные: их пробелы не обрезают CCI-результат, а только
+отражаются в ``products[].available`` и предупреждении. Полигон,
+пересекающий антимеридиан, предварительно режется на части
+(:func:`app.core.tiles.split_antimeridian`), чтобы не терять территорию.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Mapping, Sequence
 
 import shapely
-from shapely.geometry import GeometryCollection, MultiPolygon, box
+from shapely.geometry import GeometryCollection, box
 from shapely.geometry.base import BaseGeometry
+from shapely.ops import unary_union
 
+from app.core import tiles
 from app.core.geometry import load_polygon, polygon_area_ha
-
-# Bbox в EPSG:4326: [west, south, east, north].
-BBox = tuple[float, float, float, float]
+from app.core.tiles import BBox, TileSpec, split_antimeridian
 
 # Порог сравнения площадей: относительная и абсолютная погрешности.
 _AREA_REL_TOL = 1e-9
@@ -48,17 +41,13 @@ _AREA_ABS_TOL = 1e-9
 # Точность округления вычисленных границ (снимает шум плавающей точки).
 _BBOX_DIGITS = 12
 
-
-@dataclass(frozen=True)
-class TileSpec:
-    """Метаданные одного удалённого тайла продукта."""
-
-    source_id: str
-    tile_key: str
-    bounds: BBox
-    crs: str = "EPSG:4326"
-    resolution_m: float | None = None
-    roles: tuple[str, ...] = ()
+# Рабочий регион «Россия + Европа»: долготы основной части и анклава
+# Чукотки за дату-линией. Регион задаёт фактическое покрытие CCI, поэтому
+# запрос за его пределами честно обрезается.
+_CCI_MAIN_WEST = -30.0
+_CCI_MAIN_EAST = 180.0
+_CCI_AM_WEST = -180.0
+_CCI_AM_EAST = -160.0
 
 
 @dataclass(frozen=True)
@@ -97,82 +86,57 @@ class CoverageResult:
 
 
 # ----------------------------- реестр покрытия -----------------------------
-# Фактические границы тайлов (см. docstring модуля). Формат:
-# [west, south, east, north] в EPSG:4326.
 
-CCI_TILES: tuple[TileSpec, ...] = (
-    TileSpec(
-        source_id="CCI_V7",
-        tile_key="N60E030",
-        bounds=(30.0, 50.0, 40.0, 60.0),
-        resolution_m=100.0,
-        roles=("AGB", "AGB_SD"),
-    ),
-    TileSpec(
-        source_id="CCI_V7",
-        tile_key="N60E040",
-        bounds=(40.0, 50.0, 50.0, 60.0),
-        resolution_m=100.0,
-        roles=("AGB", "AGB_SD"),
-    ),
+
+def _dedupe_sorted(items: Sequence[TileSpec]) -> tuple[TileSpec, ...]:
+    """Убирает повторы по ключу и сортирует тайлы детерминированно."""
+    seen: set[tuple[str, str]] = set()
+    unique: list[TileSpec] = []
+    for tile in items:
+        key = (tile.source_id, tile.tile_key)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(tile)
+    unique.sort(key=tiles._tile_order)
+    return tuple(unique)
+
+
+# CCI: рабочий регион Россия+Европа (основная часть и анклав за дату-линией).
+CCI_TILES: tuple[TileSpec, ...] = _dedupe_sorted(
+    tiles.cci_tiles(
+        _CCI_MAIN_WEST, tiles.CCI_LAT_MIN, _CCI_MAIN_EAST, tiles.CCI_LAT_MAX
+    )
+    + tiles.cci_tiles(
+        _CCI_AM_WEST, tiles.CCI_LAT_MIN, _CCI_AM_EAST, tiles.CCI_LAT_MAX
+    )
 )
 
-GFC_TILES: tuple[TileSpec, ...] = (
-    TileSpec(
-        source_id="GFC_2025_V113",
-        tile_key="60N_030E",
-        bounds=(30.0, 50.0, 40.0, 60.0),
-        resolution_m=30.0,
-        roles=("lossyear",),
-    ),
-    TileSpec(
-        source_id="GFC_2025_V113",
-        tile_key="60N_040E",
-        bounds=(40.0, 50.0, 50.0, 60.0),
-        resolution_m=30.0,
-        roles=("lossyear",),
-    ),
+# GFC: глобальная сетка в пределах фактической широты продукта.
+GFC_TILES: tuple[TileSpec, ...] = tiles.gfc_tiles(
+    -180.0, tiles.GFC_LAT_MIN, 180.0, tiles.GFC_LAT_MAX
 )
 
-# MODIS-тайлы синусоидальной сетки, пересекающие регион (bbox из STAC).
-MODIS_TILES: tuple[TileSpec, ...] = (
-    TileSpec(
-        source_id="MODIS_MCD64A1_061",
-        tile_key="h19v03",
-        bounds=(15.557238, 50.0, 40.0, 60.0),
-        resolution_m=463.0,
-        roles=("Burn_Date",),
-    ),
-    TileSpec(
-        source_id="MODIS_MCD64A1_061",
-        tile_key="h20v03",
-        bounds=(31.114477, 50.0, 60.0, 60.0),
-        resolution_m=463.0,
-        roles=("Burn_Date",),
-    ),
-    TileSpec(
-        source_id="MODIS_MCD64A1_061",
-        tile_key="h21v03",
-        bounds=(46.671715, 50.0, 80.0, 60.0),
-        resolution_m=463.0,
-        roles=("Burn_Date",),
-    ),
+# MODIS: все тайлы синусоидальной сетки, пересекающие рабочий регион
+# (включая анклав за дату-линией, чтобы не терять восточную Чукотку).
+MODIS_TILES: tuple[TileSpec, ...] = tiles.modis_tiles(
+    -180.0, tiles.CCI_LAT_MIN, 180.0, tiles.CCI_LAT_MAX
 )
 
 # Порядок продуктов фиксирован: он задаёт порядок в ответе и детерминизм.
 PRODUCTS: tuple[ProductCoverage, ...] = (
     ProductCoverage(
-        source_id="CCI_V7",
+        source_id=tiles.CCI_SOURCE_ID,
         product="ESA CCI Biomass AGB/AGB_SD v7.0",
         tiles=CCI_TILES,
     ),
     ProductCoverage(
-        source_id="GFC_2025_V113",
+        source_id=tiles.GFC_SOURCE_ID,
         product="Hansen GFC lossyear 2025 v1.13",
         tiles=GFC_TILES,
     ),
     ProductCoverage(
-        source_id="MODIS_MCD64A1_061",
+        source_id=tiles.MODIS_SOURCE_ID,
         product="MODIS MCD64A1 Burn Date 061",
         tiles=MODIS_TILES,
     ),
@@ -211,7 +175,7 @@ def _intersection_bounds(bounds: Sequence[BBox]) -> BBox | None:
 
 
 def _compute_region(products: Sequence[ProductCoverage]) -> BBox:
-    """Общий регион MVP: пересечение покрытий всех продуктов.
+    """Общий регион: пересечение покрытий всех продуктов.
 
     Пустое пересечение — ошибка конфигурации: без общего региона проверка
     покрытия бессмысленна, поэтому не подменяем его нулевым bbox.
@@ -224,19 +188,57 @@ def _compute_region(products: Sequence[ProductCoverage]) -> BBox:
     return region
 
 
-# Единственный источник истины по рабочему региону MVP (4 AOI).
+# Оставлен для совместимости публичного API (исторический «рабочий регион»).
 REGION_BBOX: BBox = _compute_region(PRODUCTS)
+
+
+@lru_cache(maxsize=4)
+def _tile_index(product: ProductCoverage) -> tuple[shapely.STRtree, tuple[TileSpec, ...]]:
+    """Пространственный индекс bbox тайлов продукта (строится один раз)."""
+    boxes = [box(*tile.bounds) for tile in product.tiles]
+    return shapely.STRtree(boxes), product.tiles
+
+
+def _tiles_for_parts(
+    product: ProductCoverage, parts: Sequence[BaseGeometry]
+) -> list[TileSpec]:
+    """Тайлы продукта, пересекающие хотя бы одну часть (порядок реестра)."""
+    tree, all_tiles = _tile_index(product)
+    found: set[int] = set()
+    for part in parts:
+        for raw_index in tree.query(part):
+            found.add(int(raw_index))
+    result: list[TileSpec] = []
+    for index in sorted(found):
+        tile = all_tiles[index]
+        tile_box = box(*tile.bounds)
+        for part in parts:
+            if not tiles._bbox_intersects(tile.bounds, part.bounds):
+                continue
+            intersection = shapely.intersection(part, tile_box)
+            if not intersection.is_empty and intersection.area > 0:
+                result.append(tile)
+                break
+    return result
 
 
 def _tile_hits(
     product: ProductCoverage, polygon: BaseGeometry
 ) -> list[tuple[float, TileSpec]]:
-    """Пары (площадь пересечения, тайл) в порядке приоритета MVP."""
+    """Пары (площадь пересечения, тайл) по частям, в порядке убывания площади."""
+    parts = split_antimeridian(polygon)
     candidates: list[tuple[float, TileSpec]] = []
     for tile in product.tiles:
-        intersection = shapely.intersection(polygon, box(*tile.bounds))
-        if not intersection.is_empty and intersection.area > 0:
-            candidates.append((float(intersection.area), tile))
+        tile_box = box(*tile.bounds)
+        area = 0.0
+        for part in parts:
+            if not tiles._bbox_intersects(tile.bounds, part.bounds):
+                continue
+            intersection = shapely.intersection(part, tile_box)
+            if not intersection.is_empty and intersection.area > 0:
+                area += float(intersection.area)
+        if area > 0.0:
+            candidates.append((area, tile))
     candidates.sort(key=lambda item: (-item[0], item[1].tile_key))
     return candidates
 
@@ -244,20 +246,18 @@ def _tile_hits(
 def tiles_for_polygon(
     product: ProductCoverage, polygon: BaseGeometry
 ) -> list[TileSpec]:
-    """Тайлы продукта, пересекающиеся с полигоном (в порядке реестра).
-
-    Функция оставлена основой для выбора тайла в E2 (загрузка и вырезка).
-    """
-    return [tile for _, tile in _tile_hits(product, polygon)]
+    """Все тайлы продукта, пересекающие полигон/мультиполигон."""
+    return _tiles_for_parts(product, split_antimeridian(polygon))
 
 
 def select_tile(
     product: ProductCoverage, polygon: BaseGeometry
 ) -> TileSpec | None:
-    """Один тайл продукта для полигона (MVP: максимальная площадь пересечения).
+    """Один тайл продукта с максимальной площадью пересечения.
 
-    При равной площади побеждает меньший ``tile_key`` — результат
-    детерминирован. ``None``, если продукт с полигоном не пересекается.
+    Оставлен для совместимости сетевого конвейера (E2 загрузит все тайлы);
+    при равной площади побеждает меньший ``tile_key``. ``None``, если
+    продукт с полигоном не пересекается.
     """
     hits = _tile_hits(product, polygon)
     return hits[0][1] if hits else None
@@ -268,23 +268,33 @@ def _format_area(value: float) -> str:
     return f"{value:.2f}"
 
 
-def _geometry_parts(poly: BaseGeometry) -> list[BaseGeometry]:
-    """Части геометрии: по компоненте для ``MultiPolygon``, иначе одна часть.
-
-    Для одиночного полигона возвращается сам полигон, поэтому поведение
-    прежнего «одного прямоугольника» не меняется.
-    """
-    if isinstance(poly, MultiPolygon):
-        return list(poly.geoms)
-    return [poly]
+def _product_union(tile_list: Sequence[TileSpec]) -> BaseGeometry:
+    """Объединение bbox тайлов продукта (пусто — пустая коллекция)."""
+    if not tile_list:
+        return GeometryCollection()
+    return unary_union([box(*tile.bounds) for tile in tile_list])
 
 
-def _union(geometries: Sequence[BaseGeometry]) -> BaseGeometry:
-    """Объединение непустого списка геометрий (детерминированно слева направо)."""
-    merged = geometries[0]
-    for extra in geometries[1:]:
-        merged = shapely.union(merged, extra)
-    return merged
+@lru_cache(maxsize=1)
+def _cci_coverage() -> BaseGeometry:
+    """Кэш объединения bbox всех тайлов CCI (не меняется в процессе)."""
+    return _product_union(PRODUCTS_BY_SOURCE[tiles.CCI_SOURCE_ID].tiles)
+
+
+def _has_tile_for_each_part(
+    product: ProductCoverage, parts: Sequence[BaseGeometry]
+) -> bool:
+    """Покрыт ли продуктом каждый участок запроса (а не просто задет)."""
+    for part in parts:
+        tiles = _tiles_for_parts(product, [part])
+        if not tiles:
+            return False
+        covered = unary_union([box(*tile.bounds) for tile in tiles])
+        remaining = shapely.difference(part, covered)
+        tolerance = max(_AREA_ABS_TOL, float(part.area) * _AREA_REL_TOL)
+        if not remaining.is_empty and float(remaining.area) > tolerance:
+            return False
+    return True
 
 
 def coverage_for_polygon(
@@ -297,55 +307,66 @@ def coverage_for_polygon(
 
     Возвращает :class:`CoverageResult`:
     * ``requested_bbox`` — bbox запроса;
-    * ``effective_geometry``/``effective_bbox`` — объединение эффективных
-      частей (часть ∩ покрытие выбранного для неё тайла), пересечённое по всем
-      продуктам и в пределах :data:`REGION_BBOX`;
+    * ``effective_geometry``/``effective_bbox`` — полигон ∩ покрытие CCI
+      (все пересекающиеся тайлы CCI), части антимеридиана объединены;
     * ``clipped`` — запрошенная площадь больше использованной;
-    * ``products`` — доступность каждого продукта (есть тайл для каждой части)
-      и его bbox;
-    * ``warnings`` — предупреждения по-русски (обрезка, стык тайлов и
-      недоступные источники), порядок детерминирован.
+    * ``products`` — доступность каждого продукта (есть тайл под каждой
+      частью запроса) и его bbox;
+    * ``warnings`` — предупреждения по-русски (обрезка и недоступные
+      источники), порядок детерминирован.
 
-    Полностью вне покрытия даёт пустую геометрию и ``effective_bbox``
+    Полностью вне покрытия CCI даёт пустую геометрию и ``effective_bbox``
     ``[0, 0, 0, 0]``; ``clipped=True``.
     """
     poly = load_polygon(polygon) if not isinstance(polygon, BaseGeometry) else polygon
     if poly.is_empty:
         raise ValueError("полигон не может быть пустым")
 
-    requested_area = polygon_area_ha(poly)
+    parts = split_antimeridian(poly)
+    if not parts:
+        raise ValueError("полигон должен иметь положительную площадь")
+    requested_area = sum(polygon_area_ha(part) for part in parts)
     if requested_area <= 0.0:
         raise ValueError("полигон должен иметь положительную площадь")
 
-    parts = _geometry_parts(poly)
-    product_statuses: list[ProductStatus] = []
-    # Эффективная геометрия каждого продукта: объединение эффективных частей.
-    product_effectives: list[BaseGeometry] = []
-    # Пары (source_id, tile_key) для стыковых предупреждений; порядок — продукт,
-    # затем часть; повторы убираются с сохранением первого вхождения.
-    seam_hits: list[tuple[str, str]] = []
+    # CCI обязателен: эффективная территория обрезается только его покрытием.
+    cci_coverage = _cci_coverage()
 
-    for product in PRODUCTS:
-        part_effectives: list[BaseGeometry] = []
-        covered_parts = 0
+    effective_parts: list[BaseGeometry] = []
+    if not cci_coverage.is_empty:
         for part in parts:
-            hits = _tile_hits(product, part)
-            if not hits:
-                # Для этой части покрытия продукта нет.
-                continue
-            selected = hits[0][1]
-            tile_box = box(*selected.bounds)
-            covered = shapely.intersection(part, tile_box)
-            if covered.is_empty or covered.area <= 0:
-                continue
-            part_effectives.append(covered)
-            covered_parts += 1
+            covered = shapely.intersection(part, cci_coverage)
+            if not covered.is_empty and covered.area > 0:
+                effective_parts.append(covered)
+    effective_geometry = (
+        unary_union(effective_parts) if effective_parts else GeometryCollection()
+    )
 
-            # Стык: конкретная часть задевает несколько тайлов, а выбранный
-            if len(hits) > 1 and not tile_box.covers(part):
-                seam_hits.append((product.source_id, selected.tile_key))
+    if effective_geometry.is_empty or effective_geometry.area <= 0:
+        effective_geometry = GeometryCollection()
+        effective_bbox: BBox = (0.0, 0.0, 0.0, 0.0)
+        effective_area = 0.0
+    else:
+        effective_bbox = tuple(
+            round(float(value), _BBOX_DIGITS)
+            for value in effective_geometry.bounds
+        )
+        effective_area = polygon_area_ha(effective_geometry)
 
-        available = covered_parts == len(parts)
+    # Обрезка определяется геометрически, а не разностью площадей: у
+    # равновеликой проекции площадь зависит от числа вершин на границе,
+    # поэтому топологически совпадающие геометрии могли дать ложный клип.
+    requested_union = unary_union(parts)
+    remaining = shapely.difference(requested_union, cci_coverage)
+    remaining_area_deg2 = 0.0 if remaining.is_empty else float(remaining.area)
+    tolerance = max(_AREA_ABS_TOL, float(requested_union.area) * _AREA_REL_TOL)
+    clipped = remaining_area_deg2 > tolerance
+
+    product_statuses: list[ProductStatus] = []
+    for product in PRODUCTS:
+        # Доступность — по исходным частям запроса: пробел продукта на
+        # какой-то части даёт warning, но не обрезает CCI-результат.
+        available = _has_tile_for_each_part(product, parts)
         product_statuses.append(
             ProductStatus(
                 source_id=product.source_id,
@@ -353,33 +374,6 @@ def coverage_for_polygon(
                 bbox=product.bounds,
             )
         )
-        product_effectives.append(
-            _union(part_effectives) if part_effectives else GeometryCollection()
-        )
-
-    # Общая эффективная территория — пересечение покрытий всех продуктов
-    # (в пределах общего региона MVP).
-    effective_geometry = product_effectives[0]
-    for extra in product_effectives[1:]:
-        effective_geometry = shapely.intersection(effective_geometry, extra)
-    effective_geometry = shapely.intersection(
-        effective_geometry, box(*REGION_BBOX)
-    )
-
-    if effective_geometry.is_empty or effective_geometry.area <= 0:
-        effective_geometry = GeometryCollection()
-        effective_bbox: BBox = (0.0, 0.0, 0.0, 0.0)
-    else:
-        effective_bbox = tuple(
-            round(float(value), _BBOX_DIGITS)
-            for value in effective_geometry.bounds
-        )
-
-    effective_area = (
-        0.0 if effective_geometry.is_empty else polygon_area_ha(effective_geometry)
-    )
-    tolerance = max(_AREA_ABS_TOL, requested_area * _AREA_REL_TOL)
-    clipped = (requested_area - effective_area) > tolerance
 
     warnings: list[str] = []
     if clipped:
@@ -388,25 +382,19 @@ def coverage_for_polygon(
             f"запрошено {_format_area(requested_area)} га, "
             f"использовано {_format_area(effective_area)} га"
         )
-    # Стыковые предупреждения: дедупликация по (source_id, tile_key) с
-    # сохранением порядка первого вхождения (продукты, затем части).
-    seen_seam: set[tuple[str, str]] = set()
-    for source_id, tile_key in seam_hits:
-        if (source_id, tile_key) in seen_seam:
-            continue
-        seen_seam.add((source_id, tile_key))
-        warnings.append(
-            f"источник {source_id}: часть запрошенной территории пересекает "
-            f"несколько тайлов, MVP использует один тайл {tile_key}; часть "
-            "территории за стыком тайлов не загружается"
-        )
     for status in product_statuses:
         if not status.available:
             warnings.append(
                 f"источник {status.source_id} недоступен для запрошенной территории"
             )
 
-    requested_bbox: BBox = tuple(float(value) for value in poly.bounds)
+    # Для дата-линии bbox — объединение частей (иначе получается полоса 340°).
+    requested_bbox: BBox = (
+        min(float(part.bounds[0]) for part in parts),
+        min(float(part.bounds[1]) for part in parts),
+        max(float(part.bounds[2]) for part in parts),
+        max(float(part.bounds[3]) for part in parts),
+    )
     return CoverageResult(
         requested_bbox=requested_bbox,
         effective_bbox=effective_bbox,

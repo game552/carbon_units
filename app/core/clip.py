@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -34,10 +35,12 @@ import numpy as np
 import rasterio
 from pyproj import CRS, Transformer
 from rasterio.windows import Window, from_bounds
+from shapely.geometry import box
 from shapely.geometry.base import BaseGeometry
 
-from app.core import download, settings
+from app.core import coverage, download, mosaic, settings
 from app.core.geometry import load_polygon, validate_aoi_id
+from app.core.tiles import split_antimeridian
 from app.db import repository
 
 # Имена и версии продуктов (совпадают с реестром покрытия/каталогом).
@@ -111,6 +114,117 @@ def _as_bbox(source: GeometryInput) -> BBox:
         polygon = load_polygon(source)
     west, south, east, north = (float(value) for value in polygon.bounds)
     return (west, south, east, north)
+
+
+def _as_geometry(source: GeometryInput) -> BaseGeometry:
+    """Приводит вход (bbox/полигон/путь) к ``shapely``-геометрии."""
+    if isinstance(source, BaseGeometry):
+        return source
+    if isinstance(source, (tuple, list)) and len(source) == 4:
+        return box(*(float(value) for value in source))
+    return load_polygon(source)
+
+
+def _resolve_tile_keys(
+    source_id: str,
+    geometry: BaseGeometry,
+    explicit: Sequence[str] | None,
+    fallback: str,
+) -> list[str]:
+    """Все тайлы продукта, пересекающие геометрию (или явный список).
+
+    Сеть не используется: тайлы берутся из офлайн-реестра покрытия. Если
+    продукт/регион не покрыт, возвращается ``[fallback]``, чтобы не менять
+    прежний путь материализации.
+    """
+    if explicit:
+        keys = [str(key) for key in explicit]
+    else:
+        product = coverage.PRODUCTS_BY_SOURCE.get(source_id)
+        keys = (
+            [tile.tile_key for tile in coverage.tiles_for_polygon(product, geometry)]
+            if product is not None
+            else []
+        )
+    return keys or [fallback]
+
+
+def _unique(values: Sequence[str]) -> list[str]:
+    """Убирает повторы URL, сохраняя порядок."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for value in values:
+        if value in seen:
+            continue
+        seen.add(value)
+        result.append(value)
+    return result
+
+
+def _source_urls(path: Path, band: int) -> list[str]:
+    """URL-ы канала из тега ``source_urls`` (JSON) либо ``source_url``."""
+    try:
+        with rasterio.open(path) as src:
+            tags = src.tags(int(band))
+    except rasterio.errors.RasterioIOError:
+        return []
+    raw = tags.get("source_urls")
+    if raw:
+        try:
+            values = json.loads(raw)
+        except (TypeError, ValueError):
+            values = None
+        if isinstance(values, list):
+            return [str(value) for value in values if value]
+    url = tags.get("source_url")
+    return [str(url)] if url else []
+
+
+def _tile_keys_tag(path: Path) -> list[str]:
+    """Список ключей тайлов из датасетного тега ``tile_keys``."""
+    try:
+        with rasterio.open(path) as src:
+            raw = src.tags().get("tile_keys")
+    except rasterio.errors.RasterioIOError:
+        return []
+    if not raw:
+        return []
+    try:
+        values = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(values, list):
+        return []
+    return [str(value) for value in values if value]
+
+
+def _bbox_tag(path: Path) -> list[float] | None:
+    """bbox окна из датасетного тега ``bbox`` (или ``None``)."""
+    try:
+        with rasterio.open(path) as src:
+            raw = src.tags().get("bbox")
+    except rasterio.errors.RasterioIOError:
+        return None
+    if not raw:
+        return None
+    try:
+        values = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(values, list) or len(values) != 4:
+        return None
+    try:
+        return [float(value) for value in values]
+    except (TypeError, ValueError):
+        return None
+
+
+def _bbox_matches(path: Path, bbox: BBox) -> bool:
+    """Совпадает ли bbox файла с запрошенным (с допуском float)."""
+    stored = _bbox_tag(path)
+    if stored is None:
+        return False
+    return bool(np.allclose(stored, [float(value) for value in bbox], atol=1e-9))
 
 
 def _crs_label(crs: CRS) -> str:
@@ -235,6 +349,20 @@ def _request_hash(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _commit_external(session: Any) -> None:
+    """Отпускает write-lock после провенанса тайла/года (SQLite, async)."""
+    if session is None:
+        return
+    try:
+        session.commit()
+    except Exception as exc:  # провенанс не должен ронять расчёт
+        logger.warning("не удалось закоммитить провенанс фрагмента: %s", exc)
+        try:
+            session.rollback()
+        except Exception:
+            pass
+
+
 def _record(
     session: Any,
     *,
@@ -259,6 +387,12 @@ def _record(
     """
     if session is None:
         return
+    # В журнал пишем фактический bbox файла, а не bbox всего запроса.
+    try:
+        with rasterio.open(path) as src:
+            bbox = tuple(float(value) for value in src.bounds)
+    except rasterio.errors.RasterioIOError:
+        pass
     # Сессия могла быть «отравлена» прошлой ошибкой — сначала восстановить.
     if not session.is_active:
         try:
@@ -373,27 +507,17 @@ def _read_cci_pair(
 # ------------------------------- CCI -------------------------------
 
 
-def materialize_cci(
-    data_dir: str | os.PathLike[str] | None,
+def _materialize_cci_one(
+    base: Path,
     aoi_key: str,
-    polygon_or_bbox: GeometryInput,
+    bbox: BBox,
     years: Sequence[int],
     *,
-    session: Any = None,
-    tile_key: str = "N60E030",
+    session: Any,
+    tile_key: str,
 ) -> list[Path]:
-    """Материализует двухканальные клипы CCI за указанные годы.
-
-    Возвращает пути в порядке ``years``. Уже существующие валидные файлы
-    переиспользуются (сеть не вызывается). При ``CCI_LICENSE_ACCEPTED=0``
-    или ``DOWNLOAD_ENABLED=0`` — соответствующее доменное исключение.
-    """
-    if not years:
-        raise ValueError("пустой список лет CCI")
-    base = _resolve_base(data_dir)
+    """Материализует клипы CCI одного тайла (без диспетчеризации тайлов)."""
     target_dir = _aoi_dir(base, aoi_key)
-    bbox = _as_bbox(polygon_or_bbox)
-
     paths: list[Path] = []
     used_roles = ("AGB", "AGB_SD")
     for year in years:
@@ -408,7 +532,7 @@ def materialize_cci(
         href_agb = agb_candidates[0]
         href_sd = sd_candidates[0]
 
-        if _valid_existing(path):
+        if _valid_existing(path) and _bbox_matches(path, bbox):
             for role, url in zip(used_roles, (href_agb, href_sd)):
                 _record(
                     session,
@@ -428,6 +552,7 @@ def materialize_cci(
                     ),
                 )
             paths.append(path)
+            _commit_external(session)
             continue
 
         if not settings.cci_license_accepted():
@@ -459,6 +584,7 @@ def materialize_cci(
                 "source_doi": "10.5285/6429d1aafe1e43b9b414e4a5a7f8b903",
                 "temporal_meaning": "annual average estimate, not exact acquisition date",
                 "year": str(year),
+                "bbox": json.dumps([float(value) for value in bbox]),
                 "AREA_OR_POINT": "Area",
             },
             band_tags={
@@ -498,7 +624,175 @@ def materialize_cci(
                 ),
             )
         paths.append(path)
+        _commit_external(session)
     return paths
+
+
+def _record_existing_cci(
+    path: Path,
+    year: int,
+    bbox: BBox,
+    tile_keys: Sequence[str],
+    session: Any,
+) -> None:
+    """Провенанс переиспользованного мозаичного CCI по фактическим URL каналов."""
+    if session is None:
+        return
+    stored = _tile_keys_tag(path) or list(tile_keys)
+    for band, role in ((1, "AGB"), (2, "AGB_SD")):
+        urls = _source_urls(path, band)
+        if not urls:
+            urls = [
+                download.build_hrefs(
+                    download.CCI_SOURCE_ID, role, stored[0], years=[year]
+                )[0]
+            ]
+        for index, url in enumerate(urls):
+            _record(
+                session,
+                source_id=download.CCI_SOURCE_ID,
+                product=CCI_PRODUCT,
+                role=role,
+                url=url,
+                tile_key=stored[index] if index < len(stored) else stored[-1],
+                bbox=bbox,
+                crs="EPSG:4326",
+                resolution_m=CCI_RESOLUTION_M,
+                path=path,
+                license_accepted=settings.cci_license_accepted(),
+                request_hash=_request_hash(
+                    download.CCI_SOURCE_ID,
+                    stored[index] if index < len(stored) else stored[-1],
+                    role,
+                    bbox,
+                    {"years": [year], "version": CCI_VERSION},
+                ),
+            )
+    _commit_external(session)
+
+
+def _merge_cci(
+    tile_paths: Sequence[Path],
+    final: Path,
+    year: int,
+    aoi_key: str,
+    tile_keys: Sequence[str],
+    bbox: BBox,
+) -> None:
+    """Склеивает окна CCI разных тайлов в один двухканальный GeoTIFF."""
+    band_tags: dict[int, dict[str, str]] = {}
+    for band in (1, 2):
+        urls = _unique(
+            [url for path in tile_paths for url in _source_urls(path, band)]
+        )
+        tags = {"units": "Mg dry matter ha-1", "scale_factor": "1", "add_offset": "0"}
+        if urls:
+            tags["source_url"] = urls[0]
+            tags["source_urls"] = json.dumps(urls, ensure_ascii=False)
+        band_tags[band] = tags
+    mosaic.merge_rasters(
+        tile_paths,
+        final,
+        descriptions=("AGB", "AGB_SD"),
+        dataset_tags={
+            "aoi_id": aoi_key,
+            "processing": (
+                "native-grid window mosaic across intersecting tiles; "
+                "two original variables stacked; no resampling"
+            ),
+            "product": "ESA CCI Biomass",
+            "product_version": "7.0",
+            "source_doi": "10.5285/6429d1aafe1e43b9b414e4a5a7f8b903",
+            "temporal_meaning": "annual average estimate, not exact acquisition date",
+            "year": str(year),
+            "tile_keys": json.dumps(list(tile_keys), ensure_ascii=False),
+            "bbox": json.dumps([float(value) for value in bbox]),
+            "AREA_OR_POINT": "Area",
+        },
+        band_tags=band_tags,
+        scales=(1.0, 1.0),
+        offsets=(0.0, 0.0),
+    )
+
+
+def _materialize_cci_multi(
+    base: Path,
+    aoi_key: str,
+    bbox: BBox,
+    years: Sequence[int],
+    *,
+    session: Any,
+    tile_keys: Sequence[str],
+) -> list[Path]:
+    """Материализует CCI по всем тайлам и склеивает окна по годам.
+
+    CCI обязателен: сбой любого тайла пробрасывается (``DownloadError``),
+    чтобы вызывающий код не считал территорию покрытой частично.
+    """
+    target_dir = _aoi_dir(base, aoi_key)
+    tiles_base = base / "_tiles"
+    results: list[Path] = []
+    for year in years:
+        year = int(year)
+        final = target_dir / f"CCI_Biomass_{year}.tif"
+        existing_keys = _tile_keys_tag(final) if _valid_existing(final) else None
+        if (
+            existing_keys
+            and set(existing_keys) == set(tile_keys)
+            and _bbox_matches(final, bbox)
+        ):
+            _record_existing_cci(final, year, bbox, tile_keys, session)
+            results.append(final)
+            continue
+        tile_paths = [
+            _materialize_cci_one(
+                tiles_base, key, bbox, [year], session=session, tile_key=key
+            )[0]
+            for key in tile_keys
+        ]
+        _merge_cci(tile_paths, final, year, aoi_key, tile_keys, bbox)
+        results.append(final)
+    return results
+
+
+def materialize_cci(
+    data_dir: str | os.PathLike[str] | None,
+    aoi_key: str,
+    polygon_or_bbox: GeometryInput,
+    years: Sequence[int],
+    *,
+    session: Any = None,
+    tile_key: str = "N60E030",
+    tile_keys: Sequence[str] | None = None,
+) -> list[Path]:
+    """Материализует двухканальные клипы CCI за указанные годы.
+
+    Полигон может пересекать несколько тайлов: тогда окна всех тайлов
+    скачиваются в ``<base>/_tiles/<tile_key>/`` и склеиваются в один
+    ``CCI_Biomass_{year}.tif`` в ``<base>/<aoi_key>/``. Возвращает пути в
+    порядке ``years``. Уже существующие валидные файлы переиспользуются
+    (сеть не вызывается). При ``CCI_LICENSE_ACCEPTED=0`` или
+    ``DOWNLOAD_ENABLED=0`` — соответствующее доменное исключение.
+    """
+    if not years:
+        raise ValueError("пустой список лет CCI")
+    base = _resolve_base(data_dir)
+    geometry = _as_geometry(polygon_or_bbox)
+    if len(split_antimeridian(geometry)) > 1:
+        raise ValueError(
+            "полигон через ±180 нужно передавать частями (split_antimeridian)"
+        )
+    bbox = tuple(float(value) for value in geometry.bounds)
+    keys = _resolve_tile_keys(
+        download.CCI_SOURCE_ID, geometry, tile_keys, tile_key
+    )
+    if len(keys) <= 1:
+        return _materialize_cci_one(
+            base, aoi_key, bbox, years, session=session, tile_key=keys[0]
+        )
+    return _materialize_cci_multi(
+        base, aoi_key, bbox, years, session=session, tile_keys=keys
+    )
 
 
 # ------------------------------- GFC -------------------------------
@@ -549,21 +843,19 @@ def _read_gfc_stack(
     ) from last_error
 
 
-def materialize_gfc(
-    data_dir: str | os.PathLike[str] | None,
+def _materialize_gfc_one(
+    base: Path,
     aoi_key: str,
-    polygon_or_bbox: GeometryInput,
+    bbox: BBox,
     *,
-    session: Any = None,
-    tile_key: str = "60N_030E",
+    session: Any,
+    tile_key: str,
 ) -> Path:
-    """Материализует трёхканальный клип GFC ``treecover2000/lossyear/datamask``."""
-    base = _resolve_base(data_dir)
+    """Материализует трёхканальный клип GFC одного тайла."""
     target_dir = _aoi_dir(base, aoi_key)
-    bbox = _as_bbox(polygon_or_bbox)
     path = target_dir / GFC_FILENAME
 
-    if _valid_existing(path):
+    if _valid_existing(path) and _bbox_matches(path, bbox):
         for role in GFC_BAND_ORDER:
             url = download.build_hrefs(download.GFC_SOURCE_ID, role, tile_key)[0]
             _record(
@@ -583,6 +875,7 @@ def materialize_gfc(
                     {"version": GFC_VERSION},
                 ),
             )
+        _commit_external(session)
         return path
 
     download.ensure_network_enabled()
@@ -603,6 +896,7 @@ def materialize_gfc(
             "processing": "native-grid crop and lossless three-band stack; all loss years retained",
             "product": "Hansen GFC",
             "version": "2025-v1.13",
+            "bbox": json.dumps([float(value) for value in bbox]),
             "AREA_OR_POINT": "Area",
         },
         band_tags=band_tags,
@@ -628,7 +922,162 @@ def materialize_gfc(
                 {"version": GFC_VERSION},
             ),
         )
+    _commit_external(session)
     return path
+
+
+def _record_existing_gfc(
+    path: Path,
+    bbox: BBox,
+    tile_keys: Sequence[str],
+    session: Any,
+) -> None:
+    """Провенанс переиспользованной мозаики GFC по фактическим URL каналов."""
+    if session is None:
+        return
+    stored = _tile_keys_tag(path) or list(tile_keys)
+    for band, role in enumerate(GFC_BAND_ORDER, start=1):
+        urls = _source_urls(path, band)
+        if not urls:
+            urls = [
+                download.build_hrefs(download.GFC_SOURCE_ID, role, stored[0])[0]
+            ]
+        for index, url in enumerate(urls):
+            tile_key = stored[index] if index < len(stored) else stored[-1]
+            _record(
+                session,
+                source_id=download.GFC_SOURCE_ID,
+                product=GFC_PRODUCT,
+                role=role,
+                url=url,
+                tile_key=tile_key,
+                bbox=bbox,
+                crs="EPSG:4326",
+                resolution_m=GFC_RESOLUTION_M,
+                path=path,
+                license_accepted=True,
+                request_hash=_request_hash(
+                    download.GFC_SOURCE_ID, tile_key, role, bbox,
+                    {"version": GFC_VERSION},
+                ),
+            )
+    _commit_external(session)
+
+
+def _merge_gfc(
+    tile_paths: Sequence[Path],
+    final: Path,
+    aoi_key: str,
+    tile_keys: Sequence[str],
+    bbox: BBox,
+) -> None:
+    """Склеивает окна GFC разных тайлов в один трёхканальный GeoTIFF."""
+    band_tags: dict[int, dict[str, str]] = {}
+    for band in range(1, len(GFC_BAND_ORDER) + 1):
+        urls = _unique(
+            [url for path in tile_paths for url in _source_urls(path, band)]
+        )
+        if urls:
+            band_tags[band] = {
+                "source_url": urls[0],
+                "source_urls": json.dumps(urls, ensure_ascii=False),
+            }
+    mosaic.merge_rasters(
+        tile_paths,
+        final,
+        descriptions=GFC_BAND_ORDER,
+        dataset_tags={
+            "aoi_id": aoi_key,
+            "processing": (
+                "native-grid window mosaic across intersecting tiles; "
+                "lossless three-band stack; all loss years retained"
+            ),
+            "product": "Hansen GFC",
+            "version": "2025-v1.13",
+            "tile_keys": json.dumps(list(tile_keys), ensure_ascii=False),
+            "bbox": json.dumps([float(value) for value in bbox]),
+            "AREA_OR_POINT": "Area",
+        },
+        band_tags=band_tags,
+        scales=(1.0, 1.0, 1.0),
+        offsets=(0.0, 0.0, 0.0),
+    )
+
+
+def _materialize_gfc_multi(
+    base: Path,
+    aoi_key: str,
+    bbox: BBox,
+    *,
+    session: Any,
+    tile_keys: Sequence[str],
+) -> Path:
+    """Материализует GFC по всем тайлам и склеивает окна в один стек.
+
+    GFC вспомогательный: сбой тайла пробрасывается сюда, а вызывающий
+    (сетевой конвейер) превращает его в предупреждение и продолжает расчёт.
+    """
+    target_dir = _aoi_dir(base, aoi_key)
+    final = target_dir / GFC_FILENAME
+    existing_keys = _tile_keys_tag(final) if _valid_existing(final) else None
+    if (
+        existing_keys
+        and set(existing_keys) == set(tile_keys)
+        and _bbox_matches(final, bbox)
+    ):
+        _record_existing_gfc(final, bbox, tile_keys, session)
+        return final
+    tiles_base = base / "_tiles"
+    tile_paths: list[Path] = []
+    good_keys: list[str] = []
+    for key in tile_keys:
+        try:
+            tile_paths.append(
+                _materialize_gfc_one(
+                    tiles_base, key, bbox, session=session, tile_key=key
+                )
+            )
+            good_keys.append(key)
+        except Exception as exc:  # GFC вспомогательный: не теряем остальные тайлы
+            logger.warning("тайл GFC %s пропущен: %s", key, exc)
+    if not tile_paths:
+        raise download.DownloadError("ни один тайл GFC не загружен")
+    _merge_gfc(tile_paths, final, aoi_key, good_keys, bbox)
+    return final
+
+
+def materialize_gfc(
+    data_dir: str | os.PathLike[str] | None,
+    aoi_key: str,
+    polygon_or_bbox: GeometryInput,
+    *,
+    session: Any = None,
+    tile_key: str = "60N_030E",
+    tile_keys: Sequence[str] | None = None,
+) -> Path:
+    """Материализует трёхканальный клип GFC ``treecover2000/lossyear/datamask``.
+
+    Полигон может пересекать несколько тайлов: окна скачиваются в
+    ``<base>/_tiles/<tile_key>/`` и склеиваются в один
+    ``GFC_2025_v1_13.tif`` в ``<base>/<aoi_key>/``.
+    """
+    base = _resolve_base(data_dir)
+    geometry = _as_geometry(polygon_or_bbox)
+    if len(split_antimeridian(geometry)) > 1:
+        raise ValueError(
+            "полигон через ±180 нужно передавать частями (split_antimeridian)"
+        )
+    bbox = tuple(float(value) for value in geometry.bounds)
+    keys = _resolve_tile_keys(
+        download.GFC_SOURCE_ID, geometry, tile_keys, tile_key
+    )
+    if len(keys) <= 1:
+        return _materialize_gfc_one(
+            base, aoi_key, bbox, session=session, tile_key=keys[0]
+        )
+    return _materialize_gfc_multi(
+        base, aoi_key, bbox, session=session, tile_keys=keys
+    )
 
 
 # ------------------------------- MODIS -------------------------------
@@ -649,7 +1098,10 @@ def _iso_date(value: Any, *, end: bool) -> str:
 
 
 def existing_modis_paths(
-    data_dir: str | os.PathLike[str] | None, aoi_key: str
+    data_dir: str | os.PathLike[str] | None,
+    aoi_key: str,
+    *,
+    bbox: BBox | None = None,
 ) -> list[Path]:
     """Валидные уже материализованные MODIS-файлы (без обращения к сети).
 
@@ -663,6 +1115,9 @@ def existing_modis_paths(
     paths = [
         path for path in sorted(modis_dir.glob("*.tif")) if _valid_existing(path)
     ]
+    if bbox is not None:
+        # Кэш на один AOI может содержать окна другого полигона — сверяем bbox.
+        paths = [path for path in paths if _bbox_matches(path, bbox)]
     if not any(path.stem.endswith("_Burn_Date") for path in paths):
         return []
     return paths
@@ -689,6 +1144,7 @@ def _record_existing_modis(
         if role is None:
             continue
         item_id = path.stem[: -(len(role) + 1)]
+        item_tile = _modis_item_tile(item_id) or tile_key
         try:
             url = download.build_hrefs(
                 download.MODIS_SOURCE_ID, role, tile_key, dates=[item_id]
@@ -706,17 +1162,24 @@ def _record_existing_modis(
             product=MODIS_PRODUCT,
             role=role,
             url=url,
-            tile_key=tile_key,
+            tile_key=item_tile,
             bbox=bbox,
             crs=crs_label,
             resolution_m=MODIS_RESOLUTION_M,
             path=path,
             license_accepted=True,
             request_hash=_request_hash(
-                download.MODIS_SOURCE_ID, tile_key, role, bbox,
+                download.MODIS_SOURCE_ID, item_tile, role, bbox,
                 {"dates": [item_id], "version": MODIS_VERSION},
             ),
         )
+    _commit_external(session)
+
+
+def _modis_item_tile(item_id: str) -> str | None:
+    """Тайл ``hHHvVV`` из id айтема MODIS."""
+    match = re.search(r"\.(h\d{2}v\d{2})\.", str(item_id))
+    return match.group(1) if match else None
 
 
 def _modis_candidates(item_id: str, asset: str, base_href: str, tile_key: str) -> list[str]:
@@ -821,7 +1284,7 @@ def materialize_modis(
 
     # Cache-first: уже материализованные файлы переиспользуются без сети,
     # ``DOWNLOAD_ENABLED`` запрещает только реальную загрузку.
-    existing = existing_modis_paths(base, aoi_key)
+    existing = existing_modis_paths(base, aoi_key, bbox=bbox)
     if existing and not settings.download_enabled():
         _record_existing_modis(
             existing, aoi_key=aoi_key, bbox=bbox, tile_key=tile_key, session=session
@@ -836,6 +1299,7 @@ def materialize_modis(
 
     for item in items:
         item_id = str(item["id"])
+        item_tile = _modis_item_tile(item_id) or tile_key
         assets = item.get("assets", {})
         base_hrefs = {
             asset: str((assets.get(asset) or {}).get("href", ""))
@@ -871,6 +1335,8 @@ def materialize_modis(
                         "processing": "native sinusoidal grid crop; no resampling",
                         "source_asset": asset,
                         "source_url": href,
+                        "bbox": json.dumps([float(value) for value in bbox]),
+                        "tile_key": item_tile,
                         "AREA_OR_POINT": "Area",
                     },
                     band_tags={},
@@ -882,18 +1348,19 @@ def materialize_modis(
                 product=MODIS_PRODUCT,
                 role=asset,
                 url=href,
-                tile_key=tile_key,
+                tile_key=item_tile,
                 bbox=bbox,
                 crs=_crs_label(CRS.from_user_input(crs)),
                 resolution_m=MODIS_RESOLUTION_M,
                 path=path,
                 license_accepted=True,
                 request_hash=_request_hash(
-                    download.MODIS_SOURCE_ID, tile_key, asset, bbox,
+                    download.MODIS_SOURCE_ID, item_tile, asset, bbox,
                     {"dates": [item_id], "version": MODIS_VERSION},
                 ),
             )
             item_paths.append(path)
+            _commit_external(session)
         written.extend(item_paths)
 
     return written

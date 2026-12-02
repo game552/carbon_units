@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import shutil
@@ -45,6 +46,7 @@ from app.core.geometry import polygon_area_ha, validate_aoi_id
 from app.core.params import MethodologyParams
 from app.core.redact import dedupe as _dedupe
 from app.core.redact import short_reason as _safe
+from app.core.tiles import split_antimeridian
 from app.core.stock import (
     DEFAULT_FIRST_YEAR,
     DEFAULT_LAST_YEAR,
@@ -68,11 +70,6 @@ REMOTE_KEY_PREFIX = "RECT_"
 CCI_VERSION = clip.CCI_VERSION
 GFC_VERSION = clip.GFC_VERSION
 MODIS_VERSION = clip.MODIS_VERSION
-
-# Резервные ключи тайлов, если геометрия не пересекает реестр покрытия.
-DEFAULT_CCI_TILE = "N60E030"
-DEFAULT_GFC_TILE = "60N_030E"
-DEFAULT_MODIS_TILE = "h20v03"
 
 logger = logging.getLogger(__name__)
 
@@ -161,13 +158,21 @@ def _as_methodology(params: Params | MethodologyParams) -> MethodologyParams:
     )
 
 
-def _tile_key(source_id: str, geometry: BaseGeometry, fallback: str) -> str:
-    """Ключ тайла продукта для эффективной геометрии (MVP-выбор)."""
+def _tile_key(source_id: str, geometry: BaseGeometry) -> str | None:
+    """Ключ тайла продукта для эффективной геометрии (или ``None``)."""
     product = coverage.PRODUCTS_BY_SOURCE.get(source_id)
     if product is None:
-        return fallback
+        return None
     tile = coverage.select_tile(product, geometry)
-    return tile.tile_key if tile is not None else fallback
+    return tile.tile_key if tile is not None else None
+
+
+def _tile_keys(source_id: str, geometry: BaseGeometry) -> list[str]:
+    """Все тайлы продукта, пересекающие эффективную геометрию (E3)."""
+    product = coverage.PRODUCTS_BY_SOURCE.get(source_id)
+    if product is None:
+        return []
+    return [tile.tile_key for tile in coverage.tiles_for_polygon(product, geometry)]
 
 
 def _cci_years(methodology: MethodologyParams) -> list[int]:
@@ -180,48 +185,103 @@ def _cci_years(methodology: MethodologyParams) -> list[int]:
     return sorted(years)
 
 
+def _band_source_urls(path: Path, band: int) -> list[str]:
+    """URL-ы канала из тега ``source_urls`` (JSON) либо ``source_url`` (если есть)."""
+    try:
+        with rasterio.open(path) as src:
+            tags = src.tags(int(band))
+    except rasterio.errors.RasterioIOError:
+        return []
+    raw = tags.get("source_urls")
+    if raw:
+        try:
+            values = json.loads(raw)
+        except (TypeError, ValueError):
+            values = None
+        if isinstance(values, list):
+            return [str(value) for value in values if value]
+    url = tags.get("source_url")
+    return [str(url)] if url else []
+
+
+def _unique_urls(urls: Sequence[str]) -> list[str]:
+    """Убирает повторы URL, сохраняя порядок."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for url in urls:
+        if url in seen:
+            continue
+        seen.add(url)
+        result.append(url)
+    return result
+
+
 def _cci_sources(
-    paths: Sequence[Path], tile_key: str, when: date
+    paths: Sequence[Path], tile_keys: Sequence[str], when: date
 ) -> list[SourceInfo]:
-    """Провенанс CCI по фактически материализованным файлам."""
+    """Провенанс CCI по фактически материализованным файлам.
+
+    URI берутся из тегов каналов (реально использованные зеркала/тайлы):
+    ``source_urls`` — список URL мозаики, ``source_url`` — одиночный файл.
+    На каждый фактический URL отдаётся отдельный ``SourceInfo`` (дедуп).
+    """
     entries: list[SourceInfo] = []
     for path in paths:
         year = int(Path(path).stem.rsplit("_", 1)[-1])
         digest = sha256_file(path)
-        for role in ("AGB", "AGB_SD"):
-            href = download.build_hrefs(
-                download.CCI_SOURCE_ID, role, tile_key, years=[year]
-            )[0]
+        for band, role in ((1, "AGB"), (2, "AGB_SD")):
+            urls = _unique_urls(_band_source_urls(Path(path), band))
+            if not urls:
+                urls = [
+                    download.build_hrefs(
+                        download.CCI_SOURCE_ID, role, tile_keys[0], years=[year]
+                    )[0]
+                ]
+            for index, href in enumerate(urls):
+                tile = tile_keys[index] if index < len(tile_keys) else tile_keys[-1]
+                entries.append(
+                    SourceInfo(
+                        name=(
+                            f"{clip.CCI_PRODUCT} {role} {year} "
+                            f"[{tile}] (скачано)"
+                        ),
+                        version=CCI_VERSION,
+                        sha256=digest,
+                        date=when,
+                        uri=href,
+                    )
+                )
+    return entries
+
+
+def _gfc_sources(
+    path: Path, tile_keys: Sequence[str], when: date
+) -> list[SourceInfo]:
+    """Провенанс GFC по фактически материализованному файлу.
+
+    URI — из тегов каналов (список URL мозаики либо одиночный URL), по
+    одному ``SourceInfo`` на фактический URL (дедуп).
+    """
+    digest = sha256_file(path)
+    entries: list[SourceInfo] = []
+    for band, role in enumerate(clip.GFC_BAND_ORDER, start=1):
+        urls = _unique_urls(_band_source_urls(Path(path), band))
+        if not urls:
+            urls = [
+                download.build_hrefs(download.GFC_SOURCE_ID, role, tile_keys[0])[0]
+            ]
+        for index, href in enumerate(urls):
+            tile = tile_keys[index] if index < len(tile_keys) else tile_keys[-1]
             entries.append(
                 SourceInfo(
-                    name=(
-                        f"{clip.CCI_PRODUCT} {role} {year} "
-                        f"[{tile_key}] (скачано)"
-                    ),
-                    version=CCI_VERSION,
+                    name=f"{clip.GFC_PRODUCT} {role} [{tile}] (скачано)",
+                    version=GFC_VERSION,
                     sha256=digest,
                     date=when,
                     uri=href,
                 )
             )
     return entries
-
-
-def _gfc_sources(path: Path, tile_key: str, when: date) -> list[SourceInfo]:
-    """Провенанс GFC по фактически материализованному файлу."""
-    digest = sha256_file(path)
-    return [
-        SourceInfo(
-            name=f"{clip.GFC_PRODUCT} {role} [{tile_key}] (скачано)",
-            version=GFC_VERSION,
-            sha256=digest,
-            date=when,
-            uri=download.build_hrefs(
-                download.GFC_SOURCE_ID, role, tile_key
-            )[0],
-        )
-        for role in clip.GFC_BAND_ORDER
-    ]
 
 
 def _modis_sources(
@@ -246,6 +306,9 @@ def _modis_sources(
         )
         if role is None:
             continue
+        item_id = path.stem[: -(len(role) + 1)]
+        match = re.search(r"\.(h\d{2}v\d{2})\.", item_id)
+        item_tile = match.group(1) if match else tile_key
         try:
             with rasterio.open(path) as src:
                 uri = src.tags().get("source_url")
@@ -253,7 +316,7 @@ def _modis_sources(
             uri = None
         entries.append(
             SourceInfo(
-                name=f"{clip.MODIS_PRODUCT} {role} [{tile_key}] (скачано)",
+                name=f"{clip.MODIS_PRODUCT} {role} [{item_tile}] (скачано)",
                 version=MODIS_VERSION,
                 sha256=sha256_file(path),
                 date=when,
@@ -313,12 +376,28 @@ def _cleanup_stale_requests(now: float | None = None) -> list[Path]:
     return removed
 
 
+def _release_write_lock(session: Session | None) -> None:
+    """Отпускает SQLite write-lock после материализации (сеть идёт долго)."""
+    if session is None:
+        return
+    try:
+        session.commit()
+    except Exception as exc:  # провенанс важнее, но расчёт не роняем
+        logger.warning("не удалось закоммитить провенанс фрагментов: %s", exc)
+        try:
+            session.rollback()
+        except Exception:
+            pass
+
+
 def prepare_remote_part(
     geometry: BaseGeometry,
     request: CalculateRequest,
     params: Params | MethodologyParams,
     *,
     session: Session | None = None,
+    max_area_ha: float | None = None,
+    max_tiles: int | None = None,
 ) -> RemotePart | None:
     """Готовит синтетическую часть вне AOI или возвращает ``None``.
 
@@ -336,6 +415,10 @@ def prepare_remote_part(
     """
     if geometry is None or geometry.is_empty:
         return None
+    if len(split_antimeridian(geometry)) > 1:
+        raise RemotePartError(
+            "полигон через ±180 нужно передавать частями (split_antimeridian)"
+        )
 
     try:
         requested_area = float(polygon_area_ha(geometry))
@@ -363,14 +446,15 @@ def prepare_remote_part(
     if area_ha < MIN_REMOTE_AREA_HA:
         raise RemotePartUncovered(requested_area, cover.warnings)
 
-    # Защита от тяжёлого синхронного запроса: слишком большая часть остатка.
-    max_area_ha = settings.remote_max_area_ha()
-    if requested_area > max_area_ha:
+    # Защита от тяжёлого запроса: слишком большая часть остатка.
+    area_limit = settings.remote_max_area_ha() if max_area_ha is None else max_area_ha
+    if requested_area > area_limit:
         raise RemotePartError(
             "площадь остатка вне AOI "
             f"{requested_area:.2f} га превышает лимит "
-            f"REMOTE_MAX_AREA_HA={max_area_ha:g} га"
+            f"{area_limit:g} га (REMOTE_MAX_AREA_HA или async-лимит)"
         )
+    tile_limit = settings.remote_max_tiles() if max_tiles is None else int(max_tiles)
 
     # Ключ совместим с validate_aoi_id: RECT_ + 12 hex-символов.
     key = REMOTE_KEY_PREFIX + hashlib.sha256(
@@ -409,7 +493,15 @@ def prepare_remote_part(
     when = datetime.now(timezone.utc).date()
 
     # CCI обязателен: из него строятся и запас, и базовая линия.
-    cci_tile = _tile_key(download.CCI_SOURCE_ID, effective, DEFAULT_CCI_TILE)
+    # Полигон может пересекать несколько тайлов — материализуются все,
+    # окна склеиваются в один файл на год (clip сам находит тайлы).
+    cci_tiles = _tile_keys(download.CCI_SOURCE_ID, effective)
+    if not cci_tiles:
+        raise RemotePartError("CCI: для эффективной территории нет тайлов")
+    if len(cci_tiles) > tile_limit:
+        raise RemotePartError(
+            f"CCI: частей {len(cci_tiles)} больше лимита тайлов {tile_limit}"
+        )
     try:
         cci_paths = clip.materialize_cci(
             data_dir,
@@ -417,7 +509,7 @@ def prepare_remote_part(
             effective,
             _cci_years(methodology),
             session=session,
-            tile_key=cci_tile,
+            tile_key=cci_tiles[0],
         )
     except Exception as exc:
         raise RemotePartError(
@@ -425,46 +517,64 @@ def prepare_remote_part(
         ) from exc
     # Провенанс — best-effort: сбой хэширования не должен рушить готовую часть.
     try:
-        sources.extend(_cci_sources(cci_paths, cci_tile, when))
+        sources.extend(_cci_sources(cci_paths, cci_tiles, when))
     except Exception as exc:
         warnings.append(_safe(f"провенанс CCI недоступен: {exc}"))
+    _release_write_lock(session)
 
     # GFC — вспомогательный слой изменений: его сбой не рушит расчёт.
-    gfc_tile = _tile_key(download.GFC_SOURCE_ID, effective, DEFAULT_GFC_TILE)
-    try:
-        gfc_path = clip.materialize_gfc(
-            data_dir, key, effective, session=session, tile_key=gfc_tile
+    gfc_tiles = _tile_keys(download.GFC_SOURCE_ID, effective)
+    if not gfc_tiles:
+        warnings.append("GFC: для территории нет тайлов; слой не загружен")
+    elif len(gfc_tiles) > tile_limit:
+        warnings.append(
+            f"GFC: частей {len(gfc_tiles)} больше лимита тайлов {tile_limit}; "
+            "слой не загружен"
         )
-    except Exception as exc:
-        warnings.append(_safe(f"слой GFC недоступен: {exc}"))
-    else:
+        gfc_tiles = []
+    if gfc_tiles:
         try:
-            sources.extend(_gfc_sources(gfc_path, gfc_tile, when))
-        except Exception as exc:
-            warnings.append(_safe(f"провенанс GFC недоступен: {exc}"))
-
-    # MODIS — тоже вспомогательный и с ограниченным окном годов.
-    if MODIS_YEARS:
-        modis_tile = _tile_key(
-            download.MODIS_SOURCE_ID, effective, DEFAULT_MODIS_TILE
-        )
-        try:
-            modis_paths = clip.materialize_modis(
+            gfc_path = clip.materialize_gfc(
                 data_dir,
                 key,
                 effective,
-                min(MODIS_YEARS),
-                max(MODIS_YEARS),
                 session=session,
-                tile_key=modis_tile,
+                tile_key=gfc_tiles[0],
+                tile_keys=gfc_tiles,
             )
         except Exception as exc:
-            warnings.append(_safe(f"слой MODIS недоступен: {exc}"))
+            warnings.append(_safe(f"слой GFC недоступен: {exc}"))
         else:
             try:
-                sources.extend(_modis_sources(modis_paths, modis_tile, when))
+                sources.extend(_gfc_sources(gfc_path, gfc_tiles, when))
             except Exception as exc:
-                warnings.append(_safe(f"провенанс MODIS недоступен: {exc}"))
+                warnings.append(_safe(f"провенанс GFC недоступен: {exc}"))
+    _release_write_lock(session)
+
+    # MODIS — тоже вспомогательный и с ограниченным окном годов.
+    if MODIS_YEARS:
+        modis_tile = _tile_key(download.MODIS_SOURCE_ID, effective)
+        if modis_tile is None:
+            warnings.append("MODIS: для территории нет тайлов; слой не загружен")
+        else:
+            try:
+                modis_paths = clip.materialize_modis(
+                    data_dir,
+                    key,
+                    effective,
+                    min(MODIS_YEARS),
+                    max(MODIS_YEARS),
+                    session=session,
+                    tile_key=modis_tile,
+                )
+            except Exception as exc:
+                warnings.append(_safe(f"слой MODIS недоступен: {exc}"))
+            else:
+                try:
+                    sources.extend(_modis_sources(modis_paths, modis_tile, when))
+                except Exception as exc:
+                    warnings.append(_safe(f"провенанс MODIS недоступен: {exc}"))
+    _release_write_lock(session)
 
     # Базовая линия «на лету» по скачанным CCI.
     try:

@@ -469,6 +469,29 @@ class CalcInputAoi(Base):
     aoi_id: Mapped[str] = mapped_column(String(64), index=True)
 
 
+class Job(Base):
+    """Асинхронное задание расчёта (E4).
+
+    ``request_json`` — исходное тело ``CalculateRequest``; воркер разбирает
+    его и вызывает расчёт. Статусы: ``queued`` -> ``running`` ->
+    ``ok``/``failed``. ``calc_id`` заполняется при успехе, ``error`` — при
+    сбое. Один воркер обрабатывает задания по одному (SQLite).
+    """
+
+    __tablename__ = "job"
+
+    job_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    request_json: Mapped[str] = mapped_column(Text, nullable=False)
+    calc_id: Mapped[str | None] = mapped_column(String(36))
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(), default=utcnow, server_default=func.now(), index=True
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime())
+
+
 class CalcWarning(Base):
     """Предупреждение расчёта (``warnings`` отчёта)."""
 
@@ -500,6 +523,7 @@ __all__ = [
     "CalcYearly",
     "Catalog",
     "DataFragment",
+    "Job",
     "Parameter",
     "ReferenceImport",
     "Source",

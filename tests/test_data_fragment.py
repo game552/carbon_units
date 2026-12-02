@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
@@ -12,12 +11,6 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.core.fragments import (
-    FragmentError,
-    describe_fragment,
-    fragment_path,
-    materialize_fragment,
-)
 from app.db import models, repository
 from app.db.base import Base
 from app.db.session import make_engine
@@ -245,60 +238,3 @@ def test_fragment_written_after_missing_source_error_when_source_added():
     finally:
         db.close()
         engine.dispose()
-
-
-def test_materialize_fragment_writes_and_reuses(tmp_path):
-    """Запись байтов, SHA-256 и повторное использование без перезаписи."""
-    first, created = materialize_fragment(
-        "CCI_V7", "N60E030", "AGB", b"first-bytes", root=tmp_path
-    )
-    assert created is True
-    assert first.path == tmp_path / "CCI_V7" / "N60E030" / "AGB.tif"
-    assert first.path.read_bytes() == b"first-bytes"
-    assert first.sha256 == hashlib.sha256(b"first-bytes").hexdigest()
-    assert first.size_bytes == len(b"first-bytes")
-
-    second, created_again = materialize_fragment(
-        "CCI_V7", "N60E030", "AGB", b"other-bytes", root=tmp_path
-    )
-    assert created_again is False
-    assert second.sha256 == first.sha256
-    assert first.path.read_bytes() == b"first-bytes"
-
-    overwritten, created_overwrite = materialize_fragment(
-        "CCI_V7", "N60E030", "AGB", b"other-bytes", root=tmp_path, overwrite=True
-    )
-    assert created_overwrite is True
-    assert overwritten.sha256 == hashlib.sha256(b"other-bytes").hexdigest()
-    assert first.path.read_bytes() == b"other-bytes"
-
-
-def test_materialize_from_file_and_describe(tmp_path):
-    """Источник — локальный файл; describe возвращает его провенанс."""
-    source = tmp_path / "source.bin"
-    source.write_bytes(b"fragment-from-file")
-
-    result, created = materialize_fragment(
-        "GFC_2025_V113", "60N_030E", "lossyear", source, root=tmp_path
-    )
-    assert created is True
-    assert result.path.read_bytes() == b"fragment-from-file"
-    assert describe_fragment(
-        "GFC_2025_V113", "60N_030E", "lossyear", root=tmp_path
-    ) == result
-    assert describe_fragment("GFC_2025_V113", "missing", "lossyear", root=tmp_path) is None
-
-    with pytest.raises(FragmentError):
-        materialize_fragment(
-            "GFC_2025_V113", "60N_030E", "other", tmp_path / "no-such.bin", root=tmp_path
-        )
-
-
-def test_fragment_path_rejects_traversal(tmp_path):
-    """Идентификаторы с ``..``/разделителями не попадают в путь."""
-    with pytest.raises(ValueError):
-        fragment_path("..", "N60E030", "AGB", root=tmp_path)
-    with pytest.raises(ValueError):
-        fragment_path("CCI_V7", "a/b", "AGB", root=tmp_path)
-    with pytest.raises(ValueError):
-        fragment_path("CCI_V7", "N60E030", "../AGB", root=tmp_path)

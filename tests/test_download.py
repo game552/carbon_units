@@ -199,6 +199,8 @@ def test_href_candidates_include_mirrors(monkeypatch):
     )
     assert candidates == [
         [
+            "https://dap.ceda.ac.uk/neodc/esacci/biomass/data/agb/maps/v7.0/"
+            "geotiff/2019/N60E030_ESACCI-BIOMASS-L4-AGB-MERGED-100m-2019-fv7.0.tif",
             "https://a.example/2019/N60E030_AGB.tif",
             "https://b.example/2019/N60E030_AGB.tif",
         ]
@@ -211,6 +213,8 @@ def test_search_modis_items_falls_back_to_next_stac(monkeypatch):
         "MODIS_STAC_URLS",
         "https://bad.example/search,https://good.example/search",
     )
+    # Изолируем custom-провайдера, чтобы не ходить в публичный PC.
+    monkeypatch.setenv("MODIS_PROVIDER_ORDER", "custom")
     calls: list[str] = []
 
     def fake_post(url, json, timeout, follow_redirects):
@@ -235,6 +239,8 @@ def test_sign_modis_falls_back_to_next_endpoint(monkeypatch):
     monkeypatch.setenv(
         "MODIS_SIGN_URLS", "https://bad-sign.example,https://good-sign.example"
     )
+    # Изолируем custom-провайдера, чтобы не ходить в публичный PC.
+    monkeypatch.setenv("MODIS_PROVIDER_ORDER", "custom")
     calls: list[str] = []
 
     def fake_get(url, params, timeout, follow_redirects):
@@ -255,3 +261,37 @@ def test_sign_modis_falls_back_to_next_endpoint(monkeypatch):
     signed = download.sign_modis("https://blob.example/x.tif")
     assert "signed.example" in signed
     assert calls == ["https://bad-sign.example", "https://good-sign.example"]
+
+
+def test_search_modis_items_follows_next_link(monkeypatch):
+    """Пагинация STAC: вторая страница не теряется."""
+    monkeypatch.setenv("MODIS_PROVIDER_ORDER", "planetary_computer")
+    calls: list[tuple[str, str]] = []
+
+    def page(item_id: str, next_href: str | None = None) -> dict:
+        payload = {
+            "features": [
+                {"id": item_id, "assets": {"Burn_Date": {"href": "u"}}}
+            ]
+        }
+        if next_href:
+            payload["links"] = [{"rel": "next", "href": next_href, "method": "GET"}]
+        return payload
+
+    def fake_post(url, json, timeout, follow_redirects):
+        calls.append(("POST", url))
+        return _FakeResponse(200, page("A", "https://next.example/page2?token=x"))
+
+    def fake_get(url, timeout, follow_redirects):
+        calls.append(("GET", url))
+        return _FakeResponse(200, page("B"))
+
+    monkeypatch.setattr(download.httpx, "post", fake_post)
+    monkeypatch.setattr(download.httpx, "get", fake_get)
+
+    items = download.search_modis_items(
+        (1.0, 2.0, 3.0, 4.0), "2021-01-01", "2021-12-31"
+    )
+    assert [item["id"] for item in items] == ["A", "B"]
+    assert calls[0][0] == "POST"
+    assert calls[1] == ("GET", "https://next.example/page2?token=x")

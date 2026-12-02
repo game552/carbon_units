@@ -92,7 +92,7 @@ flowchart TD
 | `app/api/routes/health.py` | `GET /health`: проверка доступности процесса API. |
 | `app/api/routes/calculate.py` | `POST /calculate` запускает и сохраняет расчёт; `GET /calc/{calc_id}` читает отчёт. |
 | `app/api/routes/history.py` | `GET /calcs` возвращает историю, `GET /aoi` — список участков и их геометрии. |
-| `app/api/routes/coverage.py` | `GET /coverage` (покрытие по bbox) и `POST /coverage` (по реальной GeoJSON-геометрии; per-part выбор тайлов). |
+| `app/api/routes/coverage.py` | `GET /coverage` (покрытие по bbox) и `POST /coverage` (по реальной GeoJSON-геометрии; все пересекающиеся тайлы). |
 | `app/api/schemas/__init__.py` | Публичный экспорт схем и типов API. |
 | `app/api/schemas/request.py` | Pydantic-модель и валидация запроса на расчёт. |
 | `app/api/schemas/report.py` | Источник истины для отчёта версии 1.2: статусы, поля, ограничения и генерация JSON Schema. |
@@ -109,8 +109,8 @@ flowchart TD
 | `GET /calc/{calc_id}` | Получение сохранённого отчёта по UUID. |
 | `GET /calcs` | История с фильтром по статусу и пагинацией. |
 | `GET /aoi` | Справочник участков для формы и карты. |
-| `GET /coverage` | Покрытие источников для bbox; per-part MVP по прямоугольнику. |
-| `POST /coverage` | Покрытие источников для реальной GeoJSON-геометрии; тайлы по каждой части. |
+| `GET /coverage` | Покрытие источников для bbox по реестру тайлов. |
+| `POST /coverage` | Покрытие источников для реальной GeoJSON-геометрии; все пересекающиеся тайлы. |
 
 ## 5. Backend: сервисы и расчётное ядро
 
@@ -139,7 +139,7 @@ flowchart TD
 | `app/core/cache.py` | Безопасное файловое кеширование и манифесты с проверкой целостности. |
 | `app/core/fetch.py` | Интерфейс загрузчиков источников; внешние загрузчики сейчас не настроены, есть заглушки и реестр. |
 | `app/core/report.py` | Агрегация рядов запасов и сборка блоков отчёта. |
-| `app/core/coverage.py` | Офлайновый реестр тайлов CCI/GFC/MODIS и проверка покрытия; per-part выбор тайла по каждой части `Polygon`/`MultiPolygon`. |
+| `app/core/coverage.py` | Офлайновый реестр тайлов CCI/GFC/MODIS и проверка покрытия; для каждой части берутся все пересекающиеся тайлы. |
 | `app/core/fragments.py` | Материализация фрагментов растров в `var/fragments`: раскладка, SHA-256/размер, переиспользование без перезаписи. |
 | `app/core/settings.py` | Настройки сетевого слоя из env: `DOWNLOAD_ENABLED`, `CCI_LICENSE_ACCEPTED`, `DOWNLOAD_TIMEOUT`, `FRAGMENTS_DIR`, `REQUESTS_DIR`. |
 | `app/core/download.py` | Сетевой фундамент E2a: шаблоны URL CCI/GFC/MODIS, подпись PC `/sign` с кэшем по `msft:expiry`, HTTP HEAD и открытие COG через `/vsicurl/`. |
@@ -375,8 +375,8 @@ CCI/GFC/MODIS-файлы тоже переиспользуются (флаг г�
 | `tests/test_cache.py` | Кеш, манифесты, проверка целостности и атомарная запись. |
 | `tests/test_catalog.py` | Каталог данных и проверка файлов/провенанса. |
 | `tests/test_changes.py` | GFC/MODIS/Sentinel-2 анализ, причины изменений и GeoJSON-фичи. |
-| `tests/test_api_coverage.py` | `GET`/`POST /coverage`: контракт ответа, per-part мультиполигон, валидация bbox и геометрии (`422`). |
-| `tests/test_coverage.py` | Реестр покрытия и `coverage_for_polygon`: per-part выбор тайлов, обрезка, стык, детерминизм. |
+| `tests/test_api_coverage.py` | `GET`/`POST /coverage`: контракт ответа, мультиполигон, валидация bbox и геометрии (`422`). |
+| `tests/test_coverage.py` | Реестр покрытия и `coverage_for_polygon`: multi-tile выбор, обрезка, дата-линия, детерминизм. |
 | `tests/test_data_fragment.py` | Материализация фрагментов, SHA-256/размер, переиспользование файлов и провенанс в `data_fragment`. |
 | `tests/test_download.py` | Шаблоны URL CCI/GFC/MODIS, подпись MODIS с кэшем/обновлением, запрет сети при `DOWNLOAD_ENABLED=0`. |
 | `tests/test_clip.py` | Материализация CCI/GFC/MODIS на синтетических тайлах, совместимость со `stock`/`changes`, провенанс и идемпотентность. |

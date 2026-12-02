@@ -23,6 +23,7 @@ import hashlib
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -63,8 +64,10 @@ logger = logging.getLogger(__name__)
 
 # Кэш справочников по (метка движка, поколение импорта, data_dir). Метка
 # движка не даёт кэшу переехать между базами; поколение меняется при импорте.
-_DB_CACHE: dict[tuple[str, Any, str], "ReferenceData"] = {}
+_DB_CACHE: dict[tuple[str, Any, str], tuple[float, "ReferenceData"]] = {}
 _DB_CACHE_LIMIT = 8
+# Небольшой TTL: ручная правка БД подхватится без рестарта.
+_DB_CACHE_TTL_SECONDS = 60.0
 _DB_CACHE_LOCK = threading.Lock()
 
 
@@ -242,8 +245,8 @@ class ReferenceData:
                 str(data_dir),
             )
             cached = _DB_CACHE.get(cache_key)
-            if cached is not None:
-                return cached
+            if cached is not None and time.monotonic() - cached[0] < _DB_CACHE_TTL_SECONDS:
+                return cached[1]
 
         aois = repository.load_aois(session=session)
         baseline_rows = repository.load_baseline(session=session)
@@ -325,7 +328,7 @@ class ReferenceData:
             with _DB_CACHE_LOCK:
                 if len(_DB_CACHE) >= _DB_CACHE_LIMIT:
                     _DB_CACHE.pop(next(iter(_DB_CACHE)))
-                _DB_CACHE[cache_key] = result
+                _DB_CACHE[cache_key] = (time.monotonic(), result)
         return result
 
     # ------------------------------------------------------------ отпечаток

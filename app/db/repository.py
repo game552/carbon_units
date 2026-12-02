@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -1611,26 +1611,166 @@ def ensure_reference_data(
         ) from exc
 
 
+# ------------------------------ задания (E4) ------------------------------
+
+# Допустимые статусы асинхронного задания.
+JOB_STATUSES = frozenset({"queued", "running", "ok", "failed"})
+
+
+def _job_row_to_dict(row: models.Job) -> dict:
+    """ORM-строка задания -> словарь для API."""
+    return {
+        "job_id": row.job_id,
+        "status": row.status,
+        "request_json": row.request_json,
+        "calc_id": row.calc_id,
+        "error": row.error,
+        "created_at": row.created_at,
+        "started_at": row.started_at,
+        "finished_at": row.finished_at,
+    }
+
+
+def create_job(
+    request: Mapping[str, Any] | str,
+    session: Session | None = None,
+) -> dict:
+    """Создаёт задание в статусе ``queued`` и возвращает его описание."""
+    request_json = request if isinstance(request, str) else _json_dumps(request)
+    row = models.Job(
+        job_id=str(uuid4()),
+        status="queued",
+        request_json=request_json,
+    )
+    with _session_scope(session) as (sess, owned):
+        sess.add(row)
+        # Внешняя сессия: flush, чтобы строка была видна до её commit.
+        if not owned:
+            sess.flush()
+        return _job_row_to_dict(row)
+
+
+def get_job(job_id: str, session: Session | None = None) -> dict | None:
+    """Читает задание по ``job_id`` (или ``None``)."""
+    with _session_scope(session, write=False) as (sess, _owned):
+        row = sess.get(models.Job, str(job_id))
+        return None if row is None else _job_row_to_dict(row)
+
+
+def list_jobs(
+    limit: int = 50,
+    offset: int = 0,
+    session: Session | None = None,
+) -> tuple[list[dict], int]:
+    """Страница заданий (новые сверху) и общее число записей."""
+    if limit <= 0:
+        raise ValueError("limit должен быть положительным")
+    if offset < 0:
+        raise ValueError("offset не может быть отрицательным")
+    with _session_scope(session, write=False) as (sess, _owned):
+        stmt = (
+            select(models.Job)
+            .order_by(models.Job.created_at.desc(), models.Job.job_id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = list(sess.scalars(stmt).all())
+        total = sess.scalar(select(func.count()).select_from(models.Job)) or 0
+        return [_job_row_to_dict(row) for row in rows], int(total)
+
+
+def claim_next_job(session: Session | None = None) -> dict | None:
+    """Атомарно переводит старейшее ``queued``-задание в ``running``.
+
+    Выборка и обновление разделены проверкой ``status='queued'`` в ``UPDATE``:
+    если задание успели забрать, ``rowcount`` равен нулю и цикл пробует
+    следующее. Возвращает описание задания или ``None``, если очередь пуста.
+    """
+    with _session_scope(session) as (sess, _owned):
+        while True:
+            job_id = sess.scalar(
+                select(models.Job.job_id)
+                .where(models.Job.status == "queued")
+                .order_by(models.Job.created_at, models.Job.job_id)
+                .limit(1)
+            )
+            if job_id is None:
+                return None
+            result = sess.execute(
+                update(models.Job)
+                .where(
+                    models.Job.job_id == job_id,
+                    models.Job.status == "queued",
+                )
+                .values(status="running", started_at=models.utcnow())
+            )
+            if result.rowcount:
+                row = sess.get(models.Job, job_id)
+                return None if row is None else _job_row_to_dict(row)
+
+
+def finish_job(
+    job_id: str,
+    calc_id: str | None = None,
+    error: str | None = None,
+    session: Session | None = None,
+) -> dict | None:
+    """Завершает задание: ``ok`` при отсутствии ошибки, иначе ``failed``."""
+    values: dict[str, Any] = {
+        "status": "failed" if error is not None else "ok",
+        "finished_at": models.utcnow(),
+        "calc_id": calc_id,
+        "error": error,
+    }
+    with _session_scope(session) as (sess, owned):
+        row = sess.get(models.Job, str(job_id))
+        if row is None:
+            return None
+        for key, value in values.items():
+            setattr(row, key, value)
+        if not owned:
+            sess.flush()
+        return _job_row_to_dict(row)
+
+
+def requeue_running(session: Session | None = None) -> int:
+    """Возвращает зависшие ``running`` в ``queued`` (перезапуск процесса)."""
+    with _session_scope(session) as (sess, _owned):
+        result = sess.execute(
+            update(models.Job)
+            .where(models.Job.status == "running")
+            .values(status="queued", started_at=None)
+        )
+        return result.rowcount or 0
+
+
 __all__ = [
     "ALLOWED_STATUSES",
+    "JOB_STATUSES",
     "CalcConflict",
     "DEFAULT_DATA_DIR",
     "REFERENCE_FILES",
     "ReferenceDataError",
+    "claim_next_job",
     "compute_input_hash",
+    "create_job",
     "ensure_reference_data",
     "find_by_input_hash",
+    "finish_job",
     "get_calc",
     "get_data_fragment",
+    "get_job",
     "is_reference_complete",
     "list_calcs",
     "list_data_fragments",
+    "list_jobs",
     "load_aois",
     "load_baseline",
     "load_catalog_records",
     "load_parameters",
     "load_sources",
     "reference_generation",
+    "requeue_running",
     "save_calc",
     "source_exists",
     "upsert_aoi",

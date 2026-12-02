@@ -78,6 +78,15 @@ cp .env.example .env
 | `GFC_URL_MIRRORS` | — | Зеркала URL GFC через запятую (резерв) |
 | `MODIS_STAC_URLS` | — | Конечные точки STAC MODIS через запятую |
 | `MODIS_SIGN_URLS` | — | Конечные точки подписи MODIS через запятую |
+| `CCI_PROVIDER_ORDER` | `ceda,custom` | Порядок агрегаторов CCI |
+| `GFC_PROVIDER_ORDER` | `gcs,custom` | Порядок агрегаторов GFC |
+| `MODIS_PROVIDER_ORDER` | `planetary_computer,custom,constructed` | Порядок агрегаторов MODIS |
+| `JOB_WORKER_ENABLED` | `1` | In-process воркер `POST /calculate/async` |
+| `JOB_POLL_SECONDS` | `5` | Пауза опроса очереди заданий |
+| `REMOTE_MAX_AREA_HA_ASYNC` | `2000000` | Лимит площади части для async |
+| `REMOTE_MAX_PARTS_ASYNC` | `16` | Лимит числа частей для async |
+| `REMOTE_MAX_TILES_ASYNC` | `256` | Лимит тайлов на продукт для async |
+| `REMOTE_MAX_TILES` | `64` | Лимит тайлов на продукт для sync |
 
 По умолчанию оба порта публикуются только на loopback (`127.0.0.1`): снаружи
 сервисы недоступны, пока не задан `BIND_ADDR=0.0.0.0`. Публиковать порты в

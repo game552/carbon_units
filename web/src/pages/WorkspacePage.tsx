@@ -7,9 +7,11 @@ import {
   fetchCalcs,
   fetchCoverage,
   fetchCoverageGeometry,
+  fetchJob,
   fetchReport,
   isStatus,
   postCalculate,
+  postCalculateAsync,
   type CalcSummaryDto,
   type CoverageDto,
 } from '../lib/api';
@@ -175,6 +177,7 @@ export default function WorkspacePage() {
   // ---------- форма нового расчёта ----------
   const [yearStart, setYearStart] = useState(2019);
   const [yearEnd, setYearEnd] = useState(2029);
+  const [background, setBackground] = useState(false);
   const [selected, setSelected] = useState<string[]>(['RU_TVER_01', 'RU_VOLOGDA_02']);
   const [mode, setMode] = useState<Mode>('aoi');
   const [tool, setTool] = useState<Tool>('rectangle');
@@ -485,7 +488,7 @@ export default function WorkspacePage() {
     setError(null);
     setSubmitting(true);
     try {
-      const result = await postCalculate({
+      const payload = {
         geometry,
         year_start: yearStart,
         year_end: yearEnd,
@@ -493,7 +496,30 @@ export default function WorkspacePage() {
         // режиме контур сам задаёт расчёт: иначе произвольная геометрия вне
         // выбранных AOI получает серверный status=failed.
         aoi_ids: mode === 'aoi' ? selected : undefined,
-      });
+      };
+      let result: Report;
+      if (background) {
+        // Большие полигоны считаем в фоне, чтобы не держать HTTP-запрос.
+        const created = await postCalculateAsync(payload);
+        let job = await fetchJob(created.job_id);
+        const deadline = Date.now() + 15 * 60 * 1000;
+        while (
+          (job.status === 'queued' || job.status === 'running') &&
+          Date.now() < deadline
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          job = await fetchJob(created.job_id);
+        }
+        if (job.status === 'failed') {
+          throw new Error(job.error || 'фоновый расчёт завершился ошибкой');
+        }
+        if (job.status !== 'ok' || !job.calc_id) {
+          throw new Error('фоновый расчёт не завершился за отведённое время');
+        }
+        result = await fetchReport(job.calc_id);
+      } else {
+        result = await postCalculate(payload);
+      }
       // Новый расчёт отменяет возможную незавершённую загрузку отчёта из истории.
       reportTokenRef.current += 1;
       setReportLoading(false);
@@ -825,6 +851,15 @@ export default function WorkspacePage() {
               {error && <p className="form-error">{error}</p>}
 
               <div className="form-actions">
+                <label className="muted" style={{ marginRight: 'auto' }}>
+                  <input
+                    type="checkbox"
+                    checked={background}
+                    onChange={(event) => setBackground(event.target.checked)}
+                    disabled={submitting}
+                  />{' '}
+                  В фоне (для больших площадей)
+                </label>
                 <button className="btn" type="submit" disabled={submitting}>
                   {submitting ? 'Считаем…' : 'Рассчитать'}
                 </button>

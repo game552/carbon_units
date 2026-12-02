@@ -19,8 +19,10 @@ from fastapi import APIRouter, Depends, HTTPException, status as http_status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_session
+from app.api.schemas.jobs import JobCreated
 from app.api.schemas.report import Report
 from app.api.schemas.request import CalculateRequest
+from app.core import settings
 from app.db import repository
 from app.service.calc_service import calculate_and_save
 
@@ -76,6 +78,31 @@ def start_calculation(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=INTERNAL_ERROR,
         ) from exc
+
+
+@router.post(
+    "/calculate/async",
+    response_model=JobCreated,
+    status_code=http_status.HTTP_202_ACCEPTED,
+    summary="Поставить расчёт в очередь",
+    description=(
+        "Валидирует запрос, создаёт задание ``queued`` и сразу возвращает "
+        "``job_id``. Результат — в ``GET /jobs/{job_id}``."
+    ),
+)
+def start_calculation_async(
+    payload: CalculateRequest,
+    session: Session = Depends(get_session),
+) -> JobCreated:
+    """Ставит расчёт в очередь и возвращает идентификатор задания."""
+    if not settings.job_worker_enabled():
+        raise HTTPException(
+            status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="воркер заданий выключен (JOB_WORKER_ENABLED=0)",
+        )
+    job = repository.create_job(payload.model_dump(mode="json"), session=session)
+    session.commit()
+    return JobCreated(job_id=job["job_id"], status=job["status"])
 
 
 @router.get(

@@ -42,17 +42,20 @@ def test_coverage_partial_returns_clipped(client: TestClient):
     """Запрос за границей региона: effective — пересечение, warning об обрезке."""
     response = client.get(
         "/coverage",
-        params={"west": 28.0, "south": 55.0, "east": 35.0, "north": 60.0},
+        params={"west": 28.0, "south": 20.0, "east": 35.0, "north": 60.0},
     )
     assert response.status_code == 200
     body = response.json()
 
     assert body["clipped"] is True
-    assert body["effective_bbox"] == pytest.approx([30.0, 55.0, 35.0, 60.0])
-    assert len(body["warnings"]) == 1
+    assert body["effective_bbox"] == pytest.approx([28.0, 30.0, 35.0, 60.0])
     assert body["warnings"][0].startswith(
         "территория обрезана до покрытия источников:"
     )
+    availability = {item["source_id"]: item["available"] for item in body["products"]}
+    assert availability["CCI_V7"] is False
+    assert availability["GFC_2025_V113"] is True
+    assert availability["MODIS_MCD64A1_061"] is False
 
 
 def test_coverage_outside_region(client: TestClient):
@@ -66,7 +69,11 @@ def test_coverage_outside_region(client: TestClient):
 
     assert body["clipped"] is True
     assert body["effective_bbox"] == [0.0, 0.0, 0.0, 0.0]
-    assert all(not item["available"] for item in body["products"])
+    availability = {item["source_id"]: item["available"] for item in body["products"]}
+    # CCI обязателен и вне региона; GFC покрывает мир в пределах -60..80.
+    assert availability["CCI_V7"] is False
+    assert availability["GFC_2025_V113"] is True
+    assert availability["MODIS_MCD64A1_061"] is False
     assert any("недоступен" in warning for warning in body["warnings"])
 
 
@@ -122,8 +129,8 @@ def test_coverage_non_finite_or_out_of_range_bbox_is_422(
     assert response.json()["detail"]
 
 
-def test_coverage_seam_beyond_tile_warns(client: TestClient):
-    """Запрос через стык 40° в.д.: effective сужается, есть warning про стык."""
+def test_coverage_multi_tile_no_clip_no_seam(client: TestClient):
+    """Запрос через стык 40° в.д.: multi-tile покрывает целиком, стыка нет."""
     response = client.get(
         "/coverage",
         params={"west": 35.0, "south": 55.0, "east": 45.0, "north": 60.0},
@@ -131,15 +138,10 @@ def test_coverage_seam_beyond_tile_warns(client: TestClient):
     assert response.status_code == 200
     body = response.json()
 
-    assert body["clipped"] is True
-    # Фактически выбранные тайлы CCI/GFC покрывают только 30–40° в.д.
-    assert body["effective_bbox"] == pytest.approx([35.0, 55.0, 40.0, 60.0])
-    seam = [warning for warning in body["warnings"] if "стык" in warning]
-    assert len(seam) == 2
-    assert any("CCI_V7" in warning and "N60E030" in warning for warning in seam)
-    assert any(
-        "GFC_2025_V113" in warning and "60N_030E" in warning for warning in seam
-    )
+    assert body["clipped"] is False
+    assert body["effective_bbox"] == pytest.approx([35.0, 55.0, 45.0, 60.0])
+    assert not any("стык" in warning for warning in body["warnings"])
+    assert all(item["available"] for item in body["products"])
 
 
 def test_coverage_tiny_bbox_is_422(client: TestClient):

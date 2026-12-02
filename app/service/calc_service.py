@@ -76,6 +76,7 @@ from app.core.reference import (
     ReferenceDataUnavailable,
 )
 from app.core.report import build_stock_info, build_yearly_series
+from app.core.tiles import split_antimeridian
 from app.core.stock import (
     DEFAULT_DATA_DIR,
     DEFAULT_FIRST_YEAR,
@@ -1051,6 +1052,9 @@ def _prepare_remote_parts(
     params: Any,
     *,
     session: Session | None,
+    max_area_ha: float | None = None,
+    max_parts: int | None = None,
+    max_tiles: int | None = None,
 ) -> tuple[list[remote_part.RemotePart], list[str], list[str]]:
     """Готовит синтетические части «остатка» запроса вне AOI.
 
@@ -1070,54 +1074,63 @@ def _prepare_remote_parts(
         reason = f"не удалось выделить территорию вне AOI: {_short_reason(str(exc))}"
         return [], [reason], [reason]
 
-    # Защита синхронного POST: общий лимит числа частей остатка.
-    max_parts = settings.remote_max_parts()
-    if len(leftovers) > max_parts:
+    # Защита POST: общий лимит числа частей остатка.
+    parts_limit = settings.remote_max_parts() if max_parts is None else int(max_parts)
+    if len(leftovers) > parts_limit:
         reason = (
             "остаток вне AOI разбит на "
             f"{len(leftovers)} частей, превышен лимит "
-            f"REMOTE_MAX_PARTS={max_parts}; расчёт разбит на части не выполняется"
+            f"{parts_limit} (REMOTE_MAX_PARTS или async-лимит); "
+            "расчёт разбит на части не выполняется"
         )
         logger.warning("%s", reason)
         return [], [reason], [reason]
 
     for geometry in leftovers:
-        try:
-            part = remote_part.prepare_remote_part(
-                geometry, request, params, session=session
-            )
-        except remote_part.RemotePartUncovered as exc:
-            # Остаток был, но покрытия источников для него нет: не теряем
-            # его молча — стабильное предупреждение + причина статуса.
-            _restore_session(session)
-            logger.warning("%s", exc.reason)
-            warnings.append(exc.reason)
-            warnings.extend(_dedupe(exc.warnings))
-            reasons.append(exc.reason)
-            continue
-        except remote_part.RemotePartError as exc:
-            _restore_session(session)
-            reason = f"расчёт по территории вне AOI недоступен: {exc.reason}"
-            logger.warning("%s", reason)
-            warnings.append(reason)
-            reasons.append(reason)
-            continue
-        except Exception as exc:  # непредвиденный сбой конвейера — fallback
-            # Конвейер мог уронить внешнюю сессию: без отката save_calc упадёт.
-            _restore_session(session)
-            logger.warning("сетевой конвейер вне AOI упал: %s", exc)
-            reason = (
-                "расчёт по территории вне AOI недоступен: "
-                f"{_short_reason(str(exc))}"
-            )
-            warnings.append(reason)
-            reasons.append(reason)
-            continue
-        if part is None or part.key in seen_keys:
-            continue
-        seen_keys.add(part.key)
-        parts.append(part)
-        warnings.extend(part.warnings)
+        # Часть за дата-линией считаем отдельно: bbox 340° не должен
+        # попадать в мозаику (иначе merge аллоцирует полосу на весь мир).
+        for piece in split_antimeridian(geometry):
+            try:
+                part = remote_part.prepare_remote_part(
+                    piece,
+                    request,
+                    params,
+                    session=session,
+                    max_area_ha=max_area_ha,
+                    max_tiles=max_tiles,
+                )
+            except remote_part.RemotePartUncovered as exc:
+                # Остаток был, но покрытия источников для него нет: не теряем
+                # его молча — стабильное предупреждение + причина статуса.
+                _restore_session(session)
+                logger.warning("%s", exc.reason)
+                warnings.append(exc.reason)
+                warnings.extend(_dedupe(exc.warnings))
+                reasons.append(exc.reason)
+                continue
+            except remote_part.RemotePartError as exc:
+                _restore_session(session)
+                reason = f"расчёт по территории вне AOI недоступен: {exc.reason}"
+                logger.warning("%s", reason)
+                warnings.append(reason)
+                reasons.append(reason)
+                continue
+            except Exception as exc:  # непредвиденный сбой конвейера — fallback
+                # Конвейер мог уронить внешнюю сессию: без отката save_calc упадёт.
+                _restore_session(session)
+                logger.warning("сетевой конвейер вне AOI упал: %s", exc)
+                reason = (
+                    "расчёт по территории вне AOI недоступен: "
+                    f"{_short_reason(str(exc))}"
+                )
+                warnings.append(reason)
+                reasons.append(reason)
+                continue
+            if part is None or part.key in seen_keys:
+                continue
+            seen_keys.add(part.key)
+            parts.append(part)
+            warnings.extend(part.warnings)
 
     # Любая ошибка части могла оставить сессию неактивной: save_calc должен
     # получить рабочую сессию даже ценой потери провенанса фрагментов.
@@ -1312,6 +1325,9 @@ def calculate(
     computed_at: datetime | None = None,
     calc_id: UUID | None = None,
     session: Session | None = None,
+    max_area_ha: float | None = None,
+    max_parts: int | None = None,
+    max_tiles: int | None = None,
 ) -> Report:
     """Считает отчёт по валидированному запросу.
 
@@ -1456,6 +1472,9 @@ def calculate(
             request,
             methodology if methodology is not None else params,
             session=session,
+            max_area_ha=max_area_ha,
+            max_parts=max_parts,
+            max_tiles=max_tiles,
         )
         if remote_parts:
             sources = _merge_sources(

@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 import rasterio
@@ -15,7 +17,7 @@ from rasterio.transform import Affine
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
-from shapely.geometry import box
+from shapely.geometry import Polygon, box
 
 from app.core import clip, download
 from app.core.changes import gfc_loss, modis_burn
@@ -148,7 +150,8 @@ def test_materialize_cci_schema_and_stock_compat(tmp_path, session, monkeypatch)
     rows = repository.list_data_fragments(source_id="CCI_V7", session=session)
     assert {row["role"] for row in rows} == {"AGB", "AGB_SD"}
     assert all(row["sha256"] for row in rows)
-    assert all(row["bbox_west"] == POLYGON.bounds[0] for row in rows)
+    # В журнал пишется фактический bbox окна, а не bbox всего запроса.
+    assert all(abs(row["bbox_west"] - POLYGON.bounds[0]) < 0.001 for row in rows)
 
     calls_before = len(opened)
     clip.materialize_cci(base, "RU_TVER_01", POLYGON, [2019], session=session)
@@ -157,8 +160,11 @@ def test_materialize_cci_schema_and_stock_compat(tmp_path, session, monkeypatch)
     assert total == 2
 
 
-def test_materialize_cci_falls_back_to_mirror(tmp_path, monkeypatch):
-    """Сбой первого зеркала CCI переключает чтение на следующее."""
+def test_materialize_cci_falls_back_to_mirror(tmp_path, session, monkeypatch):
+    """Сбой первого зеркала CCI переключает чтение на следующее.
+
+    Провенанс пишет фактически использованный URL зеркала, а не основной.
+    """
     transform = Affine(0.0008888888888888889, 0.0, 32.9, 0.0, -0.0008888888888888889, 56.65)
     shape = (60, 60)
     agb_path = _write_tile(
@@ -176,6 +182,8 @@ def test_materialize_cci_falls_back_to_mirror(tmp_path, monkeypatch):
         "https://broken.example/{year}/{tile}_{role}.tif,"
         "https://mirror.example/{year}/{tile}_{role}.tif",
     )
+    # Изолируем custom-провайдера (зеркала), чтобы не ходить в CEDA.
+    monkeypatch.setenv("CCI_PROVIDER_ORDER", "custom")
     agb_candidates = download.href_candidates(
         "CCI_V7", "AGB", "N60E030", years=[2019]
     )[0]
@@ -196,12 +204,21 @@ def test_materialize_cci_falls_back_to_mirror(tmp_path, monkeypatch):
 
     monkeypatch.setattr(download, "open_remote", fake_open)
 
-    paths = clip.materialize_cci(tmp_path / "requests", "RU_TVER_01", POLYGON, [2019])
+    paths = clip.materialize_cci(
+        tmp_path / "requests", "RU_TVER_01", POLYGON, [2019], session=session
+    )
     assert len(paths) == 1
     assert agb_candidates[0] in opened
     assert agb_candidates[1] in opened
     with rasterio.open(paths[0]) as src:
         assert src.count == 2
+
+    # В провенансе — фактически использованное зеркало, а не основной URL.
+    rows = repository.list_data_fragments(source_id="CCI_V7", session=session)
+    assert {row["url"] for row in rows} == {
+        agb_candidates[1],
+        sd_candidates[1],
+    }
 
 
 def test_materialize_cci_rejects_bad_aoi(tmp_path, monkeypatch):
@@ -242,6 +259,7 @@ def test_materialize_cci_reuses_existing_when_network_disabled(tmp_path, monkeyp
         transform=transform,
         dtype="uint16",
         descriptions=("AGB", "AGB_SD"),
+        tags={"bbox": json.dumps(list(POLYGON.bounds))},
     )
 
     paths = clip.materialize_cci(base, "RU_TVER_01", POLYGON, [2019])
@@ -465,7 +483,10 @@ def test_materialize_modis_reuses_existing_without_network(tmp_path, monkeypatch
         dtype="int16",
         descriptions=(None,),
         nodata=-1.0,
-        tags={"source_url": "https://modis.example/Burn_Date.tif"},
+        tags={
+            "source_url": "https://modis.example/Burn_Date.tif",
+            "bbox": json.dumps(list(POLYGON.bounds)),
+        },
     )
 
     paths = clip.existing_modis_paths(base, "RU_TVER_01")
@@ -496,3 +517,320 @@ def test_request_hash_includes_product_versions():
     )
     assert first == same
     assert first != bumped
+
+# ---------------------- мозаика нескольких тайлов (E3) ----------------------
+
+
+def _cci_tile_arrays(agb: int, sd: int) -> dict[str, np.ndarray]:
+    """Синтетические каналы CCI одного тайла."""
+    return {
+        "AGB": np.full((1, 10, 10), agb, dtype=np.uint16),
+        "AGB_SD": np.full((1, 10, 10), sd, dtype=np.uint16),
+    }
+
+
+def _gfc_tile_arrays(
+    treecover: int, loss_row: int, loss_col: int, loss_code: int
+) -> dict[str, np.ndarray]:
+    """Синтетические каналы GFC одного тайла с одним пикселем потери."""
+    lossyear = np.zeros((1, 10, 10), dtype=np.uint8)
+    lossyear[0, loss_row, loss_col] = loss_code
+    return {
+        "treecover2000": np.full((1, 10, 10), treecover, dtype=np.uint8),
+        "lossyear": lossyear,
+        "datamask": np.full((1, 10, 10), 1, dtype=np.uint8),
+    }
+
+
+def _tile_transform(west: float) -> Affine:
+    """Преобразование 10×10 тайла 1° (северная кромка 60°)."""
+    return Affine(1.0, 0.0, west, 0.0, -1.0, 60.0)
+
+
+def test_materialize_cci_multitile_mosaic(tmp_path, session, monkeypatch):
+    """Полигон через 2 тайла CCI даёт один файл со сшитыми значениями."""
+    from shapely.geometry import box
+
+    polygon = box(39.4, 54.9, 40.6, 55.6)
+    mapping: dict[str, object] = {}
+    for key, west, agb, sd in (
+        ("N60E030", 30.0, 100, 10),
+        ("N60E040", 40.0, 200, 20),
+    ):
+        for role, array in _cci_tile_arrays(agb, sd).items():
+            href = download.build_hrefs(
+                "CCI_V7", role, key, years=[2019]
+            )[0]
+            mapping[href] = _write_tile(
+                tmp_path / f"{key}_{role}.tif",
+                array,
+                crs="EPSG:4326",
+                transform=_tile_transform(west),
+                dtype="uint16",
+                descriptions=(role,),
+            )
+    monkeypatch.setattr(
+        download, "open_remote", lambda url: rasterio.open(mapping[url])
+    )
+
+    base = tmp_path / "requests"
+    paths = clip.materialize_cci(base, "RECT_TEST", polygon, [2019], session=session)
+
+    output = base / "RECT_TEST" / "CCI_Biomass_2019.tif"
+    assert paths == [output]
+    with rasterio.open(output) as src:
+        assert src.count == 2
+        assert src.descriptions == ("AGB", "AGB_SD")
+        band1_urls = src.tags(1)["source_urls"]
+        for key in ("N60E030", "N60E040"):
+            assert download.build_hrefs("CCI_V7", "AGB", key, years=[2019])[0] in band1_urls
+        assert np.array_equal(
+            src.read(1),
+            np.array([[100, 200], [100, 200]], dtype=np.uint16),
+        )
+
+    # Совместимость с потребителем: stock читает сшитый файл.
+    stock = read_cci_year("RECT_TEST", 2019, polygon=polygon, data_dir=base)
+    assert stock.agb_t_ha == pytest.approx(150.0)
+
+    # Провенанс: в data_fragment реальные URL обоих тайлов.
+    rows = repository.list_data_fragments(source_id="CCI_V7", session=session)
+    urls = {row["url"] for row in rows}
+    for key in ("N60E030", "N60E040"):
+        assert download.build_hrefs("CCI_V7", "AGB", key, years=[2019])[0] in urls
+
+
+def test_materialize_cci_multitile_cache_first(tmp_path, session, monkeypatch):
+    """Повторный вызов мозаики CCI не ходит в сеть (cache-first)."""
+    from shapely.geometry import box
+
+    polygon = box(39.4, 54.9, 40.6, 55.6)
+    mapping: dict[str, object] = {}
+    for key, west, agb, sd in (
+        ("N60E030", 30.0, 100, 10),
+        ("N60E040", 40.0, 200, 20),
+    ):
+        for role, array in _cci_tile_arrays(agb, sd).items():
+            href = download.build_hrefs("CCI_V7", role, key, years=[2019])[0]
+            mapping[href] = _write_tile(
+                tmp_path / f"{key}_{role}.tif",
+                array,
+                crs="EPSG:4326",
+                transform=_tile_transform(west),
+                dtype="uint16",
+                descriptions=(role,),
+            )
+    monkeypatch.setattr(
+        download, "open_remote", lambda url: rasterio.open(mapping[url])
+    )
+    base = tmp_path / "requests"
+    clip.materialize_cci(base, "RECT_TEST", polygon, [2019], session=session)
+
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "0")
+    monkeypatch.setattr(
+        download, "open_remote", lambda url: pytest.fail("сеть не должна вызываться")
+    )
+    paths = clip.materialize_cci(base, "RECT_TEST", polygon, [2019], session=session)
+
+    assert paths == [base / "RECT_TEST" / "CCI_Biomass_2019.tif"]
+
+
+def test_materialize_cci_multitile_tile_failure_raises(tmp_path, session, monkeypatch):
+    """Сбой одного тайла CCI — ошибка (CCI обязателен), не частичный файл."""
+    from shapely.geometry import box
+
+    polygon = box(39.4, 54.9, 40.6, 55.6)
+    mapping: dict[str, object] = {}
+    broken = download.build_hrefs("CCI_V7", "AGB", "N60E040", years=[2019])[0]
+    for key, west, agb, sd in (
+        ("N60E030", 30.0, 100, 10),
+        ("N60E040", 40.0, 200, 20),
+    ):
+        for role, array in _cci_tile_arrays(agb, sd).items():
+            href = download.build_hrefs("CCI_V7", role, key, years=[2019])[0]
+            mapping[href] = _write_tile(
+                tmp_path / f"{key}_{role}.tif",
+                array,
+                crs="EPSG:4326",
+                transform=_tile_transform(west),
+                dtype="uint16",
+                descriptions=(role,),
+            )
+
+    def fake_open(url):
+        if url == broken:
+            raise download.DownloadError("тайл недоступен")
+        return rasterio.open(mapping[url])
+
+    monkeypatch.setattr(download, "open_remote", fake_open)
+
+    with pytest.raises(download.DownloadError):
+        clip.materialize_cci(
+            tmp_path / "requests", "RECT_TEST", polygon, [2019], session=session
+        )
+    assert not (tmp_path / "requests" / "RECT_TEST" / "CCI_Biomass_2019.tif").exists()
+
+
+def test_materialize_gfc_multitile_mosaic(tmp_path, session, monkeypatch):
+    """Полигон через 2 тайла GFC даёт один 3-канальный файл для ``gfc_loss``."""
+    from shapely.geometry import box
+
+    polygon = box(39.4, 54.9, 40.6, 55.6)
+    mapping: dict[str, object] = {}
+    for key, west, treecover, loss_code in (
+        ("60N_030E", 30.0, 50, 21),
+        ("60N_040E", 40.0, 60, 22),
+    ):
+        # Пиксель потери — крайний у границы 40°, центр в полигоне.
+        col = 9 if west == 30.0 else 0
+        arrays = _gfc_tile_arrays(treecover, 4, col, loss_code)
+        for role, array in arrays.items():
+            href = download.build_hrefs("GFC_2025_V113", role, key)[0]
+            mapping[href] = _write_tile(
+                tmp_path / f"{key}_{role}.tif",
+                array,
+                crs="EPSG:4326",
+                transform=_tile_transform(west),
+                dtype="uint8",
+                descriptions=(role,),
+            )
+    monkeypatch.setattr(
+        download, "open_remote", lambda url: rasterio.open(mapping[url])
+    )
+
+    base = tmp_path / "requests"
+    output = clip.materialize_gfc(base, "RECT_TEST", polygon, session=session)
+
+    assert output == base / "RECT_TEST" / clip.GFC_FILENAME
+    with rasterio.open(output) as src:
+        assert src.count == 3
+        assert src.descriptions == ("treecover2000", "lossyear", "datamask")
+        band2_urls = src.tags(2)["source_urls"]
+        for key in ("60N_030E", "60N_040E"):
+            assert download.build_hrefs("GFC_2025_V113", "lossyear", key)[0] in band2_urls
+
+    result = gfc_loss(polygon, "RECT_TEST", data_dir=base)
+    assert result.status == "ok"
+    assert result.loss_pixels == 2
+    assert result.by_year_pixels[2021] == 1
+    assert result.by_year_pixels[2022] == 1
+
+    rows = repository.list_data_fragments(source_id="GFC_2025_V113", session=session)
+    urls = {row["url"] for row in rows}
+    for key in ("60N_030E", "60N_040E"):
+        assert download.build_hrefs("GFC_2025_V113", "lossyear", key)[0] in urls
+
+
+def test_materialize_gfc_multitile_tile_failure_keeps_others(
+    tmp_path, session, monkeypatch
+):
+    """Сбой одного тайла GFC — warning, остальные тайлы склеиваются."""
+    from shapely.geometry import box
+
+    polygon = box(39.4, 54.9, 40.6, 55.6)
+    mapping: dict[str, object] = {}
+    broken = download.build_hrefs("GFC_2025_V113", "lossyear", "60N_040E")[0]
+    for key, west, treecover, loss_code in (
+        ("60N_030E", 30.0, 50, 21),
+        ("60N_040E", 40.0, 60, 22),
+    ):
+        col = 9 if west == 30.0 else 0
+        for role, array in _gfc_tile_arrays(treecover, 4, col, loss_code).items():
+            href = download.build_hrefs("GFC_2025_V113", role, key)[0]
+            mapping[href] = _write_tile(
+                tmp_path / f"{key}_{role}.tif",
+                array,
+                crs="EPSG:4326",
+                transform=_tile_transform(west),
+                dtype="uint8",
+                descriptions=(role,),
+            )
+
+    def fake_open(url):
+        if url == broken:
+            raise download.DownloadError("тайл недоступен")
+        return rasterio.open(mapping[url])
+
+    monkeypatch.setattr(download, "open_remote", fake_open)
+
+    path = clip.materialize_gfc(
+        tmp_path / "requests", "RECT_TEST", polygon, session=session
+    )
+    assert path.is_file()
+    with rasterio.open(path) as src:
+        assert src.count == 3
+
+
+def test_materialize_cci_rebuilds_for_different_polygon(tmp_path, monkeypatch):
+    """Кэш CCI сверяет bbox: другой полигон в том же каталоге пересчитывается."""
+    transform = Affine(0.0008888888888888889, 0.0, 32.9, 0.0, -0.0008888888888888889, 56.65)
+    shape = (60, 60)
+    agb_path = _write_tile(
+        tmp_path / "agb.tif",
+        np.full((1, *shape), 100, dtype=np.uint16),
+        crs="EPSG:4326", transform=transform, dtype="uint16", descriptions=("AGB",),
+    )
+    sd_path = _write_tile(
+        tmp_path / "sd.tif",
+        np.full((1, *shape), 10, dtype=np.uint16),
+        crs="EPSG:4326", transform=transform, dtype="uint16", descriptions=("AGB_SD",),
+    )
+    href_agb = download.build_hrefs("CCI_V7", "AGB", "N60E030", years=[2019])[0]
+    href_sd = download.build_hrefs("CCI_V7", "AGB_SD", "N60E030", years=[2019])[0]
+    mapping = {href_agb: agb_path, href_sd: sd_path}
+    opened: list[str] = []
+
+    def fake_open(url):
+        opened.append(url)
+        return rasterio.open(mapping[url])
+
+    monkeypatch.setattr(download, "open_remote", fake_open)
+    first = box(32.92, 56.60, 32.93, 56.61)
+    second = box(32.94, 56.61, 32.95, 56.62)
+
+    clip.materialize_cci(tmp_path / "base", "AOI", first, [2019])
+    paths = clip.materialize_cci(tmp_path / "base", "AOI", second, [2019])
+
+    assert len(opened) == 4
+    assert clip._bbox_tag(paths[0]) == pytest.approx(list(second.bounds))
+
+
+def test_materialize_cci_rejects_dateline_without_split(tmp_path):
+    """Прямой вызов clip с дата-линией не должен строить bbox на 340°."""
+    polygon = Polygon(
+        [[170.0, 60.0], [-170.0, 60.0], [-170.0, 70.0], [170.0, 70.0]]
+    )
+    with pytest.raises(ValueError, match="±180"):
+        clip.materialize_cci(tmp_path, "AOI", polygon, [2019])
+
+
+def test_materialize_gfc_keeps_successful_tiles(tmp_path, monkeypatch):
+    """Сбой одного тайла GFC не отменяет мозаику остальных."""
+    def fake_one(base, key, bbox, *, session, tile_key):
+        if tile_key == "60N_040E":
+            raise download.DownloadError("тайл недоступен")
+        path = base / tile_key / "gfc.tif"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"tile")
+        return path
+
+    seen: dict = {}
+
+    def fake_merge(paths, final, aoi_key, tile_keys, bbox):
+        seen["tile_keys"] = tile_keys
+        final.parent.mkdir(parents=True, exist_ok=True)
+        final.write_bytes(b"merged")
+        return final
+
+    monkeypatch.setattr(clip, "_materialize_gfc_one", fake_one)
+    monkeypatch.setattr(clip, "_merge_gfc", fake_merge)
+
+    path = clip._materialize_gfc_multi(
+        tmp_path,
+        "AOI",
+        (30.0, 50.0, 40.0, 60.0),
+        session=None,
+        tile_keys=["60N_030E", "60N_040E"],
+    )
+    assert path.is_file()
+    assert seen["tile_keys"] == ["60N_030E"]

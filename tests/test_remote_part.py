@@ -14,8 +14,9 @@ import shutil
 from pathlib import Path
 
 import pytest
+import rasterio
 import shapely
-from shapely.geometry import MultiPolygon, box, shape
+from shapely.geometry import MultiPolygon, Polygon, box, shape
 
 from app.api.schemas.report import ReportStatus
 from app.api.schemas.request import CalculateRequest
@@ -92,6 +93,11 @@ def _fake_materialize(
             source = data_dir / "RU_TVER_01" / f"CCI_Biomass_{int(year)}.tif"
             target_path = target / f"CCI_Biomass_{int(year)}.tif"
             shutil.copy(source, target_path)
+            with rasterio.open(target_path, "r+") as dst:
+                dst.update_tags(
+                    bbox=json.dumps(list(polygon_or_bbox.bounds)),
+                    tile_keys=json.dumps([tile_key]),
+                )
             paths.append(target_path)
         return paths
 
@@ -107,6 +113,11 @@ def _fake_materialize(
         target.mkdir(parents=True, exist_ok=True)
         target_path = target / clip.GFC_FILENAME
         shutil.copy(data_dir / "RU_TVER_01" / clip.GFC_FILENAME, target_path)
+        with rasterio.open(target_path, "r+") as dst:
+            dst.update_tags(
+                bbox=json.dumps(list(polygon_or_bbox.bounds)),
+                tile_keys=json.dumps([tile_key]),
+            )
         return target_path
 
     def fake_modis(*args, **kwargs):
@@ -219,6 +230,29 @@ def test_remote_optional_layer_failure_is_only_a_warning(
     assert report.status in (ReportStatus.OK, ReportStatus.PARTIAL)
     assert any("MODIS" in text for text in report.warnings)
     assert report.stock.current_tc_ha is not None
+
+
+@requires_data
+def test_gfc_failure_is_only_a_warning(
+    tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Сбой GFC (вспомогательный слой) — предупреждение, часть всё равно готова."""
+    monkeypatch.setenv("REQUESTS_DIR", str(tmp_path / "requests"))
+    _fake_materialize(data_dir, monkeypatch)
+    _fake_coverage(monkeypatch, clipped=False)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("тайл GFC недоступен")
+
+    monkeypatch.setattr(remote_part.clip, "materialize_gfc", boom)
+
+    part = remote_part.prepare_remote_part(
+        LITTLE_RECT, _request(LITTLE_RECT), Params()
+    )
+
+    assert part is not None
+    assert part.baseline_table is not None
+    assert any("GFC" in text for text in part.warnings)
 
 
 # ------------------------------- fallback -------------------------------
@@ -696,3 +730,27 @@ def test_live_prepare_remote_part_tiny_polygon(
     }
     for year in (2015, 2019, 2024):
         assert year in years
+
+
+def test_dateline_leftover_is_split_into_two_parts(monkeypatch):
+    """Остаток через ±180 обрабатывается двумя частями (без bbox на 340°)."""
+    polygon = Polygon(
+        [[170.0, 60.0], [-170.0, 60.0], [-170.0, 70.0], [170.0, 70.0]]
+    )
+    request = CalculateRequest(
+        geometry=_geojson(polygon), year_start=2019, year_end=2024
+    )
+    calls: list = []
+
+    def fake_prepare(geometry, *args, **kwargs):
+        calls.append(geometry)
+        return None
+
+    monkeypatch.setattr(remote_part, "prepare_remote_part", fake_prepare)
+
+    parts, warnings, reasons = calc_service._prepare_remote_parts(
+        polygon, {}, request, Params(), session=None
+    )
+    assert parts == []
+    assert len(calls) == 2
+    assert all(piece.bounds[2] - piece.bounds[0] < 180.0 for piece in calls)

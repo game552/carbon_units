@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -14,7 +15,7 @@ import pytest
 import rasterio
 from shapely.geometry import box
 
-from app.core import clip
+from app.core import clip, download
 
 pytestmark = [
     pytest.mark.requires_network,
@@ -51,3 +52,22 @@ def test_live_materialize_tiny_bbox(tmp_path: Path, scene: str):
     assert path.is_file()
     assert path.stat().st_size > 0
     print(f"\n[{scene}] {path} — {path.stat().st_size} байт")
+
+def test_live_multi_tile_materialize_and_modis_search(tmp_path: Path):
+    """Реальный стык тайлов CCI/GFC и STAC-поиск MODIS."""
+    polygon = box(29.99, 56.60, 30.01, 56.61)
+    paths = clip.materialize_cci(tmp_path, "MULTI", polygon, [2019])
+    assert len(paths) == 1
+    with rasterio.open(paths[0]) as src:
+        keys = json.loads(src.tags()["tile_keys"])
+        assert len(keys) >= 2, keys
+
+    gfc = clip.materialize_gfc(tmp_path, "MULTI", polygon)
+    with rasterio.open(gfc) as src:
+        keys = json.loads(src.tags()["tile_keys"])
+        assert len(keys) >= 2, keys
+
+    items = download.search_modis_items(
+        (29.99, 56.60, 30.01, 56.61), "2021-01-01", "2021-12-31"
+    )
+    assert items
