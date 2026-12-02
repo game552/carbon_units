@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import copy
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, event, inspect
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
@@ -40,7 +40,6 @@ EXPECTED_TABLES = {
     "parameters",
     "sources",
     "catalog",
-    "cache_manifest",
     "reference_import",
     "calc",
     "calc_stock",
@@ -682,4 +681,85 @@ def test_readonly_operations_do_not_commit(tmp_path, monkeypatch, sample_report)
         assert commits
     finally:
         event.remove(Engine, "commit", _on_commit)
+        reset_default_engine()
+
+
+# ------------------------------ retention ------------------------------
+
+
+def test_prune_history_keeps_active_jobs_and_recent_rows(session, sample_report):
+    """Retention удаляет старые ok/failed и calc, не трогая queued/running."""
+    session.execute(text("PRAGMA foreign_keys=ON"))
+    old = models.utcnow() - timedelta(days=40)
+    recent = models.utcnow() - timedelta(days=1)
+
+    for job_id, status, created in (
+        ("job-ok", "ok", old),
+        ("job-failed", "failed", old),
+        ("job-queued", "queued", old),
+        ("job-running", "running", old),
+        ("job-new", "ok", recent),
+    ):
+        session.add(
+            models.Job(
+                job_id=job_id,
+                status=status,
+                request_json="{}",
+                created_at=created,
+            )
+        )
+    session.commit()
+
+    old_calc = repository.save_calc(sample_report, session=session)
+    session.commit()
+    session.execute(
+        models.Calc.__table__.update()
+        .where(models.Calc.calc_id == old_calc)
+        .values(created_at=old)
+    )
+    session.commit()
+
+    # Другой вход -> другой input_hash -> отдельный (свежий) расчёт.
+    recent_report = copy.deepcopy(sample_report)
+    recent_report["calc_id"] = "00000000-0000-4000-8000-0000000000aa"
+    recent_report["input"]["year_start"] = 2020
+    recent_calc = repository.save_calc(recent_report, session=session)
+    session.commit()
+
+    result = repository.prune_history(30, session=session)
+    session.commit()
+
+    assert result == {"jobs": 2, "calcs": 1}
+    remaining = {row.job_id for row in session.query(models.Job).all()}
+    assert remaining == {"job-queued", "job-running", "job-new"}
+    assert repository.get_calc(old_calc, session=session) is None
+    assert repository.get_calc(recent_calc, session=session) is not None
+    # Дочерние строки удалённого расчёта ушли каскадом.
+    assert (
+        session.query(models.CalcStock)
+        .filter(models.CalcStock.calc_id == old_calc)
+        .count()
+        == 0
+    )
+
+
+def test_prune_history_rejects_non_positive_days(session):
+    """Некорректная глубина хранения — ``ValueError``."""
+    with pytest.raises(ValueError):
+        repository.prune_history(0, session=session)
+
+
+def test_prune_script_requires_migrations(tmp_path, monkeypatch):
+    """Скрипт на пустой БД не создаёт таблиц и требует ``alembic upgrade head``."""
+    from scripts import prune_history as script
+
+    db_path = tmp_path / "empty.db"
+    url = f"sqlite:///{db_path.as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    reset_default_engine()
+    try:
+        code = script.main(["--days", "1", "--database-url", url])
+        assert code == 2
+        assert inspect(get_default_engine()).get_table_names() == []
+    finally:
         reset_default_engine()

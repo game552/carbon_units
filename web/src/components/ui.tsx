@@ -96,12 +96,3 @@ export function Empty({ title, text }: { title: string; text?: string }) {
     </div>
   );
 }
-
-export function LeafMark() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-      <path d="M5 19c8 0 13-5 14-14-9 1-14 6-14 14Z" strokeLinejoin="round" />
-      <path d="M5 19c2.5-5.5 6.5-9.5 11-11" strokeLinecap="round" />
-    </svg>
-  );
-}

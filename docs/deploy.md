@@ -83,6 +83,8 @@ cp .env.example .env
 | `MODIS_PROVIDER_ORDER` | `planetary_computer,custom,constructed` | Порядок агрегаторов MODIS |
 | `JOB_WORKER_ENABLED` | `1` | In-process воркер `POST /calculate/async` |
 | `JOB_POLL_SECONDS` | `5` | Пауза опроса очереди заданий |
+| `JOB_SHUTDOWN_TIMEOUT` | `30` | Ожидание остановки воркера при завершении, секунды |
+| `HISTORY_RETENTION_DAYS` | `0` | Глубина хранения истории, дни (`0` — retention выключен) |
 | `REMOTE_MAX_AREA_HA_ASYNC` | `2000000` | Лимит площади части для async |
 | `REMOTE_MAX_PARTS_ASYNC` | `16` | Лимит числа частей для async |
 | `REMOTE_MAX_TILES_ASYNC` | `256` | Лимит тайлов на продукт для async |
@@ -151,23 +153,51 @@ docker compose exec api python scripts/load_reference_data.py --force --prune
 ошибка (нет файлов/БД). `--force` переимпортирует данные даже при свежем
 журнале, `--prune` удаляет строки, которых нет в CSV.
 
-### Миграции 0002/0003 на существующем томе
+### Retention истории
+
+`HISTORY_RETENTION_DAYS` задаёт глубину хранения истории в днях. При старте
+`api` (после авто-сидинга, до воркера) удаляются завершённые задания
+(`ok`/`failed`) и расчёты старше этого срока; задания `queued`/`running` не
+трогаются, дочерние `calc_*` удаляются каскадом. По умолчанию `0` — удаление
+выключено. Операция best-effort: сбой логируется и не мешает старту.
+
+Ручной запуск (сначала без `--apply` — только подсчёт):
+
+```bash
+docker compose exec api python scripts/prune_history.py --days 90
+docker compose exec api python scripts/prune_history.py --days 90 --apply
+```
+
+Скрипт не создаёт таблицы: если схема не применена, он просит выполнить
+`alembic upgrade head` и завершается с кодом `2`.
+
+### Остановка воркера заданий
+
+При остановке `api` воркер ждёт завершения текущего задания не дольше
+`JOB_SHUTDOWN_TIMEOUT`. Незавершённое задание помечается `failed`
+(«остановка сервиса»), а не возвращается в очередь, чтобы не выполниться
+повторно. Зависшие `running`-задания после аварийного завершения
+возвращаются в очередь при следующем старте.
+
+### Миграции 0002–0005 на существующем томе
 
 `0002_calc_normalization` переименовывает `calc_results` → `calc`,
 нормализует сохранённые отчёты в дочерние `calc_*`-таблицы и расширяет
 справочники. `0003_data_fragments` добавляет таблицу `data_fragment` с
 уникальным ключом `(source_id, tile_key, role, request_hash)` — журнал
 провенанса скачанных фрагментов растров (source_id ссылается на `sources`).
-Обе миграции применяются автоматически при старте нового образа на
-существующем томе `var_data` (контейнер выполняет `alembic upgrade head`).
-Перед обновлением обязательно сделайте бэкап (см. раздел 6): миграции
-переписывают схему, а downgrade восстанавливает только схему предыдущей
-ревизии.
+`0004_jobs` добавляет таблицу `job` для async-заданий. `0005_drop_cache_manifest`
+удаляет устаревшую таблицу `cache_manifest` (модель `CacheManifest` больше не
+используется; `downgrade` создаёт только пустую таблицу). Миграции применяются
+автоматически при старте нового образа на существующем томе `var_data`
+(контейнер выполняет `alembic upgrade head`). Перед обновлением обязательно
+сделайте бэкап (см. раздел 6): миграции переписывают схему, а downgrade
+восстанавливает только схему предыдущей ревизии.
 
 Проверки после обновления:
 
 ```bash
-docker compose exec api alembic current          # ожидается 0003 (head)
+docker compose exec api alembic current          # ожидается 0005 (head)
 docker compose exec api python scripts/load_reference_data.py --check
 docker compose logs --tail=100 api               # миграция, сидинг, нет ошибок
 # число расчётов, дочерних строк и фрагментов (пример для sqlite3 внутри контейнера)

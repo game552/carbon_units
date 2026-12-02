@@ -15,10 +15,13 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Protocol, Sequence
 
 from app.core import download, settings
+
+logger = logging.getLogger(__name__)
 
 
 class Provider(Protocol):
@@ -201,6 +204,13 @@ def _select(
     доступные в исходном порядке — источник не должен остаться без провайдера.
     """
     by_name = {provider.name: provider for provider in available}
+    unknown = [name for name in order if name not in by_name]
+    if unknown:
+        logger.warning(
+            "неизвестные или недоступные провайдеры в порядке: %s (доступны: %s)",
+            ", ".join(unknown),
+            ", ".join(by_name) or "нет",
+        )
     selected = [by_name[name] for name in order if name in by_name]
     return selected or list(available)
 

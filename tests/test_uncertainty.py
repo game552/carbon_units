@@ -1,4 +1,4 @@
-"""Тесты среза S7: сценарная неопределённость E и анализ чувствительности.
+"""Тесты среза S7: сценарная неопределённость E.
 
 Синтетические растры (tmp_path) дают точно известные пиксельные SD, поэтому
 ширина диапазона проверяется по прямой формуле. Реальные данные используются
@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import csv
 import json
 import math
 from pathlib import Path
@@ -20,23 +19,16 @@ import rasterio
 from rasterio.transform import from_origin
 from shapely.geometry import box
 
-from app.api.schemas.report import UncertaintyInfo
-from app.core.baseline import load_baseline_table
 from app.core.geometry import load_polygon, pixel_areas_ha
-from app.core.report import build_uncertainty_info
 from app.core.stock import read_cci_year
 from app.core.uncertainty import (
     UncertaintyError,
-    sensitivity_analysis,
     uncertainty_range,
 )
 from scripts.carbon_units import (
-    Part,
-    baseline_emissions,
     c_from_biomass,
     calc_units,
     e_from_delta_c,
-    verify_table,
 )
 
 # Параметры методики.
@@ -46,9 +38,8 @@ CO2_PER_C = 44 / 12
 # Сетка синтетических растров 3×4 (шаг 0.001°).
 SYNTH_TRANSFORM = from_origin(32.9, 56.63, 0.001, 0.001)
 
-# Полигон на две верхние левые ячейки и полигон на весь растр.
+# Полигон на две верхние левые ячейки.
 PAIR_POLYGON = box(32.9, 56.629, 32.902, 56.63)
-FULL_POLYGON = box(32.9, 56.627, 32.904, 56.63)
 
 AOI_IDS = ("RU_TVER_01", "RU_VOLOGDA_02", "RU_MORDOVIA_03", "RU_MORDOVIA_04")
 
@@ -96,45 +87,6 @@ def pair_dir(tmp_path: Path) -> Path:
     _write_cci(tmp_path / "SYNTH" / "CCI_Biomass_2019.tif", agb_2019, sd)
     _write_cci(tmp_path / "SYNTH" / "CCI_Biomass_2020.tif", agb_2019 + 10, sd)
     return tmp_path
-
-
-def _write_baseline(path: Path, aoi_id: str = "SYNTH") -> Path:
-    """Минимальная baseline.csv: g = 0.5 т C/га/год, покрытие 2019–2029."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    header = [
-        "aoi_id",
-        "pool",
-        "year_start",
-        "year_end",
-        "baseline_stock_start_tc_ha",
-        "baseline_stock_end_tc_ha",
-        "historical_rate_tc_ha_yr",
-        "reference_mean_2015_tc_ha",
-        "reference_mean_2019_tc_ha",
-    ]
-    g = 0.5
-    mean_2015, mean_2019 = 45.0, 47.0
-    rows = []
-    for year in range(2019, 2029):
-        start = mean_2019 + g * (year - 2019)
-        end = start + g
-        rows.append([aoi_id, "AGB", year, year + 1, start, end, g, mean_2015, mean_2019])
-    with path.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(header)
-        writer.writerows(rows)
-    return path
-
-
-@pytest.fixture
-def sensitivity_dir(tmp_path: Path) -> tuple[Path, Path]:
-    """CCI 2019–2024 с линейным ростом AGB и baseline.csv со своим g."""
-    for year in range(2019, 2025):
-        agb = np.full((3, 4), 100 + 10 * (year - 2019), dtype="uint16")
-        sd = np.full((3, 4), 10, dtype="uint16")
-        _write_cci(tmp_path / "SYNTH" / f"CCI_Biomass_{year}.tif", agb, sd)
-    baseline = _write_baseline(tmp_path / "methodology" / "baseline.csv")
-    return tmp_path, baseline
 
 
 # ----------------------- Неопределённость: синтетика -----------------------
@@ -347,13 +299,6 @@ def test_range_order_finiteness_and_scenario_flags(pair_dir: Path) -> None:
     assert result["unit"] == "т CO2-экв."
     assert 0.0 <= result["rho"] <= 1.0
 
-    info = build_uncertainty_info(result)
-    assert isinstance(info, UncertaintyInfo)
-    assert info.lower == result["lower"]
-    assert info.upper == result["upper"]
-    assert info.label == "сценарный"
-    assert info.is_scenario is True
-
 
 # --------------------- Контроль основного расчёта (S3) ---------------------
 
@@ -372,46 +317,6 @@ def test_reference_units_unchanged() -> None:
 
     assert result.R == pytest.approx(517.0)
     assert result.Q == 395
-
-
-# ----------------------- Чувствительность: синтетика -----------------------
-
-
-def test_sensitivity_uses_observed_trend(
-    sensitivity_dir: tuple[Path, Path]
-) -> None:
-    """g_obs по CCI, e_base_alt сценарный, основной baseline.csv не изменён."""
-    data_dir, baseline_path = sensitivity_dir
-    area = read_cci_year(
-        "SYNTH", 2024, polygon=FULL_POLYGON, data_dir=data_dir
-    ).area_ha
-
-    result = sensitivity_analysis(
-        "SYNTH",
-        polygon=FULL_POLYGON,
-        data_dir=data_dir,
-        baseline_path=baseline_path,
-        area_ha=area,
-    )
-
-    # AGB 100 → 150 за 5 лет в углероде: g_obs = 50·0.47/5 = 4.7 т C/га/год.
-    assert result["g_obs"] == pytest.approx(4.7)
-    assert result["g_baseline"] == pytest.approx(0.5)
-    assert result["label"] == "сценарный"
-    assert result["is_scenario"] is True
-    assert "исследовательск" in result["note"]
-
-    # Основной расчёт совпадает с baseline.csv (и таблица сама согласована).
-    table = load_baseline_table(str(baseline_path))
-    assert verify_table(table) == []
-    main = baseline_emissions([Part("SYNTH", area, 2019, 2029)], table)
-    assert result["e_base_main"] == pytest.approx(main)
-
-    # Альтернатива: якорь 47 т C/га + 4.7·10 лет → ΔC = 47 т C/га.
-    assert result["e_base_alt"] == pytest.approx(-47.0 * area * CO2_PER_C)
-    assert result["delta"] == pytest.approx(
-        result["e_base_alt"] - result["e_base_main"]
-    )
 
 
 # -------------------------- Реальные данные CCI --------------------------

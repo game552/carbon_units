@@ -19,10 +19,11 @@ from scripts.carbon_units import (
     Part,
     Row,
     baseline_emissions,
-    baseline_emissions_formula,
+    c_base,
     c_from_biomass,
     calc_units,
     run_case,
+    trend,
 )
 
 
@@ -113,11 +114,19 @@ def test_baseline_emissions_matches_formula(baseline_path) -> None:
     """E_base по таблице совпадает с расчётом по формулам g/c_base для всех AOI."""
     table = load_baseline_table(str(baseline_path))
     aois = sorted({aoi for aoi, _pool in table.keys()})
+    params = Params()
 
     for aoi_id in aois:
-        parts = [Part(aoi_id=aoi_id, area_ha=40.0, y_start=2023, y_end=2026)]
-        assert baseline_emissions(parts, table) == pytest.approx(
-            baseline_emissions_formula(parts, table), abs=0.01)
+        part = Part(aoi_id=aoi_id, area_ha=40.0, y_start=2023, y_end=2026)
+        row = table.rows(aoi_id, "AGB")[0]
+        g = trend(
+            row.hist_start_mean, row.hist_end_mean, table.hist_start, table.hist_end
+        )
+        delta = c_base(
+            row.hist_end_mean, g, part.y_end, table.hist_end
+        ) - c_base(row.hist_end_mean, g, part.y_start, table.hist_end)
+        expected = -part.area_ha * delta * params.c_to_co2
+        assert baseline_emissions([part], table) == pytest.approx(expected, abs=0.01)
 
 
 @pytest.mark.requires_data

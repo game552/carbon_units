@@ -16,7 +16,7 @@ import pytest
 
 from app.core.catalog import (
     CheckStatus,
-    available_aois,
+    catalog_index,
     load_catalog,
     sha256_file,
     select_aoi,
@@ -65,12 +65,6 @@ def test_catalog_loads_all_records(catalog: pd.DataFrame) -> None:
     assert catalog["relative_path"].is_unique
     assert catalog["size_bytes"].notna().all()
     assert catalog["sha256"].notna().all()
-
-
-@pytest.mark.requires_data
-def test_available_aois(catalog: pd.DataFrame) -> None:
-    """Список AOI совпадает с заявленным набором (служебные записи без AOI отброшены)."""
-    assert available_aois(catalog) == EXPECTED_AOIS
 
 
 @pytest.mark.requires_data
@@ -211,6 +205,32 @@ def test_size_mismatch(catalog_row: pd.Series, data_dir: Path, tmp_path: Path) -
     assert check.status is CheckStatus.SIZE_MISMATCH
     assert check.actual_size == int(catalog_row["size_bytes"]) - 1
     assert check.actual_sha256 is None
+
+
+def test_catalog_index_skips_empty_relative_path() -> None:
+    """catalog_index отбрасывает записи без relative_path (None/NaN/пустая строка)."""
+    df = pd.DataFrame(
+        [
+            {"relative_path": "a.tif", "sha256": "x"},
+            {"relative_path": None, "sha256": "y"},
+            {"relative_path": float("nan"), "sha256": "z"},
+            {"relative_path": "", "sha256": "w"},
+        ]
+    )
+    assert set(catalog_index(df)) == {"a.tif"}
+
+    records = [
+        {"relative_path": "b.tif"},
+        {"relative_path": None},
+        {"relative_path": ""},
+    ]
+    assert set(catalog_index(records)) == {"b.tif"}
+
+
+def test_catalog_index_rejects_pandas_series(catalog_row: pd.Series) -> None:
+    """pandas.Series не источник каталога: понятный TypeError вместо падения pandas."""
+    with pytest.raises(TypeError):
+        catalog_index(catalog_row)
 
 
 def test_path_traversal_rejected(tmp_path: Path) -> None:

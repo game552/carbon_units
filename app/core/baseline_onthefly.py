@@ -32,7 +32,6 @@ from scripts.carbon_units import BaselineError, BaselineTable, Row, c_base, tren
 __all__ = [
     "BaselineError",
     "BaselineMetadata",
-    "baseline_table_for_polygon",
     "baseline_table_with_metadata",
     "build_baseline_table",
     "build_metadata",
@@ -226,22 +225,3 @@ def baseline_table_with_metadata(
         scenario_end=end,
     )
     return table, metadata
-
-
-def baseline_table_for_polygon(
-    data_dir: str | Path,
-    key: str,
-    polygon: BaseGeometry,
-    params: MethodologyParams,
-    *,
-    scenario_end: int | None = None,
-) -> BaselineTable:
-    """Таблица базовой линии «на лету» для произвольного полигона.
-
-    Удобная обёртка над :func:`baseline_table_with_metadata`, когда нужна
-    только таблица; метаданные доступны отдельной функцией.
-    """
-    table, _ = baseline_table_with_metadata(
-        data_dir, key, polygon, params, scenario_end=scenario_end
-    )
-    return table

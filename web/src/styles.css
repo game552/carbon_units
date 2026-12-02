@@ -53,33 +53,6 @@ code {
   border-radius: 5px;
 }
 
-.app {
-  display: grid;
-  grid-template-columns: 248px minmax(0, 1fr);
-  min-height: 100vh;
-}
-
-/* ---------- sidebar ---------- */
-
-.sidebar {
-  position: sticky;
-  top: 0;
-  height: 100vh;
-  display: flex;
-  flex-direction: column;
-  gap: 26px;
-  padding: 22px 16px;
-  background: #10231a;
-  color: #dbe7df;
-}
-
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 0 8px;
-}
-
 .brand-mark {
   width: 34px;
   height: 34px;
@@ -103,114 +76,6 @@ code {
   display: block;
   font-size: 11px;
   color: #8fa89b;
-}
-
-.nav {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.nav a {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 10px;
-  border-radius: 9px;
-  color: #b9cdc2;
-  font-size: 13.5px;
-  transition: background 0.15s, color 0.15s;
-}
-
-.nav a svg {
-  opacity: 0.85;
-  flex: none;
-}
-
-.nav a:hover {
-  background: rgba(255, 255, 255, 0.06);
-  color: #fff;
-}
-
-.nav a.active {
-  background: rgba(47, 138, 99, 0.22);
-  color: #fff;
-  box-shadow: inset 0 0 0 1px rgba(47, 138, 99, 0.35);
-}
-
-.side-foot {
-  margin-top: auto;
-  padding: 0 8px;
-  font-size: 11px;
-  line-height: 1.6;
-  color: #7f968a;
-}
-
-/* ---------- layout ---------- */
-
-.main {
-  min-width: 0;
-  padding: 28px 34px 48px;
-}
-
-.page {
-  max-width: 1220px;
-  margin: 0 auto;
-  animation: rise 0.25s ease-out;
-}
-
-@keyframes rise {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-.page-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 22px;
-}
-
-.page-title {
-  margin: 0;
-  font-size: 24px;
-  font-weight: 650;
-  letter-spacing: -0.2px;
-}
-
-.page-sub {
-  margin: 4px 0 0;
-  font-size: 13px;
-  color: var(--muted);
-}
-
-.head-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.crumbs {
-  margin-bottom: 10px;
-  font-size: 11.5px;
-  color: var(--muted);
-}
-
-.crumbs a {
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.crumbs span {
-  margin: 0 6px;
 }
 
 /* ---------- KPI ---------- */
@@ -265,10 +130,6 @@ code {
   border-radius: var(--radius);
   background: var(--surface);
   box-shadow: var(--shadow);
-}
-
-.page > .card {
-  margin-bottom: 14px;
 }
 
 .grid-2 {
@@ -385,16 +246,6 @@ code {
   background: var(--accent-dark);
 }
 
-.btn.ghost {
-  border-color: var(--line);
-  background: #fff;
-  color: var(--ink);
-}
-
-.btn.ghost:hover {
-  background: #f7faf7;
-}
-
 /* ---------- segmented control ---------- */
 
 .seg {
@@ -419,39 +270,6 @@ code {
   color: var(--ink);
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(19, 32, 24, 0.1);
-}
-
-/* ---------- demo switch ---------- */
-
-.demo {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px 4px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: #fff;
-}
-
-.demo span {
-  padding: 0 5px;
-  font-size: 10.5px;
-  color: var(--muted);
-}
-
-.demo button {
-  padding: 4px 8px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.demo button.on {
-  background: #eef3ee;
-  color: var(--ink);
-  font-weight: 600;
 }
 
 /* ---------- chips ---------- */
@@ -529,23 +347,10 @@ code {
   font-variant-numeric: tabular-nums;
 }
 
-.row-link {
-  cursor: pointer;
-}
-
-.cell-main {
-  font-weight: 600;
-}
-
 .cell-sub {
   max-width: 380px;
   font-size: 11px;
   color: var(--muted);
-}
-
-.go {
-  color: var(--accent);
-  font-weight: 700;
 }
 
 /* ---------- banners ---------- */
@@ -630,30 +435,6 @@ code {
 }
 
 /* ---------- map ---------- */
-
-.map {
-  overflow: hidden;
-  border: 1px solid #e2e9e2;
-  border-radius: 11px;
-  background: #eef3ed;
-}
-
-.map svg {
-  display: block;
-  width: 100%;
-  height: auto;
-}
-
-.map-label {
-  font-size: 9.5px;
-  font-weight: 600;
-  fill: #22402f;
-}
-
-.map-caption {
-  font-size: 9px;
-  fill: #6b7a72;
-}
 
 .map-legend {
   display: flex;
@@ -856,8 +637,7 @@ code {
   color: var(--muted);
 }
 
-.field input,
-.field textarea {
+.field input {
   padding: 9px 11px;
   border: 1px solid var(--line);
   border-radius: 9px;
@@ -868,23 +648,9 @@ code {
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 
-.field input:focus,
-.field textarea:focus {
+.field input:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(30, 107, 74, 0.12);
-}
-
-.field textarea {
-  min-height: 200px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11.5px;
-  line-height: 1.5;
-  resize: vertical;
-}
-
-.field textarea[readonly] {
-  background: #f7faf7;
-  color: #5c6b63;
 }
 
 .hint {
@@ -968,59 +734,6 @@ code {
   color: var(--muted);
 }
 
-/* ---------- split-view расчёта ---------- */
-
-/* Слева — форма и крупная карта, справа — inline-отчёт. */
-.calc-split {
-  display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
-  gap: 14px;
-  align-items: start;
-}
-
-.calc-split-left,
-.calc-split-right {
-  min-width: 0;
-}
-
-.calc-split-left form {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-/* Крупная карта — визуально первой в левой колонке. */
-.calc-split-left form > .card:first-child {
-  order: 2;
-}
-
-.calc-split-left form > .card:nth-child(2) {
-  order: 1;
-}
-
-/* Карта в split-view крупнее обычной карточки. */
-.calc-split .map3d {
-  height: 520px;
-}
-
-.report-panel-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-  margin-bottom: 14px;
-}
-
-.report-panel-head .btn {
-  white-space: nowrap;
-}
-
-/* ReportView — набор блоков без обёртки, поэтому задаём отступы панели. */
-.report-panel > .card {
-  margin-bottom: 14px;
-}
-
 /* Draggable-угол прямоугольника (DOM-маркер MapLibre): белый круг с оранжевой обводкой. */
 .map-corner {
   width: 14px;
@@ -1047,48 +760,11 @@ code {
   .prov {
     grid-template-columns: minmax(0, 1fr);
   }
-
-  .calc-split {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 @media (max-width: 860px) {
-  .app {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .sidebar {
-    position: static;
-    height: auto;
-    flex-direction: row;
-    align-items: center;
-    gap: 14px;
-    padding: 12px 16px;
-  }
-
-  .nav {
-    flex-direction: row;
-  }
-
-  .side-foot {
-    display: none;
-  }
-
   .brand-sub {
     display: none;
-  }
-
-  .main {
-    padding: 20px 16px 40px;
-  }
-
-  .calc-split .map3d {
-    height: 420px;
-  }
-
-  .page-head {
-    flex-direction: column;
   }
 }
 

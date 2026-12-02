@@ -1,4 +1,4 @@
-"""Сценарная неопределённость диапазона E и анализ чувствительности (срез S7).
+"""Сценарная неопределённость диапазона E (срез S7).
 
 Модуль чистый: при импорте не открывается ни один растр и не выполняется
 сетевых вызовов. Все данные читаются только внутри функций по явному пути.
@@ -21,15 +21,6 @@
 ``AGB_difference_SD``). Поэтому по умолчанию ``ρ = 0``; ``ρ = 1`` при равных
 SD даёт нулевую ширину. Диапазон — сценарная величина и не заменяет
 основной расчёт.
-
-Анализ чувствительности
------------------------
-Наблюдаемый тренд CCI 2019–2024 даёт ``g_obs = (c_2024 − c_2019) / 5``.
-Альтернативный прогноз базовой линии на горизонт до 2029 строится по
-``c_base``-логике с ``g_obs`` при том же якоре 2019 года, что и в
-``baseline.csv``; меняется только наклон ``g``. Это исследовательский
-результат («только для исследовательского отчёта»), основной расчёт не
-модифицируется.
 """
 
 from __future__ import annotations
@@ -43,34 +34,24 @@ import rasterio
 from rasterio.windows import Window, from_bounds
 from shapely.geometry.base import BaseGeometry
 
-from app.core.baseline import load_baseline_table
 from app.core.geometry import pixel_areas_ha_cached, validate_aoi_id
 from app.core.stock import (
     AGB_BAND,
-    CURRENT_YEAR,
     DEFAULT_CF,
     DEFAULT_DATA_DIR,
-    DEFAULT_FIRST_YEAR,
     SD_BAND,
     cci_path,
     load_aoi_polygon,
-    stock_series,
 )
-from scripts.carbon_units import Params, c_base, trend
+from scripts.carbon_units import Params
 
 # Параметры сценария по умолчанию.
 DEFAULT_RHO = 0.0
 DEFAULT_K = 2.0
-# Конец расчётного горизонта и якорь прогноза (см. parameters.csv).
-SCENARIO_END_YEAR = 2029
-# Таблица базовой линии методики.
-DEFAULT_BASELINE_PATH = DEFAULT_DATA_DIR / "methodology" / "baseline.csv"
 # Пометка сценарности во всех результатах среза.
 SCENARIO_LABEL = "сценарный"
 # Единица выбросов.
 EMISSIONS_UNIT = "т CO2-экв."
-# Текстовая пометка исследовательского статуса анализа чувствительности.
-SENSITIVITY_NOTE = "только для исследовательского отчёта"
 
 
 class UncertaintyError(ValueError):
@@ -322,102 +303,3 @@ def uncertainty_range(
     }
 
 
-# --------------------------------------------------------------------------
-# Анализ чувствительности
-# --------------------------------------------------------------------------
-
-
-def sensitivity_analysis(
-    aoi_id: str,
-    *,
-    year_start: int = DEFAULT_FIRST_YEAR,
-    year_end: int = SCENARIO_END_YEAR,
-    obs_year_start: int = DEFAULT_FIRST_YEAR,
-    obs_year_end: int = CURRENT_YEAR,
-    polygon: BaseGeometry | None = None,
-    data_dir: str | Path | None = None,
-    baseline_path: str | Path | None = None,
-    area_ha: float | None = None,
-    pool: str = "AGB",
-    cf: float | None = None,
-    c_to_co2: float | None = None,
-) -> dict[str, Any]:
-    """Сравнение базовой линии с прогнозом по наблюдаемому тренду CCI.
-
-    Наблюдаемый ``g_obs`` считается по запасу на гектар (``carbon_tc_ha``)
-    между ``obs_year_start`` и ``obs_year_end``. Альтернативный прогноз
-    ``e_base_alt`` строится по ``c_base``-логике с тем же якорем (год
-    ``hist_end`` из ``baseline.csv``) и той же площадью, что и основной
-    ``e_base_main``; различие только в наклоне ``g``. Такой прогноз —
-    исследовательский, основной расчёт не меняется.
-    """
-    aoi_id = _validate_aoi(aoi_id)
-    year_start, year_end = int(year_start), int(year_end)
-    obs_year_start, obs_year_end = int(obs_year_start), int(obs_year_end)
-    if year_end < year_start:
-        raise UncertaintyError("year_end не может быть меньше year_start")
-    if obs_year_end <= obs_year_start:
-        raise UncertaintyError(
-            "obs_year_end должен быть больше obs_year_start для тренда"
-        )
-    factor = _resolve_c_to_co2(c_to_co2)
-
-    observed = stock_series(
-        aoi_id,
-        range(obs_year_start, obs_year_end + 1),
-        polygon=polygon,
-        data_dir=data_dir,
-        cf=cf,
-    )
-    obs_first, obs_last = observed[0], observed[-1]
-    g_obs = (obs_last.carbon_tc_ha - obs_first.carbon_tc_ha) / (
-        obs_year_end - obs_year_start
-    )
-
-    area = float(area_ha) if area_ha is not None else obs_last.area_ha
-    if not math.isfinite(area) or area <= 0.0:
-        raise UncertaintyError(f"площадь должна быть положительной, получено {area!r}")
-
-    path = (
-        Path(baseline_path)
-        if baseline_path is not None
-        else DEFAULT_BASELINE_PATH
-    )
-    table = load_baseline_table(str(path))
-    rows = table.rows(aoi_id, pool)
-    g_baseline = trend(
-        rows[0].hist_start_mean,
-        rows[0].hist_end_mean,
-        table.hist_start,
-        table.hist_end,
-    )
-
-    # Общий якорь основного и альтернативного прогноза — конец истории.
-    anchor_year = table.hist_end
-    anchor_stock = table.stock(aoi_id, pool, anchor_year)
-
-    def project(g: float) -> float:
-        """E_base по c_base-логике с наклоном ``g`` на заданном периоде."""
-        delta = c_base(anchor_stock, g, year_end, anchor_year) - c_base(
-            anchor_stock, g, year_start, anchor_year
-        )
-        return -delta * area * factor
-
-    e_base_main = project(g_baseline)
-    e_base_alt = project(g_obs)
-    for value in (g_obs, g_baseline, e_base_main, e_base_alt):
-        if not math.isfinite(value):
-            raise UncertaintyError(
-                f"нефинитный результат чувствительности для {aoi_id!r}: {value!r}"
-            )
-
-    return {
-        "g_obs": g_obs,
-        "g_baseline": g_baseline,
-        "e_base_main": e_base_main,
-        "e_base_alt": e_base_alt,
-        "delta": e_base_alt - e_base_main,
-        "label": SCENARIO_LABEL,
-        "is_scenario": True,
-        "note": SENSITIVITY_NOTE,
-    }

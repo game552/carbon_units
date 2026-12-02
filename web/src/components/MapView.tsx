@@ -51,9 +51,6 @@ const OVERLAY_LAYER_IDS = [
   'query-line',
   'coverage-requested-line',
   'coverage-effective-line',
-  'draft-fill',
-  'draft-line-layer',
-  'draft-points-layer',
   'rect-preview-fill',
   'rect-preview-line',
 ] as const;
@@ -147,55 +144,6 @@ const setRectPreview = (map: MapLibreMap, bbox: Bbox | null): void => {
   source.setData((bbox ? featureOfBbox(bbox) : EMPTY) as never);
 };
 
-const setDraftSources = (map: MapLibreMap, points: Position[]): void => {
-  const polygon = map.getSource('draft-polygon') as GeoJSONSource | undefined;
-  const line = map.getSource('draft-line') as GeoJSONSource | undefined;
-  const vertices = map.getSource('draft-points') as GeoJSONSource | undefined;
-  if (polygon) {
-    // Заливка черновика появляется при ≥3 вершинах: замыкаем кольцо.
-    polygon.setData(
-      (points.length >= 3
-        ? {
-            type: 'FeatureCollection',
-            features: [
-              {
-                type: 'Feature',
-                properties: {},
-                geometry: {
-                  type: 'Polygon',
-                  coordinates: [[...points, points[0]]],
-                },
-              },
-            ],
-          }
-        : EMPTY) as never,
-    );
-  }
-  if (line) {
-    const features =
-      points.length >= 2
-        ? [
-            {
-              type: 'Feature',
-              properties: {},
-              geometry: { type: 'LineString', coordinates: points },
-            },
-          ]
-        : [];
-    line.setData({ type: 'FeatureCollection', features } as never);
-  }
-  if (vertices) {
-    vertices.setData({
-      type: 'FeatureCollection',
-      features: points.map((point) => ({
-        type: 'Feature',
-        properties: {},
-        geometry: { type: 'Point', coordinates: point },
-      })),
-    } as never);
-  }
-};
-
 const boundsOf = (geometries: Geometry[]): [[number, number], [number, number]] | null => {
   const points: Position[] = [];
   const walk = (value: unknown): void => {
@@ -248,7 +196,6 @@ export default function MapView({
   selectableAois = false,
   onAoiToggle,
   changes = NO_CHANGES,
-  tool = 'polygon',
   coverage = null,
   focusKey = null,
 }: {
@@ -260,7 +207,6 @@ export default function MapView({
   selectableAois?: boolean;
   onAoiToggle?: (aoiId: string) => void;
   changes?: ChangeFeature[] | null;
-  tool?: 'polygon' | 'rectangle';
   coverage?: { requested: Bbox; effective: Bbox; clipped: boolean } | null;
   // Смена ключа явно центрирует карту на текущей геометрии (например, при
   // открытии другого отчёта из истории). null/undefined — без авто-фита.
@@ -272,24 +218,20 @@ export default function MapView({
   const cornerMarkersRef = useRef<Marker[]>([]);
   const rectBboxRef = useRef<Bbox | null>(null);
   const drawRef = useRef<{ active: boolean; start: Position; current: Position } | null>(null);
-  const draftRef = useRef<Position[]>([]);
   const valueRef = useRef(value);
   const onChangeRef = useRef(onChange);
   const readOnlyRef = useRef(readOnly);
   const selectableRef = useRef(selectableAois);
   const onAoiToggleRef = useRef(onAoiToggle);
-  const rectModeRef = useRef(tool === 'rectangle');
-  // Инструмент, для которого уже выполнен авто-фит. Смена инструмента или
-  // первое появление геометрии центрируют карту, последующие правки — нет,
-  // иначе перетаскивание углов «прыгало» бы на каждый onChange.
-  const autoFitToolRef = useRef<string | null>(null);
+  // Авто-фит выполняется один раз — при первом появлении геометрии; последующие
+  // правки углов не должны «прыгать» камерой на каждый onChange.
+  const autoFitDoneRef = useRef(false);
   // Последний обработанный focusKey: повторный рендер с тем же ключом камеру не двигает.
   const focusRef = useRef<string | number | null | undefined>(undefined);
   const [ready, setReady] = useState(false);
   // Растёт при каждой перезагрузке стиля (например, офлайн-fallback),
   // чтобы эффекты заново заполнили источники после сброса стиля.
   const [styleVersion, setStyleVersion] = useState(0);
-  const [draft, setDraft] = useState<Position[]>([]);
   const [previewArea, setPreviewArea] = useState<number | null>(null);
 
   valueRef.current = value;
@@ -297,7 +239,6 @@ export default function MapView({
   readOnlyRef.current = readOnly;
   selectableRef.current = selectableAois;
   onAoiToggleRef.current = onAoiToggle;
-  rectModeRef.current = tool === 'rectangle';
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -527,35 +468,6 @@ export default function MapView({
         paint: { 'line-color': '#b45309', 'line-width': 2, 'line-dasharray': [3, 2] },
       });
 
-      // Заливка черновика контура — ниже пунктира и вершин, чтобы они были сверху.
-      map.addSource('draft-polygon', { type: 'geojson', data: EMPTY });
-      map.addLayer({
-        id: 'draft-fill',
-        type: 'fill',
-        source: 'draft-polygon',
-        paint: { 'fill-color': '#f59e0b', 'fill-opacity': 0.28 },
-      });
-      map.addSource('draft-line', { type: 'geojson', data: EMPTY });
-      map.addLayer({
-        id: 'draft-line-layer',
-        type: 'line',
-        source: 'draft-line',
-        paint: { 'line-color': '#f97316', 'line-width': 2, 'line-dasharray': [2, 2] },
-      });
-      map.addSource('draft-points', { type: 'geojson', data: EMPTY });
-      map.addLayer({
-        id: 'draft-points-layer',
-        type: 'circle',
-        source: 'draft-points',
-        paint: {
-          // Вершины свободного контура — белые круги с оранжевой обводкой.
-          'circle-radius': 6,
-          'circle-color': '#ffffff',
-          'circle-stroke-color': '#f97316',
-          'circle-stroke-width': 2,
-        },
-      });
-
       // Превью прямоугольника при рисовании/перетаскивании углов.
       map.addSource('rect-preview', { type: 'geojson', data: EMPTY });
       map.addLayer({
@@ -609,7 +521,7 @@ export default function MapView({
     };
 
     map.on('mousedown', (event: MapMouseEvent) => {
-      if (!rectModeRef.current || readOnlyRef.current) return;
+      if (readOnlyRef.current) return;
       if (event.originalEvent.button !== 0) return;
       const point: Position = [event.lngLat.lng, event.lngLat.lat];
       drawRef.current = { active: true, start: point, current: point };
@@ -640,27 +552,15 @@ export default function MapView({
     window.addEventListener('mouseup', finishDraw);
 
     map.on('click', (event: MapMouseEvent) => {
-      // В режиме выбора AOI клик по полигону переключает участок,
-      // а не добавляет вершину ручного контура.
-      if (selectableRef.current) {
-        // Слой появляется только после загрузки стиля — без него клик игнорируем.
-        if (!map.getLayer('aois-fill')) return;
-        const features = map.queryRenderedFeatures(event.point, {
-          layers: ['aois-fill'],
-        });
-        const aoiId = features[0]?.properties?.aoi_id;
-        if (aoiId) onAoiToggleRef.current?.(String(aoiId));
-        return;
-      }
-      // В прямоугольном режиме клик не добавляет вершины свободного контура.
-      if (readOnlyRef.current || rectModeRef.current) return;
-      const point: Position = [
-        Number(event.lngLat.lng.toFixed(6)),
-        Number(event.lngLat.lat.toFixed(6)),
-      ];
-      draftRef.current = [...draftRef.current, point];
-      setDraft(draftRef.current);
-      setDraftSources(map, draftRef.current);
+      // В режиме выбора AOI клик по полигону переключает участок.
+      if (!selectableRef.current) return;
+      // Слой появляется только после загрузки стиля — без него клик игнорируем.
+      if (!map.getLayer('aois-fill')) return;
+      const features = map.queryRenderedFeatures(event.point, {
+        layers: ['aois-fill'],
+      });
+      const aoiId = features[0]?.properties?.aoi_id;
+      if (aoiId) onAoiToggleRef.current?.(String(aoiId));
     });
 
     return () => {
@@ -683,12 +583,12 @@ export default function MapView({
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    if (tool === 'rectangle' && !readOnly) {
+    if (!readOnly) {
       map.dragPan.disable();
     } else {
       map.dragPan.enable();
     }
-  }, [tool, readOnly, ready]);
+  }, [readOnly, ready]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -778,17 +678,17 @@ export default function MapView({
     }
 
     if (value) {
-      // Авто-фит только при первом появлении геометрии или смене инструмента:
-      // правки контура (drag углов) не должны каждый раз переснимать камеру.
-      if (autoFitToolRef.current !== tool) {
+      // Авто-фит только при первом появлении геометрии: правки контура
+      // (drag углов) не должны каждый раз переснимать камеру.
+      if (!autoFitDoneRef.current) {
         const bounds = boundsOf([value]);
         if (bounds) {
-          autoFitToolRef.current = tool;
+          autoFitDoneRef.current = true;
           map.fitBounds(bounds, { padding: fitPadding(), duration: 400, maxZoom: 13 });
         }
       }
     }
-  }, [value, tool, ready, styleVersion]);
+  }, [value, ready, styleVersion]);
 
   // Явное центрирование при смене focusKey (например, открыли другой отчёт):
   // правки контура (drag углов) focusKey не меняют, поэтому камера не прыгает.
@@ -851,7 +751,7 @@ export default function MapView({
     cornerMarkersRef.current.forEach((marker) => marker.remove());
     cornerMarkersRef.current = [];
     rectBboxRef.current = null;
-    if (!ready || tool !== 'rectangle' || readOnly) return;
+    if (!ready || readOnly) return;
 
     const bbox = geometryBbox(value);
     if (!bbox) return;
@@ -898,78 +798,36 @@ export default function MapView({
       marker.on('dragend', () => apply(marker, index, true));
       return marker;
     });
-  }, [value, tool, readOnly, ready, styleVersion]);
-
-  const finish = () => {
-    if (draftRef.current.length < 3) return;
-    const ring: Position[] = [...draftRef.current, draftRef.current[0]];
-    onChangeRef.current?.({ type: 'Polygon', coordinates: [ring] });
-    draftRef.current = [];
-    setDraft([]);
-    const map = mapRef.current;
-    if (map) setDraftSources(map, []);
-  };
+  }, [value, readOnly, ready, styleVersion]);
 
   const clear = () => {
-    draftRef.current = [];
-    setDraft([]);
     drawRef.current = null;
     setPreviewArea(null);
     const map = mapRef.current;
-    if (map) {
-      setDraftSources(map, []);
-      setRectPreview(map, null);
-    }
+    if (map) setRectPreview(map, null);
     onChangeRef.current?.(null);
   };
 
   const changePolygons = (changes ?? []).filter((feature) => feature.geometry !== null).length;
-  const rectangleArea = tool === 'rectangle' ? (previewArea ?? geometryAreaHa(value)) : null;
+  const rectangleArea = previewArea ?? geometryAreaHa(value);
 
   return (
     <div className="map-wrap">
       <div className="map3d" ref={containerRef} />
       {!readOnly && (
         <div className="map-toolbar">
-          {tool === 'rectangle' ? (
-            <>
-              <button
-                type="button"
-                className="map-btn"
-                onClick={clear}
-                disabled={!value && draft.length === 0}
-              >
-                Очистить
-              </button>
-              <span className="map-hint">перетащите по карте — прямоугольник; углы можно двигать</span>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                className="map-btn"
-                onClick={finish}
-                disabled={draft.length < 3}
-              >
-                Завершить
-              </button>
-              <button
-                type="button"
-                className="map-btn"
-                onClick={clear}
-                disabled={!value && draft.length === 0}
-              >
-                Очистить
-              </button>
-              <span className="map-hint">клик по карте — вершина</span>
-            </>
-          )}
+          <button
+            type="button"
+            className="map-btn"
+            onClick={clear}
+            disabled={!value}
+          >
+            Очистить
+          </button>
+          <span className="map-hint">перетащите по карте — прямоугольник; углы можно двигать</span>
         </div>
       )}
-      {!readOnly && tool === 'polygon' && draft.length > 0 && (
-        <div className="map-status">вершин: {draft.length}</div>
-      )}
-      {!readOnly && tool === 'rectangle' && rectangleArea !== null && (
+      {!readOnly && rectangleArea !== null && (
         <div className="map-status">
           площадь: {rectangleArea.toFixed(1)} га · углов: {value ? 4 : 0}
         </div>

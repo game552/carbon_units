@@ -17,7 +17,6 @@ from shapely.geometry import box
 from app.core.baseline import load_baseline_table
 from app.core.baseline_onthefly import (
     BaselineError,
-    baseline_table_for_polygon,
     baseline_table_with_metadata,
     build_baseline_table,
     build_metadata,
@@ -34,9 +33,6 @@ AOI_IDS = ("RU_TVER_01", "RU_VOLOGDA_02", "RU_MORDOVIA_03", "RU_MORDOVIA_04")
 # ~1.2e-4 относительно (разная реализация площадей пикселей, не округление CSV).
 # Допуск 1e-3 оставляет запас и при этом ловит сломанную формулу.
 REL_TOL = 1e-3
-# У малого тренда (MORDOVIA_04, g≈0.044) относительная погрешность средних
-# усиливается при делении на 4 года, поэтому скорость сверяем по модулю.
-RATE_ABS_TOL = 1e-3
 
 # ---------------------- Синтетика: параметры и растры ----------------------
 
@@ -117,33 +113,6 @@ def test_historical_means_match_baseline_csv(data_dir, baseline_path, aoi_id):
     row = table.rows(aoi_id, "AGB")[0]
     assert ref_start == pytest.approx(row.hist_start_mean, rel=REL_TOL)
     assert ref_end == pytest.approx(row.hist_end_mean, rel=REL_TOL)
-
-
-@pytest.mark.requires_data
-@pytest.mark.parametrize("aoi_id", AOI_IDS)
-def test_baseline_table_for_polygon_matches_csv(
-    data_dir, baseline_path, params_path, aoi_id
-):
-    """Таблица «на лету» повторяет строки baseline.csv в пределах допуска."""
-    csv_table = load_baseline_table(str(baseline_path))
-    params = load_params(str(params_path))
-    polygon = load_aoi_polygon(aoi_id, data_dir=data_dir)
-
-    table = baseline_table_for_polygon(data_dir, aoi_id, polygon, params)
-    # Внутренняя согласованность: строки и скорости точно по формулам.
-    assert verify_table(table) == []
-
-    got = table.rows(aoi_id, "AGB")
-    expected = csv_table.rows(aoi_id, "AGB")
-    assert len(got) == len(expected)
-
-    for row, ref in zip(got, expected):
-        assert (row.year_start, row.year_end) == (ref.year_start, ref.year_end)
-        assert row.stock_start == pytest.approx(ref.stock_start, rel=REL_TOL)
-        assert row.stock_end == pytest.approx(ref.stock_end, rel=REL_TOL)
-        assert row.rate == pytest.approx(ref.rate, abs=RATE_ABS_TOL)
-        assert row.hist_start_mean == pytest.approx(ref.hist_start_mean, rel=REL_TOL)
-        assert row.hist_end_mean == pytest.approx(ref.hist_end_mean, rel=REL_TOL)
 
 
 @pytest.mark.requires_data

@@ -138,3 +138,60 @@ def test_modis_constructed_url_is_fallback(monkeypatch):
     )
     expected = download.modis_asset_hrefs(item_id, "Burn_Date", tile_key="h20v03")
     assert candidates == [expected]
+
+
+def test_custom_cci_provider_selected_via_mirrors(monkeypatch):
+    """``CCI_PROVIDER_ORDER=custom`` + зеркала: выбран только custom-провайдер."""
+    monkeypatch.setenv(
+        "CCI_URL_MIRRORS", "https://mirror.example/{year}/{tile}_{role}.tif"
+    )
+    monkeypatch.setenv("CCI_PROVIDER_ORDER", "custom")
+
+    selected = providers.providers_for(download.CCI_SOURCE_ID)
+    assert [provider.name for provider in selected] == ["custom"]
+
+    candidates = providers.href_candidates(
+        download.CCI_SOURCE_ID, "AGB", "N60E030", years=[2019]
+    )
+    assert candidates == [["https://mirror.example/2019/N60E030_AGB.tif"]]
+
+
+def test_unknown_provider_name_logs_warning(monkeypatch, caplog):
+    """Неизвестное имя в ``*_PROVIDER_ORDER`` пишется в warning, fallback цел."""
+    monkeypatch.setenv(
+        "CCI_URL_MIRRORS", "https://mirror.example/{year}/{tile}_{role}.tif"
+    )
+    monkeypatch.setenv("CCI_PROVIDER_ORDER", "custom,does_not_exist")
+
+    with caplog.at_level("WARNING", logger="app.core.providers"):
+        selected = providers.providers_for(download.CCI_SOURCE_ID)
+
+    assert [provider.name for provider in selected] == ["custom"]
+    assert "does_not_exist" in caplog.text
+
+
+def test_check_providers_exit_ignores_portal_failures(monkeypatch):
+    """Провал порталов-кандидатов не влияет на exit code (они информационные)."""
+    from scripts import check_providers
+
+    # Провайдеры CCI/GFC/PC — успех, порталы — провал.
+    monkeypatch.setattr(
+        check_providers,
+        "_range_check",
+        lambda name, url, timeout: "[провайдер]" in name,
+    )
+    monkeypatch.setattr(check_providers, "_stac_check", lambda timeout: True)
+
+    assert check_providers.main() == 0
+
+
+def test_check_providers_exit_fails_on_integrated_provider(monkeypatch):
+    """Провал интегрированного провайдера даёт exit code 1."""
+    from scripts import check_providers
+
+    monkeypatch.setattr(
+        check_providers, "_range_check", lambda name, url, timeout: False
+    )
+    monkeypatch.setattr(check_providers, "_stac_check", lambda timeout: True)
+
+    assert check_providers.main() == 1

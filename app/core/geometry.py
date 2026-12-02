@@ -180,14 +180,6 @@ def polygon_area_ha(polygon: BaseGeometry) -> float:
     return float(projected.area) / _M2_PER_HA
 
 
-def intersect_area_ha(a: BaseGeometry, b: BaseGeometry) -> float:
-    """Площадь пересечения двух полигонов (EPSG:4326) в гектарах."""
-    intersection = shapely.intersection(a, b)
-    if intersection.is_empty:
-        return 0.0
-    return polygon_area_ha(intersection)
-
-
 def pixel_areas_ha(
     transform: Affine,
     shape: tuple[int, int],
@@ -353,3 +345,51 @@ def split_by_aoi(
             {"aoi_id": aoi_id, "area_ha": area_ha, "geometry": intersection}
         )
     return parts
+
+
+def polygonal_parts(geometry: BaseGeometry) -> list[BaseGeometry]:
+    """Полигональные компоненты геометрии (для ``Polygon``/``MultiPolygon``)."""
+    if geometry is None or geometry.is_empty:
+        return []
+    if geometry.geom_type == "Polygon":
+        return [geometry]
+    if geometry.geom_type == "MultiPolygon":
+        return [part for part in geometry.geoms if not part.is_empty]
+    parts: list[BaseGeometry] = []
+    for part in shapely.get_parts(geometry):
+        if part.is_empty:
+            continue
+        if part.geom_type == "Polygon":
+            parts.append(part)
+        elif part.geom_type == "MultiPolygon":
+            parts.extend(item for item in part.geoms if not item.is_empty)
+    return parts
+
+
+def leftover_geometries(
+    query: BaseGeometry,
+    aoi_geometries: Mapping[str, BaseGeometry],
+    *,
+    min_area_ha: float,
+) -> list[BaseGeometry]:
+    """Части запроса вне объединения AOI с площадью не меньше ``min_area_ha``.
+
+    Крошечные осколки отбрасываются: они не стоят сетевых вызовов и легко
+    возникают из-за погрешности пересечения полигонов.
+    """
+    if aoi_geometries:
+        union = shapely.union_all(list(aoi_geometries.values()))
+        leftover = shapely.difference(query, union)
+    else:
+        leftover = query
+
+    result: list[BaseGeometry] = []
+    for part in polygonal_parts(leftover):
+        try:
+            area = float(polygon_area_ha(part))
+        except Exception:  # некорректный осколок — не повод ронять запрос
+            continue
+        if area < min_area_ha:
+            continue
+        result.append(part)
+    return result

@@ -219,21 +219,6 @@ def baseline_emissions(parts: Iterable[Part], table: BaselineTable,
     return total
 
 
-def baseline_emissions_formula(parts: Iterable[Part], table: BaselineTable,
-                               p: Params = Params()) -> float:
-    """То же, но по формулам g и c_base из средних значений (для сверки)."""
-    total = 0.0
-    for part in parts:
-        _check_part(part)
-        r = table.rows(part.aoi_id, part.pool)[0]
-        g = trend(r.hist_start_mean, r.hist_end_mean,
-                  table.hist_start, table.hist_end)
-        dc = (c_base(r.hist_end_mean, g, part.y_end, table.hist_end)
-              - c_base(r.hist_end_mean, g, part.y_start, table.hist_end))
-        total += -part.area_ha * dc * p.c_to_co2
-    return total
-
-
 def verify_table(table: BaselineTable, tol: float = 1e-6) -> List[str]:
     """Сверяет запасы и скорости в таблице с формулами. Возвращает список расхождений."""
     issues = []

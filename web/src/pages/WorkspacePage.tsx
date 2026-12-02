@@ -196,6 +196,10 @@ export default function WorkspacePage() {
   const [reportError, setReportError] = useState<string | null>(null);
   // Счётчик запросов: ответ устаревшего openReport не должен перетирать новый.
   const reportTokenRef = useRef(0);
+  // Отмена поллинга фонового расчёта: при размонтировании и новом расчёте.
+  const pollingControllerRef = useRef<AbortController | null>(null);
+  // Счётчик отправок: устаревший расчёт не должен сбрасывать «Считаем…» нового.
+  const submitTokenRef = useRef(0);
   // Первый вход в ручной режим сеет контур из AOI. Повторные переключения
   // не должны затирать уже нарисованную геометрию.
   const manualSeededRef = useRef(false);
@@ -224,6 +228,9 @@ export default function WorkspacePage() {
 
   // Снимаем слушатели ресайза при размонтировании.
   useEffect(() => () => resizeCleanupRef.current?.(), []);
+
+  // Отменяем незавершённый поллинг фонового расчёта при уходе со страницы.
+  useEffect(() => () => pollingControllerRef.current?.abort(), []);
 
   // Начало перетаскивания левой кромки отчёта.
   const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -398,7 +405,7 @@ export default function WorkspacePage() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [coverageKey]);
+  }, [coverageKey, mode]);
 
   // Стабильный объект превью покрытия для MapView: иначе новый литерал
   // на каждом рендере перезапускал бы source.setData.
@@ -474,7 +481,7 @@ export default function WorkspacePage() {
       geometry = aoiGeometry;
     } else {
       if (!manualGeometry || !isGeometry(manualGeometry)) {
-        setError('Геометрия участка не задана: нарисуйте прямоугольник или полигон на карте.');
+        setError('Геометрия участка не задана: нарисуйте прямоугольник на карте.');
         return;
       }
       geometry = manualGeometry;
@@ -482,6 +489,14 @@ export default function WorkspacePage() {
 
     setError(null);
     setSubmitting(true);
+    // Новый расчёт отменяет поллинг предыдущего фонового расчёта.
+    pollingControllerRef.current?.abort();
+    const token = (submitTokenRef.current += 1);
+    // Контроллер отменяет и обычный запрос, и поллинг фонового расчёта.
+    const controller = new AbortController();
+    pollingControllerRef.current = controller;
+    // Дедлайн считаем от начала отправки, а не от первого ответа очереди.
+    const deadline = Date.now() + 15 * 60 * 1000;
     try {
       const payload = {
         geometry,
@@ -496,25 +511,30 @@ export default function WorkspacePage() {
       if (background) {
         // Большие полигоны считаем в фоне, чтобы не держать HTTP-запрос.
         const created = await postCalculateAsync(payload);
-        let job = await fetchJob(created.job_id);
-        const deadline = Date.now() + 15 * 60 * 1000;
+        const signal = controller.signal;
+        let job = await fetchJob(created.job_id, signal);
         while (
           (job.status === 'queued' || job.status === 'running') &&
           Date.now() < deadline
         ) {
           await new Promise((resolve) => setTimeout(resolve, 1500));
-          job = await fetchJob(created.job_id);
+          if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+          job = await fetchJob(created.job_id, signal);
         }
         if (job.status === 'failed') {
           throw new Error(job.error || 'фоновый расчёт завершился ошибкой');
         }
         if (job.status !== 'ok' || !job.calc_id) {
-          throw new Error('фоновый расчёт не завершился за отведённое время');
+          throw new Error(
+            'фоновый расчёт не завершился за 15 минут — результат может появиться в истории расчётов',
+          );
         }
         result = await fetchReport(job.calc_id);
       } else {
-        result = await postCalculate(payload);
+        result = await postCalculate(payload, controller.signal);
       }
+      // Устаревший ответ не должен перезаписывать отчёт более нового расчёта.
+      if (submitTokenRef.current !== token) return;
       // Новый расчёт отменяет возможную незавершённую загрузку отчёта из истории.
       reportTokenRef.current += 1;
       setReportLoading(false);
@@ -522,11 +542,22 @@ export default function WorkspacePage() {
       setReportState({ report: result, key: reportInputKey });
       setActiveId(result.calc_id);
     } catch (reason) {
-      setError(
-        `Не удалось выполнить расчёт: ${reason instanceof Error ? reason.message : String(reason)}`,
-      );
+      // Отмена (unmount/новый расчёт) — не ошибка, ничего не показываем.
+      if (
+        controller?.signal.aborted ||
+        (reason instanceof DOMException && reason.name === 'AbortError')
+      ) {
+        return;
+      }
+      if (submitTokenRef.current === token) {
+        setError(
+          `Не удалось выполнить расчёт: ${reason instanceof Error ? reason.message : String(reason)}`,
+        );
+      }
     } finally {
-      setSubmitting(false);
+      if (pollingControllerRef.current === controller) pollingControllerRef.current = null;
+      // Устаревшая отправка не сбрасывает индикатор актуальной.
+      if (submitTokenRef.current === token) setSubmitting(false);
     }
   };
 
@@ -619,7 +650,6 @@ export default function WorkspacePage() {
           selectableAois={mode === 'aoi' && editing}
           onAoiToggle={toggleAoi}
           selectedIds={mapSelectedIds}
-          tool="rectangle"
           coverage={editing ? coveragePreview : null}
           changes={changeFeatures}
           focusKey={mapFocusKey}

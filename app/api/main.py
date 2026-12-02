@@ -23,6 +23,7 @@ from fastapi import FastAPI
 from app.api.routes import analytics, calculate, coverage, health, history, jobs
 from app.api.schemas.request import CalculateRequest
 from app.core import settings
+from app.core.redact import short_reason
 from app.db import repository
 from app.db.session import get_default_session_factory
 from app.service.calc_service import calculate_and_save
@@ -59,26 +60,62 @@ def _auto_seed_reference() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Жизненный цикл приложения: авто-сидинг и воркер заданий (E4)."""
+    """Жизненный цикл приложения: авто-сидинг, retention и воркер (E4)."""
     _auto_seed_reference()
+    _prune_history_on_start()
     worker = _start_job_worker()
     try:
         yield
     finally:
         if worker is not None:
-            worker_stop, worker_thread = worker
+            worker_stop, worker_thread, worker_state = worker
             worker_stop.set()
-            worker_thread.join(timeout=30)
+            worker_thread.join(timeout=settings.job_shutdown_timeout())
+            job_id = worker_state.current_job_id
+            if worker_thread.is_alive() and job_id:
+                # Поток не успел завершиться: помечаем задание failed, а не
+                # queued — иначе после рестарта оно выполнилось бы повторно.
+                try:
+                    repository.finish_job(job_id, error="остановка сервиса")
+                    logger.warning(
+                        "задание %s не завершилось за %s с; помечено failed",
+                        job_id,
+                        settings.job_shutdown_timeout(),
+                    )
+                except Exception:
+                    logger.exception(
+                        "не удалось пометить задание %s failed при остановке", job_id
+                    )
+
+
+def _prune_history_on_start() -> None:
+    """Best-effort retention истории на старте (если включён)."""
+    days = settings.history_retention_days()
+    if days <= 0:
+        return
+    try:
+        result = repository.prune_history(days)
+        logger.info("retention %s дн.: удалено %s", days, result)
+    except Exception:
+        logger.exception("не удалось применить retention истории")
 
 
 # ------------------------- in-process воркер заданий -------------------------
 
 
-def run_once(session_factory=None) -> bool:
+class _WorkerState:
+    """Разделяемое состояние воркера: ``job_id``, который сейчас выполняется."""
+
+    def __init__(self) -> None:
+        self.current_job_id: str | None = None
+
+
+def run_once(session_factory=None, state: _WorkerState | None = None) -> bool:
     """Обрабатывает одно ``queued``-задание.
 
     Возвращает ``True``, если задание было взято. Тесты передают собственную
     фабрику (in-memory SQLite) и подменяют :func:`calculate_and_save`.
+    ``state`` нужен воркеру, чтобы при остановке знать текущее задание.
     """
     factory = session_factory or get_default_session_factory()
     session = factory()
@@ -88,6 +125,8 @@ def run_once(session_factory=None) -> bool:
             session.rollback()
             return False
         session.commit()
+        if state is not None:
+            state.current_job_id = job["job_id"]
         try:
             payload = CalculateRequest.model_validate_json(job["request_json"])
             report = calculate_and_save(
@@ -114,24 +153,31 @@ def run_once(session_factory=None) -> bool:
         except Exception as exc:  # сбой задания не должен ронять воркер
             session.rollback()
             logger.exception("задание %s завершилось ошибкой", job["job_id"])
+            # В БД — короткая причина без путей/SAS; полный текст в логе.
             repository.finish_job(
-                job["job_id"], error=str(exc) or repr(exc), session=session
+                job["job_id"],
+                error=short_reason(str(exc) or repr(exc)),
+                session=session,
             )
             session.commit()
+        finally:
+            if state is not None:
+                state.current_job_id = None
         return True
     finally:
         session.close()
 
 
-def _job_worker_loop(stop: threading.Event) -> None:
+def _job_worker_loop(stop: threading.Event, state: _WorkerState) -> None:
     """Один поток: берёт задания по одному, между пустыми опросами спит."""
     try:
+        # Crash-recovery: только при старте процесса возвращаем зависшие.
         repository.requeue_running()
     except Exception:
         logger.exception("не удалось вернуть зависшие задания в очередь")
     while not stop.is_set():
         try:
-            processed = run_once()
+            processed = run_once(state=state)
         except Exception:
             logger.exception("сбой воркера заданий")
             processed = False
@@ -139,19 +185,22 @@ def _job_worker_loop(stop: threading.Event) -> None:
             stop.wait(settings.job_poll_seconds())
 
 
-def _start_job_worker() -> tuple[threading.Event, threading.Thread] | None:
+def _start_job_worker() -> tuple[
+    threading.Event, threading.Thread, _WorkerState
+] | None:
     """Запускает daemon-поток воркера, если он включён; иначе ``None``."""
     if not settings.job_worker_enabled():
         return None
     stop = threading.Event()
+    state = _WorkerState()
     thread = threading.Thread(
         target=_job_worker_loop,
-        args=(stop,),
+        args=(stop, state),
         name="job-worker",
         daemon=True,
     )
     thread.start()
-    return stop, thread
+    return stop, thread, state
 
 
 app = FastAPI(

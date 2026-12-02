@@ -1,9 +1,14 @@
-"""Сборка полей контракта ``stock`` и ``yearly`` из наблюдаемых запасов.
+"""Сборка полей контракта ``stock``, ``yearly`` и технических метрик из
+наблюдаемых запасов.
 
-Модуль тонкий: он не читает растры и не вычисляет неопределённость/единицы —
+Модуль тонкий: он не читает растры и не считает сценарную неопределённость —
 эти поля принимаются снаружи (срез S7). На вход подаются уже посчитанные
 ``YearlyStock`` (см. :mod:`app.core.stock`), на выходе — модели контракта
 :mod:`app.api.schemas.report`.
+
+Помимо блоков отчёта модуль владеет двумя вспомогательными функциями:
+:func:`dedupe_sources` (дедупликация провенанса с учётом ``uri``) и
+:func:`build_units_metrics` (технические величины ``E_proj/A/dt``).
 
 Накопленные величины остаются в отдельных полях ``YearlySeries`` и не
 смешиваются с годовыми точками.
@@ -11,14 +16,13 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
-from typing import Any
+from datetime import date
 
 from app.api.schemas.report import (
     AoiStock,
+    SourceInfo,
     StockInfo,
-    UncertaintyInfo,
     YearlyPoint,
     YearlySeries,
 )
@@ -28,6 +32,7 @@ from app.core.stock import (
     StockError,
     YearlyStock,
 )
+from scripts.carbon_units import Params
 
 # Обозначение единственного участка, когда передан плоский ряд без aoi_id.
 _SINGLE_SERIES_KEY = "AOI"
@@ -163,39 +168,57 @@ def build_yearly_series(
     )
 
 
-def build_uncertainty_info(
-    uncertainty: Mapping[str, Any] | UncertaintyInfo,
-    *,
-    label: str = "сценарный",
-    is_scenario: bool = True,
-    unit: str = "т CO2-экв.",
-) -> UncertaintyInfo:
-    """Собирает ``UncertaintyInfo`` из результата ``uncertainty_range``.
+def dedupe_sources(*groups: Sequence[SourceInfo]) -> list[SourceInfo]:
+    """Объединяет провенанс и убирает дубли по (name, version, sha256, date, uri).
 
-    Берутся только поля контракта (``lower``, ``upper``, ``label``,
-    ``is_scenario``, ``unit``); диагностические ключи вроде ``mid``, ``rho``
-    и ``k`` отбрасываются, потому что контракт их не описывает. Готовая
-    модель возвращается как есть. Нефинитные границы — ``StockError``.
+    ``uri`` входит в ключ, чтобы источники с одинаковыми именем, версией,
+    хэшем и датой, но разными URL (например, зеркала одного продукта), не
+    схлопывались в один. Отсутствующий ``uri`` (``None``) нормализуется в
+    пустую строку, чтобы записи без URL по-прежнему дедуплицировались.
     """
-    if isinstance(uncertainty, UncertaintyInfo):
-        return uncertainty
+    result: list[SourceInfo] = []
+    seen: set[tuple[str, str, str, date, str]] = set()
+    for group in groups:
+        for source in group:
+            key = (
+                source.name,
+                source.version,
+                source.sha256.lower(),
+                source.date,
+                source.uri or "",
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(source)
+    return result
 
-    missing = [key for key in ("lower", "upper") if key not in uncertainty]
-    if missing:
-        raise StockError(
-            "в неопределённости нет обязательных полей: " + ", ".join(missing)
-        )
-    lower = float(uncertainty["lower"])
-    upper = float(uncertainty["upper"])
-    if not (math.isfinite(lower) and math.isfinite(upper)):
-        raise StockError(
-            f"границы диапазона должны быть конечными: lower={lower}, upper={upper}"
-        )
 
-    return UncertaintyInfo(
-        lower=lower,
-        upper=upper,
-        label=str(uncertainty.get("label") or label),
-        is_scenario=bool(uncertainty.get("is_scenario", is_scenario)),
-        unit=str(uncertainty.get("unit") or unit),
+def build_units_metrics(
+    e_proj: float | None,
+    area_ha: float,
+    dt: int,
+    params: Params,
+) -> dict[str, float | None]:
+    """Технические величины из ``E_proj``, не зависящие от неопределённости.
+
+    ``dt`` влияет только на удельную годовую величину ``e_t_co2e_ha_yr``;
+    ``delta_c_tc_total`` выводится из одного ``E_proj``, а ``delta_c_tc_ha``
+    зависит от площади ``A`` (но не от ``dt``). Недоступность сценарного
+    диапазона эти величины не обнуляет. При неположительных ``A``/``dt``
+    соответствующие удельные величины — ``None``.
+    """
+    if e_proj is None:
+        return {}
+    positive_area = area_ha > 0
+    positive_dt = dt > 0
+    e_per_ha_year = (
+        e_proj / (area_ha * dt) if positive_area and positive_dt else None
     )
+    delta_total = -e_proj / params.c_to_co2
+    delta_ha = delta_total / area_ha if positive_area else None
+    return {
+        "e_t_co2e_ha_yr": e_per_ha_year,
+        "delta_c_tc_total": delta_total,
+        "delta_c_tc_ha": delta_ha,
+    }

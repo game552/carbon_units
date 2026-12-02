@@ -8,10 +8,12 @@
 from __future__ import annotations
 
 import json
+import threading
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app.api import main as api_main
 from app.core import settings
@@ -234,3 +236,86 @@ def test_run_once_marks_failed_report_as_failed(session_factory, monkeypatch, pa
     assert got["status"] == "failed"
     assert got["calc_id"] == str(calc_id)
     assert got["error"] == "нет пересечения"
+
+
+def test_run_once_redacts_path_and_sas(session_factory, monkeypatch, payload):
+    """В ``job.error`` нет абсолютных путей и SAS-параметров (полный текст в логе)."""
+    with session_factory() as session:
+        job = repository.create_job(payload, session=session)
+        session.commit()
+
+    def failing_calculate(request, session, **options):
+        raise RuntimeError(
+            r"не удалось прочитать C:\very\private\window.tif: "
+            "https://example.org/tile.tif?sv=2024&sig=TOPSECRET"
+        )
+
+    monkeypatch.setattr(api_main, "calculate_and_save", failing_calculate)
+    assert api_main.run_once(session_factory=session_factory) is True
+
+    with session_factory() as session:
+        got = repository.get_job(job["job_id"], session=session)
+    assert got["status"] == "failed"
+    assert "window.tif" in got["error"]
+    assert "very" not in got["error"]
+    assert "TOPSECRET" not in got["error"]
+    assert "sig=" not in got["error"]
+
+
+def test_run_once_tracks_current_job_state(session_factory, monkeypatch, payload):
+    """Пока идёт расчёт, состояние воркера содержит ``job_id``; после — ``None``."""
+    with session_factory() as session:
+        job = repository.create_job(payload, session=session)
+        session.commit()
+
+    state = api_main._WorkerState()
+    seen = {}
+
+    def fake_calculate(request, session, **options):
+        seen["current"] = state.current_job_id
+        return SimpleNamespace(calc_id=uuid4())
+
+    monkeypatch.setattr(api_main, "calculate_and_save", fake_calculate)
+    assert api_main.run_once(session_factory=session_factory, state=state) is True
+
+    assert seen["current"] == job["job_id"]
+    assert state.current_job_id is None
+
+
+def test_lifespan_marks_unfinished_job_failed(monkeypatch):
+    """Незавершённое задание при остановке помечается ``failed``, не ``queued``."""
+    stop = threading.Event()
+    state = api_main._WorkerState()
+    state.current_job_id = "job-stuck"
+
+    class AliveThread:
+        """Поток, который не успевает остановиться за таймаут."""
+
+        def __init__(self) -> None:
+            self.timeout: float | None = None
+
+        def join(self, timeout: float | None = None) -> None:
+            self.timeout = timeout
+
+        def is_alive(self) -> bool:
+            return True
+
+    thread = AliveThread()
+    monkeypatch.setattr(
+        api_main, "_start_job_worker", lambda: (stop, thread, state)
+    )
+    monkeypatch.setenv("JOB_SHUTDOWN_TIMEOUT", "0.5")
+
+    calls = []
+    monkeypatch.setattr(
+        repository,
+        "finish_job",
+        lambda job_id, error=None, session=None: calls.append((job_id, error)),
+    )
+
+    with TestClient(api_main.app):
+        pass
+
+    assert stop.is_set()
+    assert thread.timeout == 0.5
+    assert calls == [("job-stuck", "остановка сервиса")]

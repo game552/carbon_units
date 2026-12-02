@@ -47,10 +47,13 @@ def _stac_check(timeout: float) -> bool:
         response = httpx.post(url, json=payload, timeout=timeout, follow_redirects=True)
         elapsed = time.monotonic() - started
         ok = response.status_code == 200
-        print(f"MODIS STAC ({url}): {'OK' if ok else 'FAIL'} HTTP {response.status_code} {elapsed:.2f}s")
+        print(
+            f"[провайдер] MODIS STAC ({url}): "
+            f"{'OK' if ok else 'FAIL'} HTTP {response.status_code} {elapsed:.2f}s"
+        )
         return ok
     except httpx.HTTPError as exc:
-        print(f"MODIS STAC ({url}): FAIL {exc}")
+        print(f"[провайдер] MODIS STAC ({url}): FAIL {exc}")
         return False
 
 
@@ -63,17 +66,26 @@ def main() -> int:
         download.GFC_SOURCE_ID, "lossyear", "60N_030E"
     )[0]
     results = [
-        _range_check(f"CCI CEDA ({cci_url})", cci_url, timeout),
-        _range_check(f"GFC GCS ({gfc_url})", gfc_url, timeout),
+        _range_check(f"[провайдер] CCI CEDA ({cci_url})", cci_url, timeout),
+        _range_check(f"[провайдер] GFC GCS ({gfc_url})", gfc_url, timeout),
         _stac_check(timeout),
-        _range_check(
-            "NASA LAADS",
-            "https://ladsweb.modaps.eosdis.nasa.gov/archive/allData/61/MCD64A1/",
-            timeout,
-        ),
-        _range_check("Global Forest Watch", "https://data.globalforestwatch.org", timeout),
-        _range_check("ESA MAAP", "https://portal.maap.eo.esa.int", timeout),
     ]
+    # Порталы-кандидаты информационные: их недоступность не влияет на exit code.
+    _range_check(
+        "[портал, адаптер не подключён] NASA LAADS",
+        "https://ladsweb.modaps.eosdis.nasa.gov/archive/allData/61/MCD64A1/",
+        timeout,
+    )
+    _range_check(
+        "[портал, адаптер не подключён] Global Forest Watch",
+        "https://data.globalforestwatch.org",
+        timeout,
+    )
+    _range_check(
+        "[портал, адаптер не подключён] ESA MAAP",
+        "https://portal.maap.eo.esa.int",
+        timeout,
+    )
     return 0 if all(results) else 1
 
 

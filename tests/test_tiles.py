@@ -61,6 +61,36 @@ def test_grid_clamped_to_actual_latitude_coverage():
     ]
 
 
+def test_world_bbox_yields_full_global_cci_grid():
+    """Глобальная сетка 10°×10° на [-180,180]×[-90,90] ∩ footprint CCI."""
+    result = tiles.cci_tiles(-180.0, -90.0, 180.0, 90.0)
+    # 36 колонок × 16 строк широты в пределах [-80, 80].
+    assert len(result) == 36 * 16
+    assert all(tile.bounds[1] >= -80.0 for tile in result)
+    assert all(tile.bounds[3] <= 80.0 for tile in result)
+    assert min(tile.bounds[0] for tile in result) == -180.0
+    assert max(tile.bounds[2] for tile in result) == 180.0
+
+
+def test_canary_islands_28n_has_cci_tiles():
+    """Канары (28° с.ш.) теперь в глобальном покрытии, а не отсечены."""
+    result = tiles.cci_tiles(-16.0, 27.0, -15.0, 29.0)
+    assert [tile.tile_key for tile in result] == ["N30W020"]
+
+
+def test_north_pole_81n_has_no_cci_or_gfc_tiles():
+    """81° с.ш. выше footprint CCI (80°) и GFC (80°): тайлов нет."""
+    assert tiles.cci_tiles(0.0, 81.0, 10.0, 85.0) == ()
+    assert tiles.gfc_tiles(0.0, 81.0, 10.0, 85.0) == ()
+
+
+def test_ocean_point_within_footprint_has_tiles():
+    """Точка в океане внутри footprint получает тайлы, без сети."""
+    result = tiles.cci_tiles(-140.0, 0.0, -139.0, 1.0)
+    assert result
+    assert all(tile.source_id == tiles.CCI_SOURCE_ID for tile in result)
+
+
 def test_grid_order_is_deterministic():
     """Повторный вызов даёт тот же порядок тайлов."""
     first = [t.tile_key for t in tiles.cci_tiles(5.0, 45.0, 65.0, 75.0)]
@@ -136,3 +166,24 @@ def test_full_world_box_is_not_split():
     parts = tiles.split_antimeridian(polygon)
     assert len(parts) == 1
     assert parts[0].equals(polygon)
+
+
+def test_polygon_touching_180_is_not_split():
+    """Полигон, доходящий до кромки 180°, не режется как дата-линия."""
+    for polygon in (
+        box(-179.9, 60.0, 180.0, 70.0),
+        box(-100.0, 60.0, 180.0, 70.0),
+    ):
+        assert tiles.crosses_antimeridian(polygon) is False
+        parts = tiles.split_antimeridian(polygon)
+        assert len(parts) == 1
+        assert parts[0].equals(polygon)
+
+
+def test_crosses_antimeridian_public_wrapper():
+    """Публичная обёртка: дата-линия 170..-170 режется, обычный bbox — нет."""
+    dateline = Polygon(
+        [(170.0, 60.0), (-170.0, 60.0), (-170.0, 70.0), (170.0, 70.0)]
+    )
+    assert tiles.crosses_antimeridian(dateline) is True
+    assert tiles.crosses_antimeridian(box(170.0, 60.0, 175.0, 70.0)) is False

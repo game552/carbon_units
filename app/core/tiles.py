@@ -1,9 +1,11 @@
 """Офлайновый реестр тайлов источников и разбиение по антимеридиану.
 
 Модуль не читает сеть и ``app/data``: сетки тайлов строятся из bbox
-арифметикой. Это заменяет прежний хардкод двух тайлов CCI/GFC и трёх
-тайлов MODIS: для произвольного полигона в России и Европе возвращаются
-все пересекающиеся тайлы.
+арифметикой. Базовая сетка — глобальная 10°×10° на
+``[-180, 180]×[-90, 90]``; тайлы продукта — это глобальная сетка,
+пересечённая с его :data:`PRODUCT_FOOTPRINTS`. Поэтому произвольный
+полигон в любой точке мира получает все пересекающиеся тайлы, а
+полюса/океан вне footprint продукта честно считаются непокрытыми.
 
 Схемы имён (предполагаемая сетка; проверить при доступе к источникам):
 
@@ -14,19 +16,19 @@
 * GFC (Hansen) — та же сетка 10°×10°, но порядок обратный:
   ``60N_030E`` = северная кромка 60°, западная 30°.
 
-Ожидаемое покрытие (в этой среде сеть недоступна, требуется проверка):
+Фактическое покрытие задаётся :data:`PRODUCT_FOOTPRINTS`:
 
-* CCI в рабочем регионе присутствует примерно до 80° с.ш. (тайл ``N80``)
-  и до 30° ю.ш. включительно; ``N90`` не публикуется.
-* GFC: от ``50S`` (южная кромка −60°) до ``80N``; ``90N``/``60S`` нет.
+* CCI — полная долгота, широта ``[-80, 80]``;
+* GFC — полная долгота, широта ``[-60, 80]``;
+* MODIS — весь мир ``[-90, 90]``.
 
 MODIS MCD64A1 живёт на синусоидальной сетке ``hHHvVV``; границы тайла в
 EPSG:4326 считаются по формуле синусоидальной проекции (x = R·lon·cos φ),
 поэтому остаются офлайновыми и детерминированными.
 
-``shortcut:`` покрытие CCI/GFC моделируется прямоугольной сеткой, а не
-пословным наличием файлов на сервере (океанские тайлы местами 404). Для
-России+Европы все нужные тайлы есть; уточнять при выходе за регион.
+``shortcut:`` покрытие моделируется прямоугольным footprint, а не
+пословным наличием файлов на сервере (океанские тайлы CCI/GFC могут
+отсутствовать). Уточнять при необходимости на уровне провайдера.
 """
 
 from __future__ import annotations
@@ -39,26 +41,28 @@ import numpy as np
 import shapely
 from shapely.geometry import GeometryCollection, LineString, MultiPolygon
 from shapely.geometry.base import BaseGeometry
-from shapely.ops import split, unary_union
+from shapely.ops import split
 
 # Bbox в EPSG:4326: [west, south, east, north].
 BBox = tuple[float, float, float, float]
 
-# Размер ячейки сетки CCI/GFC.
+# Размер ячейки глобальной сетки CCI/GFC.
 GRID_DEG = 10.0
 
-# Рабочий предел сетки CCI (тайл ``N80``) — см. docstring.
 CCI_SOURCE_ID = "CCI_V7"
-CCI_LAT_MIN = 30.0
-CCI_LAT_MAX = 80.0
-
-# GFC покрывает от ``50S`` (южная кромка −60°) до ``80N``.
 GFC_SOURCE_ID = "GFC_2025_V113"
-GFC_LAT_MIN = -60.0
-GFC_LAT_MAX = 80.0
-
-# MODIS: 36 колонок h и 18 строк v по 10°.
 MODIS_SOURCE_ID = "MODIS_MCD64A1_061"
+
+# Фактическое покрытие продукта в EPSG:4326: [west, south, east, north].
+# Тайлы продукта — глобальная сетка ∩ footprint. Вне footprint доступность
+# продукта честно равна ``False`` (без обращения к сети).
+PRODUCT_FOOTPRINTS: dict[str, BBox] = {
+    CCI_SOURCE_ID: (-180.0, -80.0, 180.0, 80.0),
+    GFC_SOURCE_ID: (-180.0, -60.0, 180.0, 80.0),
+    MODIS_SOURCE_ID: (-180.0, -90.0, 180.0, 90.0),
+}
+
+# MODIS: 36 колонок h и 18 строк v по 10° (глобальная сетка).
 _MODIS_H_COUNT = 36
 _MODIS_V_COUNT = 18
 
@@ -141,6 +145,20 @@ def _cell_indices(
             yield j, k
 
 
+def _footprint_clamped(
+    west: float, south: float, east: float, north: float, source_id: str
+) -> BBox | None:
+    """Пересекает bbox с footprint продукта; ``None``, если пусто."""
+    fp_west, fp_south, fp_east, fp_north = PRODUCT_FOOTPRINTS[source_id]
+    west = max(west, fp_west)
+    south = max(south, fp_south)
+    east = min(east, fp_east)
+    north = min(north, fp_north)
+    if west >= east or south >= north:
+        return None
+    return (west, south, east, north)
+
+
 def cci_tiles(
     west: float,
     south: float,
@@ -150,10 +168,10 @@ def cci_tiles(
     source_id: str = CCI_SOURCE_ID,
 ) -> tuple[TileSpec, ...]:
     """Все тайлы CCI, пересекающие bbox, в детерминированном порядке."""
-    south = max(south, CCI_LAT_MIN)
-    north = min(north, CCI_LAT_MAX)
-    if south >= north:
+    clamped = _footprint_clamped(west, south, east, north, CCI_SOURCE_ID)
+    if clamped is None:
         return ()
+    west, south, east, north = clamped
     tiles: list[TileSpec] = []
     for j, k in _cell_indices(west, south, east, north):
         bounds = (
@@ -184,10 +202,10 @@ def gfc_tiles(
     source_id: str = GFC_SOURCE_ID,
 ) -> tuple[TileSpec, ...]:
     """Все тайлы GFC, пересекающие bbox, в детерминированном порядке."""
-    south = max(south, GFC_LAT_MIN)
-    north = min(north, GFC_LAT_MAX)
-    if south >= north:
+    clamped = _footprint_clamped(west, south, east, north, GFC_SOURCE_ID)
+    if clamped is None:
         return ()
+    west, south, east, north = clamped
     tiles: list[TileSpec] = []
     for j, k in _cell_indices(west, south, east, north):
         bounds = (
@@ -273,15 +291,30 @@ def _bbox_intersects(a: BBox, b: BBox) -> bool:
     return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
 
 
+def crosses_antimeridian(geometry: BaseGeometry) -> bool:
+    """Публичная проверка: пересекает ли геометрия ±180 (дата-линию)."""
+    return _crosses_antimeridian(geometry)
+
+
 def _crosses_antimeridian(geometry: BaseGeometry) -> bool:
     """Пересекает ли геометрия ±180 (узкий скачок долготы в кольце).
 
     Широкий обычный полигон (например, -30..180) не считается
     пересекающим дату-линию: у него нет ребра с почти полным оборотом.
-    Полный мир (-180..180) тоже не режем.
+    Полигон, лишь касающийся кромки ±180, тоже не режем (иначе широкий
+    полигон, доходящий до 180°, ложно делился). Полный мир (-180..180)
+    не режем.
     """
     minx, _miny, maxx, _maxy = geometry.bounds
     if minx <= -180.0 + 1e-9 and maxx >= 180.0 - 1e-9:
+        return False
+    # Касание ±180 (в пределах точности) — не пересечение дата-линии.
+    if (
+        abs(minx + 180.0) <= 1e-9
+        or abs(minx - 180.0) <= 1e-9
+        or abs(maxx + 180.0) <= 1e-9
+        or abs(maxx - 180.0) <= 1e-9
+    ):
         return False
     for poly in _iter_polygons(geometry):
         rings = [poly.exterior, *poly.interiors]
@@ -351,29 +384,19 @@ def split_antimeridian(geometry: BaseGeometry) -> list[BaseGeometry]:
     return parts
 
 
-def merge_parts(parts: list[BaseGeometry]) -> BaseGeometry:
-    """Объединяет части в одну геометрию (пустой список — пустая коллекция)."""
-    if not parts:
-        return shapely.GeometryCollection()
-    return unary_union(parts)
-
-
 __all__ = [
     "BBox",
-    "CCI_LAT_MAX",
-    "CCI_LAT_MIN",
     "CCI_SOURCE_ID",
-    "GFC_LAT_MAX",
-    "GFC_LAT_MIN",
     "GFC_SOURCE_ID",
     "GRID_DEG",
     "MODIS_SOURCE_ID",
+    "PRODUCT_FOOTPRINTS",
     "TileSpec",
     "cci_tile_key",
     "cci_tiles",
+    "crosses_antimeridian",
     "gfc_tile_key",
     "gfc_tiles",
-    "merge_parts",
     "modis_tiles",
     "split_antimeridian",
 ]

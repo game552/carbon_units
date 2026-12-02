@@ -39,30 +39,32 @@ def test_coverage_inside_region(client: TestClient):
 
 
 def test_coverage_partial_returns_clipped(client: TestClient):
-    """Запрос за границей региона: effective — пересечение, warning об обрезке."""
+    """Запрос севернее footprint: effective — пересечение, warning об обрезке."""
     response = client.get(
         "/coverage",
-        params={"west": 28.0, "south": 20.0, "east": 35.0, "north": 60.0},
+        params={"west": 28.0, "south": 20.0, "east": 35.0, "north": 90.0},
     )
     assert response.status_code == 200
     body = response.json()
 
     assert body["clipped"] is True
-    assert body["effective_bbox"] == pytest.approx([28.0, 30.0, 35.0, 60.0])
+    assert body["effective_bbox"] == pytest.approx([28.0, 20.0, 35.0, 80.0])
     assert body["warnings"][0].startswith(
         "территория обрезана до покрытия источников:"
     )
     availability = {item["source_id"]: item["available"] for item in body["products"]}
-    assert availability["CCI_V7"] is False
-    assert availability["GFC_2025_V113"] is True
-    assert availability["MODIS_MCD64A1_061"] is False
+    assert availability["CCI_V7"] is True
+    assert availability["GFC_2025_V113"] is False
+    assert availability["MODIS_MCD64A1_061"] is True
+    # «CCI недоступен» не дублируется вместе с предупреждением об обрезке.
+    assert not any("CCI_V7 недоступен" in warning for warning in body["warnings"])
 
 
 def test_coverage_outside_region(client: TestClient):
-    """Полностью вне покрытия: пустой effective bbox и недоступные источники."""
+    """Полюс выше 80°: пустой effective bbox, CCI/GFC недоступны, MODIS — да."""
     response = client.get(
         "/coverage",
-        params={"west": 0.0, "south": 0.0, "east": 10.0, "north": 10.0},
+        params={"west": 0.0, "south": 85.0, "east": 10.0, "north": 90.0},
     )
     assert response.status_code == 200
     body = response.json()
@@ -70,11 +72,57 @@ def test_coverage_outside_region(client: TestClient):
     assert body["clipped"] is True
     assert body["effective_bbox"] == [0.0, 0.0, 0.0, 0.0]
     availability = {item["source_id"]: item["available"] for item in body["products"]}
-    # CCI обязателен и вне региона; GFC покрывает мир в пределах -60..80.
     assert availability["CCI_V7"] is False
-    assert availability["GFC_2025_V113"] is True
-    assert availability["MODIS_MCD64A1_061"] is False
+    assert availability["GFC_2025_V113"] is False
+    assert availability["MODIS_MCD64A1_061"] is True
     assert any("недоступен" in warning for warning in body["warnings"])
+    assert not any("CCI_V7 недоступен" in warning for warning in body["warnings"])
+
+
+def test_coverage_canary_28n_is_covered(client: TestClient):
+    """Канары (28° с.ш.) полностью покрыты глобальной сеткой."""
+    response = client.get(
+        "/coverage",
+        params={"west": -16.0, "south": 27.5, "east": -15.0, "north": 28.5},
+    )
+    assert response.status_code == 200
+    body = response.json()
+
+    assert body["clipped"] is False
+    assert body["warnings"] == []
+    assert all(item["available"] for item in body["products"])
+
+
+def test_coverage_ocean_point_is_available(client: TestClient):
+    """Океан внутри footprint: доступно, без 500 и без сети."""
+    response = client.get(
+        "/coverage",
+        params={"west": -140.0, "south": 0.0, "east": -139.0, "north": 1.0},
+    )
+    assert response.status_code == 200
+    body = response.json()
+
+    assert body["clipped"] is False
+    assert body["warnings"] == []
+    assert all(item["available"] for item in body["products"])
+
+
+def test_coverage_world_bbox_clips_to_cci_footprint(client: TestClient):
+    """Мировой bbox: effective — CCI footprint, без 500 и дубля CCI-warning."""
+    response = client.get(
+        "/coverage",
+        params={"west": -180.0, "south": -90.0, "east": 180.0, "north": 90.0},
+    )
+    assert response.status_code == 200
+    body = response.json()
+
+    assert body["clipped"] is True
+    assert body["effective_bbox"] == pytest.approx([-180.0, -80.0, 180.0, 80.0])
+    availability = {item["source_id"]: item["available"] for item in body["products"]}
+    assert availability["CCI_V7"] is True
+    assert availability["GFC_2025_V113"] is False
+    assert availability["MODIS_MCD64A1_061"] is True
+    assert not any("CCI_V7 недоступен" in warning for warning in body["warnings"])
 
 
 @pytest.mark.parametrize(

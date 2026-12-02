@@ -10,8 +10,10 @@
 
 В отличие от прежнего MVP «один тайл на часть» эффективная территория —
 это полигон ∩ **фактическое покрытие CCI** (CCI обязателен), а для каждой
-части берутся все пересекающиеся тайлы. Поэтому полигон на стыке
-нескольких тайлов покрывается целиком и не получает ложный ``clipped``.
+части берутся все пересекающиеся тайлы. Покрытие продукта задаётся
+:data:`app.core.tiles.PRODUCT_FOOTPRINTS`: CCI — ``[-80, 80]`` по широте,
+GFC — ``[-60, 80]``, MODIS — весь мир. Полюса/океан вне footprint продукта
+дают ``available=False`` без обращения к сети.
 
 GFC/MODIS вспомогательные: их пробелы не обрезают CCI-результат, а только
 отражаются в ``products[].available`` и предупреждении. Полигон,
@@ -41,14 +43,6 @@ _AREA_ABS_TOL = 1e-9
 # Точность округления вычисленных границ (снимает шум плавающей точки).
 _BBOX_DIGITS = 12
 
-# Рабочий регион «Россия + Европа»: долготы основной части и анклава
-# Чукотки за дату-линией. Регион задаёт фактическое покрытие CCI, поэтому
-# запрос за его пределами честно обрезается.
-_CCI_MAIN_WEST = -30.0
-_CCI_MAIN_EAST = 180.0
-_CCI_AM_WEST = -180.0
-_CCI_AM_EAST = -160.0
-
 
 @dataclass(frozen=True)
 class ProductCoverage:
@@ -57,6 +51,7 @@ class ProductCoverage:
     source_id: str
     product: str
     tiles: tuple[TileSpec, ...]
+    footprint: BBox | None = None
 
     @property
     def bounds(self) -> BBox:
@@ -88,40 +83,14 @@ class CoverageResult:
 # ----------------------------- реестр покрытия -----------------------------
 
 
-def _dedupe_sorted(items: Sequence[TileSpec]) -> tuple[TileSpec, ...]:
-    """Убирает повторы по ключу и сортирует тайлы детерминированно."""
-    seen: set[tuple[str, str]] = set()
-    unique: list[TileSpec] = []
-    for tile in items:
-        key = (tile.source_id, tile.tile_key)
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(tile)
-    unique.sort(key=tiles._tile_order)
-    return tuple(unique)
+# CCI: глобальная сетка ∩ footprint (полная долгота, широта -80..80).
+CCI_TILES: tuple[TileSpec, ...] = tiles.cci_tiles(-180.0, -90.0, 180.0, 90.0)
 
+# GFC: глобальная сетка ∩ footprint (полная долгота, широта -60..80).
+GFC_TILES: tuple[TileSpec, ...] = tiles.gfc_tiles(-180.0, -90.0, 180.0, 90.0)
 
-# CCI: рабочий регион Россия+Европа (основная часть и анклав за дату-линией).
-CCI_TILES: tuple[TileSpec, ...] = _dedupe_sorted(
-    tiles.cci_tiles(
-        _CCI_MAIN_WEST, tiles.CCI_LAT_MIN, _CCI_MAIN_EAST, tiles.CCI_LAT_MAX
-    )
-    + tiles.cci_tiles(
-        _CCI_AM_WEST, tiles.CCI_LAT_MIN, _CCI_AM_EAST, tiles.CCI_LAT_MAX
-    )
-)
-
-# GFC: глобальная сетка в пределах фактической широты продукта.
-GFC_TILES: tuple[TileSpec, ...] = tiles.gfc_tiles(
-    -180.0, tiles.GFC_LAT_MIN, 180.0, tiles.GFC_LAT_MAX
-)
-
-# MODIS: все тайлы синусоидальной сетки, пересекающие рабочий регион
-# (включая анклав за дату-линией, чтобы не терять восточную Чукотку).
-MODIS_TILES: tuple[TileSpec, ...] = tiles.modis_tiles(
-    -180.0, tiles.CCI_LAT_MIN, 180.0, tiles.CCI_LAT_MAX
-)
+# MODIS: глобальная синусоидальная сетка (весь мир).
+MODIS_TILES: tuple[TileSpec, ...] = tiles.modis_tiles(-180.0, -90.0, 180.0, 90.0)
 
 # Порядок продуктов фиксирован: он задаёт порядок в ответе и детерминизм.
 PRODUCTS: tuple[ProductCoverage, ...] = (
@@ -129,16 +98,19 @@ PRODUCTS: tuple[ProductCoverage, ...] = (
         source_id=tiles.CCI_SOURCE_ID,
         product="ESA CCI Biomass AGB/AGB_SD v7.0",
         tiles=CCI_TILES,
+        footprint=tiles.PRODUCT_FOOTPRINTS[tiles.CCI_SOURCE_ID],
     ),
     ProductCoverage(
         source_id=tiles.GFC_SOURCE_ID,
         product="Hansen GFC lossyear 2025 v1.13",
         tiles=GFC_TILES,
+        footprint=tiles.PRODUCT_FOOTPRINTS[tiles.GFC_SOURCE_ID],
     ),
     ProductCoverage(
         source_id=tiles.MODIS_SOURCE_ID,
         product="MODIS MCD64A1 Burn Date 061",
         tiles=MODIS_TILES,
+        footprint=tiles.PRODUCT_FOOTPRINTS[tiles.MODIS_SOURCE_ID],
     ),
 )
 
@@ -192,11 +164,19 @@ def _compute_region(products: Sequence[ProductCoverage]) -> BBox:
 REGION_BBOX: BBox = _compute_region(PRODUCTS)
 
 
-@lru_cache(maxsize=4)
+# Кэш пространственных индексов тайлов по ``source_id``: сетка продуктов
+# неизменна в процессе, а ``ProductCoverage`` не хэшируется целиком.
+_TILE_INDEX_CACHE: dict[str, tuple[shapely.STRtree, tuple[TileSpec, ...]]] = {}
+
+
 def _tile_index(product: ProductCoverage) -> tuple[shapely.STRtree, tuple[TileSpec, ...]]:
     """Пространственный индекс bbox тайлов продукта (строится один раз)."""
-    boxes = [box(*tile.bounds) for tile in product.tiles]
-    return shapely.STRtree(boxes), product.tiles
+    cached = _TILE_INDEX_CACHE.get(product.source_id)
+    if cached is None:
+        boxes = [box(*tile.bounds) for tile in product.tiles]
+        cached = (shapely.STRtree(boxes), product.tiles)
+        _TILE_INDEX_CACHE[product.source_id] = cached
+    return cached
 
 
 def _tiles_for_parts(
@@ -364,9 +344,15 @@ def coverage_for_polygon(
 
     product_statuses: list[ProductStatus] = []
     for product in PRODUCTS:
-        # Доступность — по исходным частям запроса: пробел продукта на
-        # какой-то части даёт warning, но не обрезает CCI-результат.
-        available = _has_tile_for_each_part(product, parts)
+        if product.source_id == tiles.CCI_SOURCE_ID:
+            # CCI обязателен: эффективная территория уже обрезана его
+            # покрытием, поэтому доступность считается по ней, а не по
+            # исходному запросу (иначе частичный клип ложно давал «нет CCI»).
+            available = not effective_geometry.is_empty
+        else:
+            # Вспомогательные продукты: пробел на любой части запроса даёт
+            # warning, но не обрезает CCI-результат.
+            available = _has_tile_for_each_part(product, parts)
         product_statuses.append(
             ProductStatus(
                 source_id=product.source_id,
@@ -383,10 +369,15 @@ def coverage_for_polygon(
             f"использовано {_format_area(effective_area)} га"
         )
     for status in product_statuses:
-        if not status.available:
-            warnings.append(
-                f"источник {status.source_id} недоступен для запрошенной территории"
-            )
+        if status.available:
+            continue
+        # Не дублируем «CCI недоступен» вместе с предупреждением об обрезке:
+        # обрезка уже сообщает, что часть территории вне покрытия CCI.
+        if status.source_id == tiles.CCI_SOURCE_ID and clipped:
+            continue
+        warnings.append(
+            f"источник {status.source_id} недоступен для запрошенной территории"
+        )
 
     # Для дата-линии bbox — объединение частей (иначе получается полоса 340°).
     requested_bbox: BBox = (

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import time
+from urllib.parse import urljoin
 
 import pytest
 
@@ -124,6 +125,13 @@ def test_gdal_timeout_env_from_settings(monkeypatch):
     assert options["CPL_VSIL_CURL_USE_HEAD"] == "NO"
 
 
+def test_check_status_404_raises_tile_not_found():
+    """HTTP 404 -> ``TileNotFound`` (подкласс ``DownloadError``)."""
+    with pytest.raises(download.TileNotFound):
+        download._check_status(404, "https://blob.example/missing.tif")
+    assert issubclass(download.TileNotFound, download.DownloadError)
+
+
 def test_open_remote_applies_gdal_timeouts(monkeypatch):
     """``open_remote`` ограничивает таймауты GDAL значениями из окружения."""
     monkeypatch.setenv("DOWNLOAD_TIMEOUT", "12.5")
@@ -158,14 +166,11 @@ def test_network_disabled_raises_without_http(monkeypatch):
 
     monkeypatch.setattr(download.httpx, "get", boom)
     monkeypatch.setattr(download.httpx, "post", boom)
-    monkeypatch.setattr(download.httpx, "head", boom)
 
     with pytest.raises(download.DownloadError, match="сеть отключена"):
         download.sign_modis("https://blob.example/x.tif")
     with pytest.raises(download.DownloadError, match="сеть отключена"):
         download.open_remote("https://blob.example/x.tif")
-    with pytest.raises(download.DownloadError, match="сеть отключена"):
-        download.head_check("https://blob.example/x.tif")
     with pytest.raises(download.DownloadError, match="сеть отключена"):
         download.search_modis_items((32.9, 56.6, 33.0, 56.7), "2021-01-01", "2021-12-31")
 
@@ -295,3 +300,41 @@ def test_search_modis_items_follows_next_link(monkeypatch):
     assert [item["id"] for item in items] == ["A", "B"]
     assert calls[0][0] == "POST"
     assert calls[1] == ("GET", "https://next.example/page2?token=x")
+
+
+def test_search_modis_items_resolves_relative_next_link(monkeypatch):
+    """Относительный ``rel=next`` разрешается относительно текущего URL."""
+    monkeypatch.setenv("MODIS_PROVIDER_ORDER", "planetary_computer")
+    calls: list[tuple[str, str]] = []
+
+    def page(item_id: str, next_href: str | None = None) -> dict:
+        payload = {
+            "features": [
+                {"id": item_id, "assets": {"Burn_Date": {"href": "u"}}}
+            ]
+        }
+        if next_href:
+            payload["links"] = [
+                {"rel": "next", "href": next_href, "method": "GET"}
+            ]
+        return payload
+
+    def fake_post(url, json, timeout, follow_redirects):
+        calls.append(("POST", url))
+        return _FakeResponse(200, page("A", "page2?token=x"))
+
+    def fake_get(url, timeout, follow_redirects):
+        calls.append(("GET", url))
+        return _FakeResponse(200, page("B"))
+
+    monkeypatch.setattr(download.httpx, "post", fake_post)
+    monkeypatch.setattr(download.httpx, "get", fake_get)
+
+    items = download.search_modis_items(
+        (1.0, 2.0, 3.0, 4.0), "2021-01-01", "2021-12-31"
+    )
+    assert [item["id"] for item in items] == ["A", "B"]
+    assert calls[1] == (
+        "GET",
+        urljoin(download.PC_STAC_SEARCH_URL, "page2?token=x"),
+    )

@@ -26,18 +26,25 @@ from app.core.geometry import polygon_area_ha
 
 
 def test_registry_has_expected_products_and_region():
-    """Реестр содержит три продукта, общий регион — Россия+Европа."""
+    """Реестр содержит три продукта; общий регион — пересечение footprint."""
     assert [product.source_id for product in PRODUCTS] == [
         "CCI_V7",
         "GFC_2025_V113",
         "MODIS_MCD64A1_061",
     ]
-    assert REGION_BBOX == (-180.0, 30.0, 180.0, 80.0)
-    assert PRODUCTS_BY_SOURCE["CCI_V7"].bounds == (-180.0, 30.0, 180.0, 80.0)
+    assert REGION_BBOX == (-180.0, -60.0, 180.0, 80.0)
+    assert PRODUCTS_BY_SOURCE["CCI_V7"].bounds == (-180.0, -80.0, 180.0, 80.0)
     assert PRODUCTS_BY_SOURCE["GFC_2025_V113"].bounds == (-180.0, -60.0, 180.0, 80.0)
+    assert PRODUCTS_BY_SOURCE["MODIS_MCD64A1_061"].bounds == (
+        -180.0,
+        -90.0,
+        180.0,
+        90.0,
+    )
 
     for product in PRODUCTS:
         assert product.tiles, f"у продукта {product.source_id} нет тайлов"
+        assert product.footprint is not None
         for tile in product.tiles:
             west, south, east, north = tile.bounds
             assert -180.0 <= west < east <= 180.0
@@ -79,12 +86,12 @@ def test_polygon_across_three_cci_tiles_is_fully_covered():
 
 
 def test_partial_coverage_clips_and_warns_with_areas():
-    """Запрос южнее региона: обрезается по 30° с.ш., есть warning с площадями."""
-    polygon = box(28.0, 20.0, 35.0, 60.0)
+    """Запрос севернее footprint: обрезается по 80° с.ш., есть warning с площадями."""
+    polygon = box(28.0, 20.0, 35.0, 90.0)
     result = coverage_for_polygon(polygon)
 
     assert result.clipped is True
-    assert result.effective_bbox == pytest.approx((28.0, 30.0, 35.0, 60.0))
+    assert result.effective_bbox == pytest.approx((28.0, 20.0, 35.0, 80.0))
 
     requested = polygon_area_ha(polygon)
     effective = polygon_area_ha(result.effective_geometry)
@@ -94,32 +101,76 @@ def test_partial_coverage_clips_and_warns_with_areas():
     assert warning.startswith("территория обрезана до покрытия источников:")
     assert f"запрошено {requested:.2f} га" in warning
     assert f"использовано {effective:.2f} га" in warning
-    # CCI/MODIS не покрывают часть 20–30° с.ш., GFC глобален.
-    assert [status.available for status in result.products] == [False, True, False]
+    # CCI доступен по effective-геометрии, GFC не покрывает полюс, MODIS глобален.
+    assert [status.available for status in result.products] == [True, False, True]
+    # «CCI недоступен» не дублируется вместе с предупреждением об обрезке.
+    assert (
+        "источник CCI_V7 недоступен для запрошенной территории"
+        not in result.warnings
+    )
 
 
 def test_outside_coverage_is_empty_and_clipped():
-    """Запрос южнее покрытия: пустая геометрия, нулевой bbox, источники недоступны."""
-    polygon = box(0.0, 0.0, 10.0, 10.0)
+    """Полюс выше 80°: пустая геометрия, нулевой bbox, CCI/GFC недоступны."""
+    polygon = box(0.0, 85.0, 10.0, 90.0)
     result = coverage_for_polygon(polygon)
 
     assert result.clipped is True
     assert result.effective_bbox == (0.0, 0.0, 0.0, 0.0)
     assert result.effective_geometry.is_empty
     assert result.effective_geometry.area == 0.0
-    # CCI и MODIS вне рабочего региона, GFC глобален в пределах -60..80.
-    assert [status.available for status in result.products] == [False, True, False]
+    # CCI (80°) и GFC (80°) вне полюса, MODIS покрывает мир до 90°.
+    assert [status.available for status in result.products] == [False, False, True]
 
     assert result.warnings[0].startswith(
         "территория обрезана до покрытия источников:"
     )
     assert "использовано 0.00 га" in result.warnings[0]
-    unavailable = {
-        f"источник {status.source_id} недоступен для запрошенной территории"
-        for status in result.products
-        if not status.available
-    }
-    assert unavailable.issubset(set(result.warnings))
+    # Обрезка уже сообщает о выходе за CCI — дубль-предупреждения нет.
+    assert (
+        "источник CCI_V7 недоступен для запрошенной территории"
+        not in result.warnings
+    )
+    assert (
+        "источник GFC_2025_V113 недоступен для запрошенной территории"
+        in result.warnings
+    )
+
+
+def test_canary_islands_28n_fully_covered():
+    """Канары (28° с.ш.) полностью покрыты после перехода к глобальной сетке."""
+    polygon = box(-16.0, 27.5, -15.0, 28.5)
+    result = coverage_for_polygon(polygon)
+
+    assert result.clipped is False
+    assert result.warnings == ()
+    assert result.effective_geometry.equals(polygon)
+    assert all(status.available for status in result.products)
+
+
+def test_ocean_polygon_within_footprint_is_available():
+    """Точка в океане внутри footprint доступна и не даёт 500/сети."""
+    polygon = box(-140.0, 0.0, -139.0, 1.0)
+    result = coverage_for_polygon(polygon)
+
+    assert result.clipped is False
+    assert result.warnings == ()
+    assert result.effective_geometry.equals(polygon)
+    assert all(status.available for status in result.products)
+
+
+def test_world_bbox_clips_only_to_cci_footprint():
+    """Мировой bbox: effective — footprint CCI, без 500 и дубля CCI-warning."""
+    polygon = box(-180.0, -90.0, 180.0, 90.0)
+    result = coverage_for_polygon(polygon)
+
+    assert result.clipped is True
+    assert result.effective_bbox == pytest.approx((-180.0, -80.0, 180.0, 80.0))
+    assert [status.available for status in result.products] == [True, False, True]
+    assert (
+        "источник CCI_V7 недоступен для запрошенной территории"
+        not in result.warnings
+    )
 
 
 def test_coverage_is_deterministic():
@@ -234,7 +285,7 @@ def test_region_bbox_is_derived_from_product_bounds():
 
     expected = _intersection_bounds([product.bounds for product in PRODUCTS])
     assert expected == REGION_BBOX
-    assert REGION_BBOX == (-180.0, 30.0, 180.0, 80.0)
+    assert REGION_BBOX == (-180.0, -60.0, 180.0, 80.0)
 
 
 def test_compute_region_rejects_disjoint_products():
@@ -282,7 +333,8 @@ def test_select_tile_returns_single_best_tile():
     assert selected is not None
     assert selected.tile_key == "N60E030"
 
-    assert select_tile(product, box(0.0, 0.0, 10.0, 10.0)) is None
+    # Вне footprint CCI (выше 80°) тайлов нет.
+    assert select_tile(product, box(0.0, 85.0, 10.0, 90.0)) is None
 
 
 @pytest.mark.requires_data

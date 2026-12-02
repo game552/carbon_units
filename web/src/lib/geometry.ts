@@ -8,18 +8,18 @@ const isFiniteNumber = (value: unknown): value is number =>
 const toRad = (degrees: number): number => (degrees * Math.PI) / 180;
 
 /** Точка GeoJSON: минимум два конечных числа [lon, lat]. */
-export const isPosition = (value: unknown): value is Position =>
+const isPosition = (value: unknown): value is Position =>
   Array.isArray(value) &&
   value.length >= 2 &&
   isFiniteNumber(value[0]) &&
   isFiniteNumber(value[1]);
 
 /** Кольцо: минимум 4 точки, каждая — корректная позиция. */
-export const isRing = (value: unknown): value is Position[] =>
+const isRing = (value: unknown): value is Position[] =>
   Array.isArray(value) && value.length >= 4 && value.every(isPosition);
 
 /** Координаты полигона: непустой массив колец. */
-export const isPolygonCoordinates = (value: unknown): value is Position[][] =>
+const isPolygonCoordinates = (value: unknown): value is Position[][] =>
   Array.isArray(value) && value.length >= 1 && value.every(isRing);
 
 /**
@@ -44,7 +44,7 @@ export const isGeometry = (value: unknown): value is Geometry => {
 
 // Площадь кольца в м² по сферической формуле для координат EPSG:4326.
 // Некорректные данные дают 0, а не исключение.
-export const ringAreaM2 = (ring: unknown): number => {
+const ringAreaM2 = (ring: unknown): number => {
   if (!Array.isArray(ring) || ring.length < 3 || !ring.every(isPosition)) return 0;
   const points = ring as Position[];
   let sum = 0;
@@ -58,7 +58,7 @@ export const ringAreaM2 = (ring: unknown): number => {
 };
 
 // Первое кольцо — внешнее, остальные — дыры.
-export const polygonAreaM2 = (rings: unknown): number => {
+const polygonAreaM2 = (rings: unknown): number => {
   if (!Array.isArray(rings) || rings.length === 0) return 0;
   const [outer, ...holes] = rings;
   if (!isRing(outer)) return 0;
@@ -126,7 +126,7 @@ export const isValidBbox = (bbox: Bbox | null | undefined): bbox is Bbox =>
   bbox[3] > bbox[1];
 
 /** Кольцо прямоугольника (5 точек, замкнутое) из bbox [w, s, e, n]. */
-export const bboxRing = (bbox: Bbox): Position[] => {
+const bboxRing = (bbox: Bbox): Position[] => {
   const [west, south, east, north] = bbox;
   return [
     [west, south],

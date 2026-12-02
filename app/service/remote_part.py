@@ -46,7 +46,8 @@ from app.core.geometry import polygon_area_ha, validate_aoi_id
 from app.core.params import MethodologyParams
 from app.core.redact import dedupe as _dedupe
 from app.core.redact import short_reason as _safe
-from app.core.tiles import split_antimeridian
+from app.core.report import dedupe_sources
+from app.core.tiles import crosses_antimeridian
 from app.core.stock import (
     DEFAULT_FIRST_YEAR,
     DEFAULT_LAST_YEAR,
@@ -118,19 +119,6 @@ class RemotePart:
     baseline_table: BaselineTable
     sources: list[SourceInfo] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-
-
-def _dedupe_sources(values: Sequence[SourceInfo]) -> list[SourceInfo]:
-    """Дедупликация источников по (name, version, sha256, date)."""
-    result: list[SourceInfo] = []
-    seen: set[tuple[str, str, str, date]] = set()
-    for source in values:
-        key = (source.name, source.version, source.sha256.lower(), source.date)
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(source)
-    return result
 
 
 def _as_methodology(params: Params | MethodologyParams) -> MethodologyParams:
@@ -415,7 +403,7 @@ def prepare_remote_part(
     """
     if geometry is None or geometry.is_empty:
         return None
-    if len(split_antimeridian(geometry)) > 1:
+    if crosses_antimeridian(geometry):
         raise RemotePartError(
             "полигон через ±180 нужно передавать частями (split_antimeridian)"
         )
@@ -511,6 +499,12 @@ def prepare_remote_part(
             session=session,
             tile_key=cci_tiles[0],
         )
+    except download.TileNotFound as exc:
+        # CCI обязателен: нет тайла — доменная ошибка с понятной причиной,
+        # а не 500. Негативный результат не кэшируется (пишутся только файлы).
+        raise RemotePartError(
+            _safe(f"CCI: тайл не найден (HTTP 404): {exc}")
+        ) from exc
     except Exception as exc:
         raise RemotePartError(
             _safe(f"не удалось скачать CCI: {exc}")
@@ -566,6 +560,7 @@ def prepare_remote_part(
                     max(MODIS_YEARS),
                     session=session,
                     tile_key=modis_tile,
+                    max_items=max_tiles or settings.remote_max_tiles(),
                 )
             except Exception as exc:
                 warnings.append(_safe(f"слой MODIS недоступен: {exc}"))
@@ -602,7 +597,7 @@ def prepare_remote_part(
         area_ha=area_ha,
         data_dir=data_dir,
         baseline_table=table,
-        sources=_dedupe_sources(sources),
+        sources=dedupe_sources(sources),
         warnings=_dedupe(warnings),
     )
 

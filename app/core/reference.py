@@ -71,12 +71,6 @@ _DB_CACHE_TTL_SECONDS = 60.0
 _DB_CACHE_LOCK = threading.Lock()
 
 
-def clear_db_cache() -> None:
-    """Сбрасывает кэш справочников из БД (тесты, ручная инвалидация)."""
-    with _DB_CACHE_LOCK:
-        _DB_CACHE.clear()
-
-
 class ReferenceDataUnavailable(RuntimeError):
     """Справочников недостаточно для расчёта (причина — в сообщении)."""
 
@@ -460,5 +454,4 @@ __all__ = [
     "PARAMS_RELPATH",
     "ReferenceData",
     "ReferenceDataUnavailable",
-    "clear_db_cache",
 ]

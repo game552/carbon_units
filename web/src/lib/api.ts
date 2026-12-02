@@ -102,8 +102,11 @@ export const fetchAoi = (): Promise<{ items: AoiDto[] }> =>
 export const fetchReport = (calcId: string): Promise<Report> =>
   request<Report>(`/calc/${calcId}`);
 
-export const postCalculate = (payload: CalculatePayload): Promise<Report> =>
-  request<Report>('/calculate', { method: 'POST', body: JSON.stringify(payload) });
+export const postCalculate = (
+  payload: CalculatePayload,
+  signal?: AbortSignal,
+): Promise<Report> =>
+  request<Report>('/calculate', { method: 'POST', body: JSON.stringify(payload), signal });
 
 export const postCalculateAsync = (
   payload: CalculatePayload,
@@ -113,8 +116,8 @@ export const postCalculateAsync = (
     body: JSON.stringify(payload),
   });
 
-export const fetchJob = (jobId: string): Promise<JobInfoDto> =>
-  request<JobInfoDto>(`/jobs/${jobId}`);
+export const fetchJob = (jobId: string, signal?: AbortSignal): Promise<JobInfoDto> =>
+  request<JobInfoDto>(`/jobs/${jobId}`, { signal });
 
 // Покрытие источников по фактической геометрии (POST /coverage). В отличие от
 // bbox, мульти-AOI не даёт ложного clipped из-за промежутков между участками.

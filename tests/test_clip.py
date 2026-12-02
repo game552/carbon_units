@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import numpy as np
 import pytest
@@ -17,7 +18,7 @@ from rasterio.transform import Affine
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
-from shapely.geometry import Polygon, box
+from shapely.geometry import MultiPolygon, Polygon, box
 
 from app.core import clip, download
 from app.core.changes import gfc_loss, modis_burn
@@ -219,6 +220,22 @@ def test_materialize_cci_falls_back_to_mirror(tmp_path, session, monkeypatch):
         agb_candidates[1],
         sd_candidates[1],
     }
+
+
+def test_materialize_cci_all_mirrors_404_raises_tile_not_found(
+    tmp_path, monkeypatch
+):
+    """Все зеркала CCI дают 404 -> ``TileNotFound``, не общий ``DownloadError``."""
+    def not_found(url):
+        raise download.TileNotFound(f"ресурс не найден (HTTP 404): {url}")
+
+    monkeypatch.setattr(download, "open_remote", not_found)
+
+    with pytest.raises(download.TileNotFound) as excinfo:
+        clip.materialize_cci(tmp_path, "RU_TVER_01", POLYGON, [2019])
+
+    assert "CCI" in str(excinfo.value)
+    assert "404" in str(excinfo.value)
 
 
 def test_materialize_cci_rejects_bad_aoi(tmp_path, monkeypatch):
@@ -464,6 +481,50 @@ def test_materialize_modis_grid_and_changes_compat(tmp_path, session, monkeypatc
     assert all("SECRET" not in row["url"] for row in rows)
 
 
+def test_materialize_modis_limits_items(tmp_path, monkeypatch, caplog):
+    """``max_items`` обрезает айтемы MODIS и пишет предупреждение."""
+    items = [
+        {
+            "id": f"MCD64A1.A2021{index}.h20v03.061",
+            "assets": {
+                asset: {"href": f"https://modis.example/{index}_{asset}.tif"}
+                for asset in download.MODIS_ASSETS
+            },
+        }
+        for index in (1, 2)
+    ]
+    monkeypatch.setattr(
+        download, "search_modis_items", lambda bbox, start, end, limit=100: items
+    )
+
+    def fake_read(item_id, asset, base_href, tile_key, bbox, reference):
+        return (
+            np.zeros((1, 2, 2), dtype=np.int16),
+            Affine.identity(),
+            "EPSG:4326",
+            "int16",
+            reference or {},
+            base_href,
+        )
+
+    monkeypatch.setattr(clip, "_read_modis_asset", fake_read)
+    monkeypatch.setattr(clip, "_write_raster", lambda *args, **kwargs: None)
+
+    with caplog.at_level(logging.WARNING):
+        paths = clip.materialize_modis(
+            tmp_path,
+            "AOI",
+            POLYGON,
+            "2021-01-01",
+            "2021-12-31",
+            max_items=1,
+        )
+
+    assert len(paths) == len(download.MODIS_ASSETS)
+    assert all("A20211" in path.name for path in paths)
+    assert any("лимит" in record.getMessage() for record in caplog.records)
+
+
 def test_materialize_modis_reuses_existing_without_network(tmp_path, monkeypatch):
     """Cache-first MODIS: готовые файлы переиспользуются при DOWNLOAD_ENABLED=0."""
     monkeypatch.setenv("DOWNLOAD_ENABLED", "0")
@@ -497,6 +558,35 @@ def test_materialize_modis_reuses_existing_without_network(tmp_path, monkeypatch
     )
 
     assert result == [burn]
+
+
+def test_materialize_modis_all_sources_404_raises_tile_not_found(
+    tmp_path, monkeypatch
+):
+    """Все источники ассета MODIS дают 404 -> ``TileNotFound``."""
+    item_id = "MCD64A1.A2021213.h20v03.061.2021309115600"
+    assets = {
+        asset: {"href": f"https://modis.example/{item_id}_{asset}.tif"}
+        for asset in download.MODIS_ASSETS
+    }
+    monkeypatch.setattr(
+        download,
+        "search_modis_items",
+        lambda bbox, start, end, limit=100: [{"id": item_id, "assets": assets}],
+    )
+    monkeypatch.setattr(download, "sign_modis", lambda href: href)
+
+    def not_found(url):
+        raise download.TileNotFound(f"ресурс не найден (HTTP 404): {url}")
+
+    monkeypatch.setattr(download, "open_remote", not_found)
+
+    with pytest.raises(download.TileNotFound) as excinfo:
+        clip.materialize_modis(
+            tmp_path, "AOI", POLYGON, "2021-01-01", "2021-12-31"
+        )
+
+    assert "MODIS" in str(excinfo.value)
 
 
 def test_request_hash_includes_product_versions():
@@ -724,7 +814,7 @@ def test_materialize_gfc_multitile_mosaic(tmp_path, session, monkeypatch):
 def test_materialize_gfc_multitile_tile_failure_keeps_others(
     tmp_path, session, monkeypatch
 ):
-    """Сбой одного тайла GFC — warning, остальные тайлы склеиваются."""
+    """404 одного тайла GFC — warning, остальные тайлы склеиваются."""
     from shapely.geometry import box
 
     polygon = box(39.4, 54.9, 40.6, 55.6)
@@ -748,7 +838,9 @@ def test_materialize_gfc_multitile_tile_failure_keeps_others(
 
     def fake_open(url):
         if url == broken:
-            raise download.DownloadError("тайл недоступен")
+            raise download.TileNotFound(
+                f"ресурс не найден (HTTP 404): {url}"
+            )
         return rasterio.open(mapping[url])
 
     monkeypatch.setattr(download, "open_remote", fake_open)
@@ -759,6 +851,11 @@ def test_materialize_gfc_multitile_tile_failure_keeps_others(
     assert path.is_file()
     with rasterio.open(path) as src:
         assert src.count == 3
+        # Живой тайл 030E остался в мозаике, 040E пропущен.
+        assert (
+            download.build_hrefs("GFC_2025_V113", "lossyear", "60N_030E")[0]
+            in src.tags(2)["source_urls"]
+        )
 
 
 def test_materialize_cci_rebuilds_for_different_polygon(tmp_path, monkeypatch):
@@ -793,6 +890,28 @@ def test_materialize_cci_rebuilds_for_different_polygon(tmp_path, monkeypatch):
 
     assert len(opened) == 4
     assert clip._bbox_tag(paths[0]) == pytest.approx(list(second.bounds))
+
+
+def test_materialize_cci_accepts_multipolygon_without_dateline(
+    tmp_path, monkeypatch
+):
+    """Легитимный MultiPolygon без дата-линии не считается дата-линией."""
+    geometry = MultiPolygon(
+        [box(30.0, 50.0, 31.0, 51.0), box(40.0, 50.0, 41.0, 51.0)]
+    )
+    seen: dict = {}
+
+    def fake_one(base, aoi_key, bbox, years, *, session, tile_key):
+        seen["tile_key"] = tile_key
+        return []
+
+    monkeypatch.setattr(clip, "_materialize_cci_one", fake_one)
+    paths = clip.materialize_cci(
+        tmp_path, "AOI", geometry, [2019], tile_keys=["N60E030"]
+    )
+
+    assert paths == []
+    assert seen["tile_key"] == "N60E030"
 
 
 def test_materialize_cci_rejects_dateline_without_split(tmp_path):

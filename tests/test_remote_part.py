@@ -236,13 +236,15 @@ def test_remote_optional_layer_failure_is_only_a_warning(
 def test_gfc_failure_is_only_a_warning(
     tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Сбой GFC (вспомогательный слой) — предупреждение, часть всё равно готова."""
+    """404 тайла GFC — предупреждение, часть всё равно готова."""
     monkeypatch.setenv("REQUESTS_DIR", str(tmp_path / "requests"))
     _fake_materialize(data_dir, monkeypatch)
     _fake_coverage(monkeypatch, clipped=False)
 
     def boom(*args, **kwargs):
-        raise RuntimeError("тайл GFC недоступен")
+        raise download.TileNotFound(
+            "ресурс не найден (HTTP 404): https://gfc.example/60N_010E.tif"
+        )
 
     monkeypatch.setattr(remote_part.clip, "materialize_gfc", boom)
 
@@ -253,6 +255,30 @@ def test_gfc_failure_is_only_a_warning(
     assert part is not None
     assert part.baseline_table is not None
     assert any("GFC" in text for text in part.warnings)
+    assert any("404" in text for text in part.warnings)
+
+
+def test_cci_tile_not_found_raises_domain_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """CCI 404 — доменная ``RemotePartError`` с причиной, не 500 и не кэш."""
+    monkeypatch.setenv("REQUESTS_DIR", str(tmp_path / "requests"))
+    _fake_coverage(monkeypatch, clipped=False)
+
+    def not_found(*args, **kwargs):
+        raise download.TileNotFound(
+            "ресурс не найден (HTTP 404): https://cci.example/N60E030_2019_AGB.tif"
+        )
+
+    monkeypatch.setattr(remote_part.clip, "materialize_cci", not_found)
+
+    with pytest.raises(remote_part.RemotePartError) as excinfo:
+        remote_part.prepare_remote_part(
+            LITTLE_RECT, _request(LITTLE_RECT), Params()
+        )
+
+    assert "CCI" in str(excinfo.value)
+    assert "404" in str(excinfo.value)
 
 
 # ------------------------------- fallback -------------------------------
@@ -302,8 +328,8 @@ def test_uncovered_leftover_with_local_aoi_is_partial_with_warning(
 ):
     """Остаток целиком вне покрытия: локальный AOI считается, статус partial."""
     monkeypatch.setenv("REQUESTS_DIR", str(tmp_path / "requests"))
-    # Далёкий прямоугольник полностью вне покрытия источников.
-    query = MultiPolygon([_tver_polygon(data_dir), box(0.0, 0.0, 1.0, 1.0)])
+    # Далёкий прямоугольник выше footprint CCI/GFC (85–86° с.ш.).
+    query = MultiPolygon([_tver_polygon(data_dir), box(0.0, 85.0, 1.0, 86.0)])
 
     report = calculate(_request(query))
 
@@ -328,7 +354,7 @@ def test_uncovered_remote_only_is_failed_not_silent_ok(
     """Нет локальных частей и остаток вне покрытия: failed с причиной."""
     monkeypatch.setenv("REQUESTS_DIR", str(tmp_path / "requests"))
 
-    report = calculate(_request(box(0.0, 0.0, 1.0, 1.0)))
+    report = calculate(_request(box(0.0, 85.0, 1.0, 86.0)))
 
     assert report.status is ReportStatus.FAILED
     assert "вне покрытия источников" in (report.status_reason or "")
@@ -536,8 +562,8 @@ def test_cleanup_skips_filesystem_root(tmp_path: Path, monkeypatch):
 
 
 def test_prepare_remote_part_returns_uncovered_outside_coverage():
-    """Полностью вне покрытия — ``RemotePartUncovered`` с площадью, сеть не нужна."""
-    geometry = box(0.0, 0.0, 1.0, 1.0)
+    """Полностью вне покрытия (>80° с.ш.) — ``RemotePartUncovered``, сеть не нужна."""
+    geometry = box(0.0, 85.0, 1.0, 86.0)
     request = CalculateRequest(
         geometry=_geojson(geometry), year_start=2019, year_end=2024
     )
@@ -754,3 +780,25 @@ def test_dateline_leftover_is_split_into_two_parts(monkeypatch):
     assert parts == []
     assert len(calls) == 2
     assert all(piece.bounds[2] - piece.bounds[0] < 180.0 for piece in calls)
+
+
+def test_multipolygon_without_dateline_not_rejected(monkeypatch):
+    """Легитимный MultiPolygon без дата-линии проходит guard антимеридиана."""
+    geometry = MultiPolygon(
+        [box(30.0, 50.0, 31.0, 51.0), box(40.0, 50.0, 41.0, 51.0)]
+    )
+    request = CalculateRequest(
+        geometry=_geojson(geometry), year_start=2019, year_end=2024
+    )
+
+    # Дальше guard идёт покрытие: подменяем его сентинелом, чтобы не ходить в сеть.
+    def fake_coverage(_geometry):
+        raise RuntimeError("sentinel-coverage")
+
+    monkeypatch.setattr(remote_part.coverage, "coverage_for_polygon", fake_coverage)
+
+    with pytest.raises(remote_part.RemotePartError) as exc:
+        remote_part.prepare_remote_part(geometry, request, Params())
+
+    assert "sentinel-coverage" in exc.value.reason
+    assert "±180" not in exc.value.reason

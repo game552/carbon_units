@@ -15,8 +15,6 @@
   принимайте лицензию осознанно, а не по умолчанию.
 * ``DOWNLOAD_TIMEOUT`` — таймаут HTTP/TIFF-запросов в секундах
   (по умолчанию ``60``).
-* ``FRAGMENTS_DIR`` — корень фрагментов растров (по умолчанию
-  ``var/fragments``).
 * ``REQUESTS_DIR`` — корень материализованных окон под запросы
   (по умолчанию ``var/requests``).
 * ``REMOTE_MAX_AREA_HA`` — максимальная площадь одной синтетической части
@@ -34,6 +32,10 @@
   воркер асинхронных заданий ``POST /calculate/async``.
 * ``JOB_POLL_SECONDS`` — пауза между опросами очереди заданий, секунды
   (по умолчанию ``5``).
+* ``JOB_SHUTDOWN_TIMEOUT`` — сколько секунд ждать остановки воркера заданий
+  при завершении приложения (по умолчанию ``30``).
+* ``HISTORY_RETENTION_DAYS`` — глубина хранения истории расчётов и заданий,
+  дни (по умолчанию ``0`` — retention выключен).
 * ``CCI_URL_MIRRORS``/``GFC_URL_MIRRORS`` — URL-шаблоны зеркал (через
   запятую). ``MODIS_STAC_URLS``/``MODIS_SIGN_URLS`` — конечные точки
   STAC-поиска и подписи MODIS. При сбое источника пробуется следующая.
@@ -55,7 +57,6 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 DOWNLOAD_ENABLED_ENV = "DOWNLOAD_ENABLED"
 CCI_LICENSE_ACCEPTED_ENV = "CCI_LICENSE_ACCEPTED"
 DOWNLOAD_TIMEOUT_ENV = "DOWNLOAD_TIMEOUT"
-FRAGMENTS_DIR_ENV = "FRAGMENTS_DIR"
 REQUESTS_DIR_ENV = "REQUESTS_DIR"
 REMOTE_MAX_AREA_HA_ENV = "REMOTE_MAX_AREA_HA"
 REMOTE_MAX_PARTS_ENV = "REMOTE_MAX_PARTS"
@@ -76,6 +77,9 @@ MODIS_PROVIDER_ORDER_ENV = "MODIS_PROVIDER_ORDER"
 # In-process воркер асинхронных заданий (E4).
 JOB_WORKER_ENABLED_ENV = "JOB_WORKER_ENABLED"
 JOB_POLL_SECONDS_ENV = "JOB_POLL_SECONDS"
+JOB_SHUTDOWN_TIMEOUT_ENV = "JOB_SHUTDOWN_TIMEOUT"
+# Глубина хранения истории расчётов/заданий (retention).
+HISTORY_RETENTION_DAYS_ENV = "HISTORY_RETENTION_DAYS"
 
 # Порядок провайдеров по умолчанию: основной агрегатор, затем custom-зеркала.
 DEFAULT_CCI_PROVIDER_ORDER = ("ceda", "custom")
@@ -84,7 +88,6 @@ DEFAULT_MODIS_PROVIDER_ORDER = ("planetary_computer", "custom", "constructed")
 
 # Значения по умолчанию.
 DEFAULT_DOWNLOAD_TIMEOUT = 60.0
-DEFAULT_FRAGMENTS_DIR = _REPO_ROOT / "var" / "fragments"
 DEFAULT_REQUESTS_DIR = _REPO_ROOT / "var" / "requests"
 DEFAULT_REMOTE_MAX_AREA_HA = 20000.0
 DEFAULT_REMOTE_MAX_PARTS = 4
@@ -96,6 +99,10 @@ DEFAULT_REMOTE_MAX_TILES_ASYNC = 256
 DEFAULT_REMOTE_CACHE_TTL_DAYS = 14.0
 # Пауза между опросами очереди заданий, секунды.
 DEFAULT_JOB_POLL_SECONDS = 5.0
+# Ожидание остановки воркера заданий при завершении приложения, секунды.
+DEFAULT_JOB_SHUTDOWN_TIMEOUT = 30.0
+# Глубина хранения истории по умолчанию: 0 — retention выключен.
+DEFAULT_HISTORY_RETENTION_DAYS = 0
 
 # Строки, означающие «ложь» в boolean-флагах (без учёта регистра).
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -250,11 +257,6 @@ def modis_provider_order() -> tuple[str, ...]:
     return env_list(MODIS_PROVIDER_ORDER_ENV, DEFAULT_MODIS_PROVIDER_ORDER)
 
 
-def fragments_dir() -> Path:
-    """Корень каталога фрагментов (``FRAGMENTS_DIR`` или ``var/fragments``)."""
-    return _env_path(FRAGMENTS_DIR_ENV, DEFAULT_FRAGMENTS_DIR)
-
-
 def requests_dir() -> Path:
     """Корень материализованных окон (``REQUESTS_DIR`` или ``var/requests``)."""
     return _env_path(REQUESTS_DIR_ENV, DEFAULT_REQUESTS_DIR)
@@ -270,15 +272,35 @@ def job_poll_seconds() -> float:
     return _env_positive_float(JOB_POLL_SECONDS_ENV, DEFAULT_JOB_POLL_SECONDS)
 
 
+def job_shutdown_timeout() -> float:
+    """Ожидание остановки воркера при завершении, секунды (``JOB_SHUTDOWN_TIMEOUT``)."""
+    return _env_positive_float(
+        JOB_SHUTDOWN_TIMEOUT_ENV, DEFAULT_JOB_SHUTDOWN_TIMEOUT
+    )
+
+
+def history_retention_days() -> int:
+    """Глубина хранения истории, дни (``HISTORY_RETENTION_DAYS``; 0 — выкл.)."""
+    raw = os.environ.get(HISTORY_RETENTION_DAYS_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_HISTORY_RETENTION_DAYS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_HISTORY_RETENTION_DAYS
+    return value if value > 0 else DEFAULT_HISTORY_RETENTION_DAYS
+
+
 __all__ = [
     "CCI_LICENSE_ACCEPTED_ENV",
     "CCI_PROVIDER_ORDER_ENV",
     "CCI_URL_MIRRORS_ENV",
     "DEFAULT_CCI_PROVIDER_ORDER",
     "DEFAULT_DOWNLOAD_TIMEOUT",
-    "DEFAULT_FRAGMENTS_DIR",
     "DEFAULT_GFC_PROVIDER_ORDER",
+    "DEFAULT_HISTORY_RETENTION_DAYS",
     "DEFAULT_JOB_POLL_SECONDS",
+    "DEFAULT_JOB_SHUTDOWN_TIMEOUT",
     "DEFAULT_MODIS_PROVIDER_ORDER",
     "DEFAULT_REMOTE_CACHE_TTL_DAYS",
     "DEFAULT_REMOTE_MAX_AREA_HA",
@@ -286,10 +308,11 @@ __all__ = [
     "DEFAULT_REQUESTS_DIR",
     "DOWNLOAD_ENABLED_ENV",
     "DOWNLOAD_TIMEOUT_ENV",
-    "FRAGMENTS_DIR_ENV",
     "GFC_PROVIDER_ORDER_ENV",
     "GFC_URL_MIRRORS_ENV",
+    "HISTORY_RETENTION_DAYS_ENV",
     "JOB_POLL_SECONDS_ENV",
+    "JOB_SHUTDOWN_TIMEOUT_ENV",
     "JOB_WORKER_ENABLED_ENV",
     "MODIS_PROVIDER_ORDER_ENV",
     "MODIS_SIGN_URLS_ENV",
@@ -308,10 +331,11 @@ __all__ = [
     "download_enabled",
     "download_timeout",
     "env_list",
-    "fragments_dir",
     "gfc_provider_order",
     "gfc_url_mirrors",
+    "history_retention_days",
     "job_poll_seconds",
+    "job_shutdown_timeout",
     "job_worker_enabled",
     "modis_provider_order",
     "modis_sign_urls",

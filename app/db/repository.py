@@ -18,6 +18,7 @@ import math
 import re
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Iterator
 from uuid import UUID, uuid4
@@ -1744,6 +1745,29 @@ def requeue_running(session: Session | None = None) -> int:
         return result.rowcount or 0
 
 
+def prune_history(days: int, session: Session | None = None) -> dict:
+    """Удаляет завершённые задания и расчёты старше ``days`` дней (retention).
+
+    Задания ``queued``/``running`` не трогаются: активную работу нельзя
+    потерять. Дочерние ``calc_*`` удаляются каскадом (``ON DELETE CASCADE``).
+    Оба удаления выполняются в одной транзакции; возвращаются счётчики.
+    """
+    if days <= 0:
+        raise ValueError("days должен быть положительным")
+    cutoff = models.utcnow() - timedelta(days=days)
+    with _session_scope(session) as (sess, _owned):
+        jobs = sess.execute(
+            delete(models.Job).where(
+                models.Job.status.in_(("ok", "failed")),
+                models.Job.created_at < cutoff,
+            )
+        ).rowcount or 0
+        calcs = sess.execute(
+            delete(models.Calc).where(models.Calc.created_at < cutoff)
+        ).rowcount or 0
+        return {"jobs": int(jobs), "calcs": int(calcs)}
+
+
 __all__ = [
     "ALLOWED_STATUSES",
     "JOB_STATUSES",
@@ -1769,6 +1793,7 @@ __all__ = [
     "load_catalog_records",
     "load_parameters",
     "load_sources",
+    "prune_history",
     "reference_generation",
     "requeue_running",
     "save_calc",

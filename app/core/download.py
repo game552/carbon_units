@@ -10,8 +10,7 @@
   (:func:`sign_modis`) с кэшем в памяти и обновлением по ``msft:expiry``;
 * поиск айтемов MODIS через ``MODIS_STAC_URLS`` с переходом на следующую
   точку при сбое (:func:`search_modis_items`);
-* лёгкие HTTP-проверки (:func:`head_check`) и открытие удалённого COG
-  через ``/vsicurl/`` (:func:`open_remote`).
+* открытие удалённого COG через ``/vsicurl/`` (:func:`open_remote`).
 
 Сетевые вызовы запрещены при ``DOWNLOAD_ENABLED=0`` (боевой дефолт): тогда
 поднимается :class:`DownloadError` с сообщением «сеть отключена».
@@ -24,7 +23,7 @@ import re
 import time
 from datetime import datetime
 from typing import Any, Iterable, Mapping, Sequence
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 import rasterio
@@ -85,6 +84,10 @@ class LicenseNotAccepted(DownloadError):
     """Лицензия источника не принята (или сервер ответил 401/403)."""
 
 
+class TileNotFound(DownloadError):
+    """Тайл/ресурс не найден (HTTP 404)."""
+
+
 # ------------------------------- сеть -------------------------------
 
 
@@ -111,7 +114,7 @@ def _check_status(status: int, url: str) -> None:
             f"доступ запрещён (HTTP {status}) для {url}: лицензия не принята"
         )
     if status == 404:
-        raise DownloadError(f"ресурс не найден (HTTP 404): {url}")
+        raise TileNotFound(f"ресурс не найден (HTTP 404): {url}")
     if status >= 400:
         raise DownloadError(f"HTTP {status} при запросе {url}")
 
@@ -343,23 +346,6 @@ def sign_modis(href: str) -> str:
 # --------------------------- HTTP / COG ---------------------------
 
 
-def head_check(url: str) -> tuple[int, int | None]:
-    """Проверяет доступность URL через HEAD; возвращает ``(статус, размер)``.
-
-    401/403 -> :class:`LicenseNotAccepted`, прочие ошибки -> :class:`DownloadError`.
-    """
-    ensure_network_enabled()
-    timeout = settings.download_timeout()
-    try:
-        response = httpx.head(url, timeout=timeout, follow_redirects=True)
-    except httpx.HTTPError as exc:
-        raise _http_error(exc, url) from exc
-    _check_status(response.status_code, url)
-    raw_size = response.headers.get("content-length")
-    size = int(raw_size) if raw_size and raw_size.isdigit() else None
-    return response.status_code, size
-
-
 def gdal_timeout_env() -> dict[str, str]:
     """Опции GDAL для сетевых чтений ``/vsicurl/`` из ``DOWNLOAD_TIMEOUT``.
 
@@ -389,6 +375,10 @@ def open_remote(url: str) -> rasterio.DatasetReader:
         with rasterio.Env(**gdal_timeout_env()):
             return rasterio.open(vsi)
     except rasterio.errors.RasterioIOError as exc:
+        # GDAL отдаёт 404 текстом: различаем «тайла нет» от прочих сбоев,
+        # чтобы clip мог переключить зеркало/зонд и не врать общим текстом.
+        if "404" in str(exc):
+            raise TileNotFound(f"ресурс не найден (HTTP 404): {url}: {exc}") from exc
         raise DownloadError(f"не удалось открыть удалённый растр {url}: {exc}") from exc
 
 
@@ -451,7 +441,8 @@ def _search_modis_once(url: str, payload: dict[str, Any]) -> list[dict[str, Any]
         link = _next_modis_link(data)
         if link is None:
             return items
-        next_url = str(link["href"])
+        # Относительный rel=next разрешаем относительно текущей страницы.
+        next_url = urljoin(next_url, str(link["href"]))
         next_payload = dict(link.get("body") or payload)
         method = str(link.get("method") or "GET").upper()
     raise DownloadError(f"STAC {url}: слишком много страниц пагинации")
@@ -501,10 +492,10 @@ __all__ = [
     "LicenseNotAccepted",
     "MODIS_ASSETS",
     "MODIS_SOURCE_ID",
+    "TileNotFound",
     "build_hrefs",
     "ensure_network_enabled",
     "gdal_timeout_env",
-    "head_check",
     "href_candidates",
     "modis_asset_hrefs",
     "open_remote",

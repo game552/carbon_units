@@ -40,7 +40,7 @@ from shapely.geometry.base import BaseGeometry
 
 from app.core import coverage, download, mosaic, settings
 from app.core.geometry import load_polygon, validate_aoi_id
-from app.core.tiles import split_antimeridian
+from app.core.tiles import crosses_antimeridian
 from app.db import repository
 
 # Имена и версии продуктов (совпадают с реестром покрытия/каталогом).
@@ -476,7 +476,10 @@ def _read_cci_pair(
     ``LicenseNotAccepted`` не глотается: лицензия не зависит от зеркала.
     """
     last_error: Exception | None = None
+    attempts = 0
+    not_found = 0
     for href_agb, href_sd in zip(agb_candidates, sd_candidates):
+        attempts += 1
         try:
             # Таймауты GDAL должны действовать и на чтение окна, не только на open.
             with rasterio.Env(**download.gdal_timeout_env()):
@@ -497,8 +500,15 @@ def _read_cci_pair(
         except download.LicenseNotAccepted:
             raise
         except (download.DownloadError, rasterio.errors.RasterioIOError) as exc:
+            if isinstance(exc, download.TileNotFound):
+                not_found += 1
             last_error = exc
             continue
+    # Все зеркала дали 404: это «тайла нет», а не общий сетевой сбой.
+    if attempts and not_found == attempts:
+        raise download.TileNotFound(
+            f"тайл CCI за {year} не найден (HTTP 404): {last_error}"
+        ) from last_error
     raise download.DownloadError(
         f"все зеркала CCI за {year} недоступны: {last_error}"
     ) from last_error
@@ -778,7 +788,7 @@ def materialize_cci(
         raise ValueError("пустой список лет CCI")
     base = _resolve_base(data_dir)
     geometry = _as_geometry(polygon_or_bbox)
-    if len(split_antimeridian(geometry)) > 1:
+    if crosses_antimeridian(geometry):
         raise ValueError(
             "полигон через ±180 нужно передавать частями (split_antimeridian)"
         )
@@ -1063,7 +1073,7 @@ def materialize_gfc(
     """
     base = _resolve_base(data_dir)
     geometry = _as_geometry(polygon_or_bbox)
-    if len(split_antimeridian(geometry)) > 1:
+    if crosses_antimeridian(geometry):
         raise ValueError(
             "полигон через ±180 нужно передавать частями (split_antimeridian)"
         )
@@ -1216,7 +1226,11 @@ def _read_modis_asset(
     слоёв. Возвращает ``(array, transform, crs, dtype, reference, href)``.
     """
     last_error: Exception | None = None
-    for href in _modis_candidates(item_id, asset, base_href, tile_key):
+    candidates = _modis_candidates(item_id, asset, base_href, tile_key)
+    attempts = 0
+    not_found = 0
+    for href in candidates:
+        attempts += 1
         try:
             with rasterio.Env(**download.gdal_timeout_env()):
                 with _open_asset(href) as src:
@@ -1250,8 +1264,15 @@ def _read_modis_asset(
                         )
             return array, transform, crs, dtype, reference, href
         except (download.DownloadError, rasterio.errors.RasterioIOError) as exc:
+            if isinstance(exc, download.TileNotFound):
+                not_found += 1
             last_error = exc
             continue
+    # Все источники ассета дали 404: ассет отсутствует, зеркала не помогут.
+    if attempts and not_found == attempts:
+        raise download.TileNotFound(
+            f"ассет MODIS {asset} не найден (HTTP 404): {last_error}"
+        ) from last_error
     raise download.DownloadError(
         f"все источники слоя MODIS {asset} недоступны: {last_error}"
     ) from last_error
@@ -1266,6 +1287,7 @@ def materialize_modis(
     *,
     session: Any = None,
     tile_key: str = "h20v03",
+    max_items: int | None = None,
 ) -> list[Path]:
     """Материализует окна MODIS (Burn_Date/Uncertainty/QA) в нативном гриде.
 
@@ -1273,6 +1295,8 @@ def materialize_modis(
     через :func:`app.core.download.sign_modis`. Слои сохраняются в
     ``{aoi_key}/MODIS/{item_id}_{asset}.tif`` с общей сеткой, поэтому
     проверка сеток в :func:`app.core.changes.modis_burn` проходит.
+    ``max_items`` ограничивает число айтемов (сеть/диск): при обрезке
+    пишется предупреждение.
     """
     base = _resolve_base(data_dir)
     target_dir = _aoi_dir(base, aoi_key)
@@ -1294,6 +1318,14 @@ def materialize_modis(
     download.ensure_network_enabled()
 
     items = download.search_modis_items(bbox, start, end)
+    if max_items is not None and len(items) > max_items:
+        logger.warning(
+            "MODIS: айтемов %d больше лимита %d; обрабатываются первые %d",
+            len(items),
+            max_items,
+            max_items,
+        )
+        items = items[:max_items]
     modis_dir = target_dir / MODIS_DIRNAME
     written: list[Path] = []
 

@@ -11,7 +11,7 @@ import hashlib
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import pandas as pd
 
@@ -111,9 +111,38 @@ def load_catalog(catalog_path: str | Path | None = None) -> pd.DataFrame:
     return catalog
 
 
-def available_aois(catalog: pd.DataFrame) -> list[str]:
-    """Возвращает отсортированный список AOI (записи без AOI отбрасываются)."""
-    return sorted(catalog["aoi_id"].dropna().astype(str).unique().tolist())
+def catalog_index(catalog: Any) -> dict[str, dict[str, Any]]:
+    """Каталог в виде ``{relative_path: запись}`` для быстрого поиска.
+
+    Принимает ``pandas.DataFrame`` (CSV-режим) или список словарей (БД-режим).
+    Записи без ``relative_path`` (``None``/``NaN``/пустая строка) пропускаются:
+    по ним нечего искать. Прочие типы (например, ``pandas.Series``) отвергаются
+    ``TypeError`` с понятным текстом, а не падают на внутреннем API pandas.
+    """
+    if catalog is None:
+        return {}
+    if isinstance(catalog, pd.DataFrame):
+        records = catalog.to_dict("records")
+    elif isinstance(catalog, (list, tuple)):
+        records = list(catalog)
+    else:
+        raise TypeError(
+            "catalog_index ожидает DataFrame или список словарей, "
+            f"получено {type(catalog)!r}"
+        )
+
+    index: dict[str, dict[str, Any]] = {}
+    for row in records:
+        if not isinstance(row, dict):
+            continue
+        relative_path = row.get("relative_path")
+        if relative_path is None or pd.isna(relative_path):
+            continue
+        key = str(relative_path).strip()
+        if not key:
+            continue
+        index[key] = row
+    return index
 
 
 def select_aoi(catalog: pd.DataFrame, aoi_id: str) -> pd.DataFrame:

@@ -23,14 +23,14 @@ const cumulativeEmissions2024 = points2024.reduce(
   0,
 );
 
-export const reportPartial: Report = {
+const reportPartial: Report = {
   ...base,
   calc_id: 'demo-partial',
   warnings: base.warnings ?? [],
   methodology: baseMethodology,
 };
 
-export const reportOk: Report = {
+const reportOk: Report = {
   ...base,
   calc_id: 'demo-ok',
   status: 'ok',
@@ -62,7 +62,7 @@ export const reportOk: Report = {
   methodology: baseMethodology,
 };
 
-export const reportFailed: Report = {
+const reportFailed: Report = {
   ...base,
   calc_id: 'demo-failed',
   status: 'failed',
@@ -130,7 +130,7 @@ export const reportFor = (status: Status): Report => {
   return reportPartial;
 };
 
-export interface HistoryRow {
+interface HistoryRow {
   id: string;
   status: Status;
   date: string;

@@ -2,11 +2,13 @@
 
 Пример:
     .venv/Scripts/python.exe scripts/prune_history.py --days 90 --dry-run
-    .venv/Scripts/python.exe scripts/prune_history.py --days 90
+    .venv/Scripts/python.exe scripts/prune_history.py --days 90 --apply
 
-Удаляет ``calc`` старше N дней (дочерние ``calc_*`` уходят по CASCADE) и
-``job`` старше N дней. По умолчанию ничего не удаляет, пока не указан
-``--apply``; ``--dry-run`` показывает только количество.
+Удаляет завершённые задания (``ok``/``failed``) и ``calc`` старше N дней
+(дочерние ``calc_*`` уходят по CASCADE). Задания ``queued``/``running`` не
+трогаются. По умолчанию ничего не удаляет, пока не указан ``--apply``;
+без флага показывается только количество. Таблицы не создаются: схему
+готовит ``alembic upgrade head``.
 """
 
 from __future__ import annotations
@@ -22,10 +24,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from sqlalchemy import delete, func, select  # noqa: E402
+from sqlalchemy import func, inspect, select  # noqa: E402
 
-from app.db import models  # noqa: E402
-from app.db.base import Base  # noqa: E402
+from app.db import models, repository  # noqa: E402
 from app.db.session import (  # noqa: E402
     DATABASE_URL_ENV,
     get_default_engine,
@@ -54,24 +55,38 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.database_url:
         os.environ[DATABASE_URL_ENV] = args.database_url
     reset_default_engine()
-    Base.metadata.create_all(get_default_engine())
+
+    tables = set(inspect(get_default_engine()).get_table_names())
+    if not {"calc", "job"} <= tables:
+        print(
+            "таблицы истории не найдены; примените миграции: alembic upgrade head",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.apply:
+        result = repository.prune_history(args.days)
+        print(f"удалено: расчётов={result['calcs']}, заданий={result['jobs']}")
+        return 0
+
     cutoff = models.utcnow() - timedelta(days=args.days)
     factory = get_default_session_factory()
     with factory() as session:
         calcs = session.scalar(
-            select(func.count()).select_from(models.Calc).where(models.Calc.created_at < cutoff)
+            select(func.count())
+            .select_from(models.Calc)
+            .where(models.Calc.created_at < cutoff)
         ) or 0
         jobs = session.scalar(
-            select(func.count()).select_from(models.Job).where(models.Job.created_at < cutoff)
+            select(func.count())
+            .select_from(models.Job)
+            .where(
+                models.Job.status.in_(("ok", "failed")),
+                models.Job.created_at < cutoff,
+            )
         ) or 0
-        print(f"старше {args.days} дн.: расчётов={calcs}, заданий={jobs}")
-        if args.apply:
-            session.execute(delete(models.Job).where(models.Job.created_at < cutoff))
-            session.execute(delete(models.Calc).where(models.Calc.created_at < cutoff))
-            session.commit()
-            print("удалено")
-        else:
-            print("режим проверки: добавьте --apply, чтобы удалить")
+    print(f"старше {args.days} дн.: расчётов={calcs}, заданий={jobs}")
+    print("режим проверки: добавьте --apply, чтобы удалить")
     return 0
 
 

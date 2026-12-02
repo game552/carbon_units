@@ -6,7 +6,6 @@
 - ``parameters`` — параметры методики (сырые значения, например ``44/12``);
 - ``baseline`` — базовая линия по участку и пулу (референсные годы/средние);
 - ``catalog`` — каталог файлов данных с провенансом (SHA-256, CRS, dtype);
-- ``cache_manifest`` — манифест кеша скачанных/производных данных;
 - ``reference_import`` — журнал импорта справочников (путь, SHA-256, строки);
 - ``data_fragment`` — провенанс скачанных фрагментов растров (E1/E2).
 
@@ -182,22 +181,6 @@ class Catalog(Base):
     retrieved_or_created_date: Mapped[str | None] = mapped_column(String(32))
     sha256: Mapped[str | None] = mapped_column(String(64))
     size_bytes: Mapped[int | None] = mapped_column(BigInteger)
-
-
-class CacheManifest(Base):
-    """Запись манифеста кеша: какой файл какой версии источника получен."""
-
-    __tablename__ = "cache_manifest"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    source_id: Mapped[str | None] = mapped_column(String(64), index=True)
-    aoi_id: Mapped[str | None] = mapped_column(String(64), index=True)
-    version: Mapped[str | None] = mapped_column(String(64))
-    path: Mapped[str | None] = mapped_column(Text)
-    sha256: Mapped[str | None] = mapped_column(String(64))
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(), default=utcnow, server_default=func.now()
-    )
 
 
 class ReferenceImport(Base):
@@ -509,7 +492,6 @@ class CalcWarning(Base):
 __all__ = [
     "Aoi",
     "Baseline",
-    "CacheManifest",
     "Calc",
     "CalcChange",
     "CalcInputAoi",

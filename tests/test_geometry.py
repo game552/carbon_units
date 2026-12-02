@@ -11,11 +11,11 @@ from pathlib import Path
 
 import pytest
 import rasterio
-from shapely.geometry import Polygon
+from shapely.geometry import GeometryCollection, MultiPolygon, Point, Polygon
 from shapely.ops import unary_union
 
 from app.core.geometry import (
-    intersect_area_ha,
+    leftover_geometries,
     load_polygon,
     pixel_areas_ha,
     polygon_area_ha,
@@ -98,7 +98,7 @@ def test_split_by_aoi_matches_union_intersection(data_dir: Path) -> None:
 
     total = sum(part["area_ha"] for part in parts)
     union = unary_union(list(aois.values()))
-    expected = intersect_area_ha(query, union)
+    expected = polygon_area_ha(query.intersection(union))
     assert total == pytest.approx(expected, rel=REL_TOL)
 
 
@@ -112,6 +112,75 @@ def test_split_ignores_non_intersecting_aoi(data_dir: Path) -> None:
     parts = split_by_aoi(query, aois)
     assert all(part["area_ha"] > 0 for part in parts)
     assert len(parts) < len(aois)
+
+
+def _square(lon: float, lat: float, size: float = 0.01) -> Polygon:
+    """Квадрат ``size`` × ``size`` градусов на заданной широте/долготе."""
+    return Polygon(
+        [
+            (lon, lat),
+            (lon + size, lat),
+            (lon + size, lat + size),
+            (lon, lat + size),
+        ]
+    )
+
+
+def test_leftover_without_aoi_returns_query() -> None:
+    """Пустой словарь AOI: весь запрос остаётся «остатком» без обрезки."""
+    query = _square(10.0, 0.0)
+    parts = leftover_geometries(query, {}, min_area_ha=0.0)
+
+    assert len(parts) == 1
+    assert polygon_area_ha(parts[0]) == pytest.approx(
+        polygon_area_ha(query), rel=REL_TOL
+    )
+
+
+def test_leftover_multipolygon_is_split_into_parts() -> None:
+    """MultiPolygon-запрос вне AOI возвращается отдельными полигонами."""
+    query = MultiPolygon([_square(10.0, 0.0), _square(12.0, 0.0)])
+    parts = leftover_geometries(query, {}, min_area_ha=0.0)
+
+    assert len(parts) == 2
+    assert all(part.geom_type == "Polygon" for part in parts)
+    total = sum(polygon_area_ha(part) for part in parts)
+    assert total == pytest.approx(polygon_area_ha(query), rel=REL_TOL)
+
+
+def test_leftover_geometrycollection_keeps_polygons_only() -> None:
+    """Из GeometryCollection берутся полигональные компоненты, точки — нет."""
+    query = GeometryCollection([_square(10.0, 0.0), Point(10.5, 0.5)])
+    parts = leftover_geometries(query, {}, min_area_ha=0.0)
+
+    assert len(parts) == 1
+    assert parts[0].geom_type == "Polygon"
+
+
+def test_leftover_drops_fragments_below_min_area() -> None:
+    """Осколки меньше ``min_area_ha`` отбрасываются, крупные сохраняются."""
+    big = _square(10.0, 0.0, size=0.01)      # ≈124 га
+    small = _square(12.0, 0.0, size=0.001)   # ≈1.2 га
+    query = MultiPolygon([big, small])
+
+    parts = leftover_geometries(query, {}, min_area_ha=10.0)
+
+    assert len(parts) == 1
+    assert polygon_area_ha(parts[0]) == pytest.approx(
+        polygon_area_ha(big), rel=REL_TOL
+    )
+
+
+def test_leftover_with_aoi_excludes_covered_area() -> None:
+    """Непустой словарь AOI: покрытая участком площадь исключается из остатка."""
+    query = _square(10.0, 0.0)
+    covered = _square(10.0, 0.0, size=0.005)  # левая половина запроса по долготе
+
+    parts = leftover_geometries(query, {"AOI": covered}, min_area_ha=0.0)
+
+    assert len(parts) == 1
+    expected = polygon_area_ha(query) - polygon_area_ha(covered)
+    assert polygon_area_ha(parts[0]) == pytest.approx(expected, rel=REL_TOL)
 
 
 def test_area_is_contour_based_not_forest_pixels() -> None:

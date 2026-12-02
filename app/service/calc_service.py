@@ -30,7 +30,6 @@ from typing import Any, Mapping, Sequence
 from uuid import UUID, uuid4
 
 import rasterio
-import shapely
 from shapely.geometry.base import BaseGeometry
 from sqlalchemy.orm import Session
 
@@ -59,9 +58,14 @@ from app.core.baseline import (
     BaselineTable,
     load_baseline_table,
 )
-from app.core.catalog import load_catalog, sha256_file
+from app.core.catalog import catalog_index, load_catalog, sha256_file
 from app.core.changes import changes_features
-from app.core.geometry import load_polygon, polygon_area_ha, split_by_aoi
+from app.core.geometry import (
+    leftover_geometries,
+    load_polygon,
+    polygon_area_ha,
+    split_by_aoi,
+)
 from app.core.methodology import area_warnings, methodology_info
 from app.core.params import load_params
 from app.core.redact import dedupe as _dedupe
@@ -75,7 +79,12 @@ from app.core.reference import (
     ReferenceData,
     ReferenceDataUnavailable,
 )
-from app.core.report import build_stock_info, build_yearly_series
+from app.core.report import (
+    build_stock_info,
+    build_units_metrics,
+    build_yearly_series,
+    dedupe_sources,
+)
 from app.core.tiles import split_antimeridian
 from app.core.stock import (
     DEFAULT_DATA_DIR,
@@ -274,24 +283,6 @@ def _parse_date(value: Any, fallback: date) -> date:
         return fallback
 
 
-def _catalog_index(catalog: Any) -> dict[str, dict[str, Any]]:
-    """Каталог в виде ``{relative_path: запись}`` для быстрого поиска.
-
-    Принимает как DataFrame (CSV-режим), так и список словарей (БД-режим).
-    """
-    if catalog is None:
-        return {}
-    if hasattr(catalog, "to_dict"):
-        records = catalog.to_dict("records")
-    else:
-        records = list(catalog)
-    return {
-        str(row["relative_path"]): row
-        for row in records
-        if isinstance(row, dict) and row.get("relative_path") is not None
-    }
-
-
 def _build_sources(
     aoi_ids: Sequence[str],
     *,
@@ -310,10 +301,10 @@ def _build_sources(
     а значит и ``input_hash`` расчёта.
     """
     if reference.is_db:
-        catalog = _catalog_index(reference.catalog)
+        catalog = catalog_index(reference.catalog)
     else:
         try:
-            catalog = _catalog_index(
+            catalog = catalog_index(
                 load_catalog(
                     catalog_path
                     if catalog_path is not None
@@ -942,69 +933,6 @@ def _price_or_none(value: Any) -> float | None:
 # Синтетические части вне AOI (сетевой конвейер E2b-2)
 # --------------------------------------------------------------------------
 
-# Крошечные осколки разности «запрос минус AOI» не запускают конвейер.
-MIN_REMOTE_AREA_HA = remote_part.MIN_REMOTE_AREA_HA
-
-
-def _merge_sources(
-    primary: Sequence[SourceInfo], extra: Sequence[SourceInfo]
-) -> list[SourceInfo]:
-    """Объединяет провенанс и убирает дубли по (name, version, sha256, date)."""
-    result: list[SourceInfo] = []
-    seen: set[tuple[str, str, str, date]] = set()
-    for source in list(primary) + list(extra):
-        key = (source.name, source.version, source.sha256.lower(), source.date)
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(source)
-    return result
-
-
-def _polygonal_parts(geometry: BaseGeometry) -> list[BaseGeometry]:
-    """Полигональные компоненты геометрии (для ``Polygon``/``MultiPolygon``)."""
-    if geometry is None or geometry.is_empty:
-        return []
-    if geometry.geom_type == "Polygon":
-        return [geometry]
-    if geometry.geom_type == "MultiPolygon":
-        return [part for part in geometry.geoms if not part.is_empty]
-    parts: list[BaseGeometry] = []
-    for part in shapely.get_parts(geometry):
-        if part.is_empty:
-            continue
-        if part.geom_type == "Polygon":
-            parts.append(part)
-        elif part.geom_type == "MultiPolygon":
-            parts.extend(item for item in part.geoms if not item.is_empty)
-    return parts
-
-
-def _leftover_geometries(
-    query: BaseGeometry, aoi_geometries: Mapping[str, BaseGeometry]
-) -> list[BaseGeometry]:
-    """Части запроса вне объединения AOI с ненулевой площадью.
-
-    Крошечные осколки отбрасываются: они не стоят сетевых вызовов и легко
-    возникают из-за погрешности пересечения полигонов.
-    """
-    if aoi_geometries:
-        union = shapely.union_all(list(aoi_geometries.values()))
-        leftover = shapely.difference(query, union)
-    else:
-        leftover = query
-
-    result: list[BaseGeometry] = []
-    for part in _polygonal_parts(leftover):
-        try:
-            area = float(polygon_area_ha(part))
-        except Exception:  # некорректный осколок — не повод ронять запрос
-            continue
-        if area < MIN_REMOTE_AREA_HA:
-            continue
-        result.append(part)
-    return result
-
 
 def _merge_baseline_tables(
     primary: BaselineTable | None,
@@ -1068,7 +996,11 @@ def _prepare_remote_parts(
     seen_keys: set[str] = set()
 
     try:
-        leftovers = _leftover_geometries(query, aoi_geometries)
+        # Порог читается из remote_part в момент вызова: подмена значения в
+        # тестах/диагностике не требует перезагрузки модуля сервиса.
+        leftovers = leftover_geometries(
+            query, aoi_geometries, min_area_ha=remote_part.MIN_REMOTE_AREA_HA
+        )
     except Exception as exc:  # разность геометрий не должна давать 500
         logger.warning("не удалось выделить остаток вне AOI: %s", exc)
         reason = f"не удалось выделить территорию вне AOI: {_short_reason(str(exc))}"
@@ -1138,34 +1070,6 @@ def _prepare_remote_parts(
     return parts, _dedupe(warnings), _dedupe(reasons)
 
 
-def _units_metrics(
-    e_proj: float | None,
-    area_ha: float,
-    dt: int,
-    params: Params,
-) -> dict[str, float | None]:
-    """Технические величины из ``E_proj``, не зависящие от неопределённости.
-
-    ``e_t_co2e_ha_yr``, ``delta_c_tc_total`` и ``delta_c_tc_ha`` выводятся
-    только из ``E_proj``/``A``/``dt``; недоступность сценарного диапазона их
-    не обнуляет. При неположительных ``A``/``dt`` удельные величины — ``None``.
-    """
-    if e_proj is None:
-        return {}
-    positive_area = area_ha > 0
-    positive_dt = dt > 0
-    e_per_ha_year = (
-        e_proj / (area_ha * dt) if positive_area and positive_dt else None
-    )
-    delta_total = -e_proj / params.c_to_co2
-    delta_ha = delta_total / area_ha if positive_area else None
-    return {
-        "e_t_co2e_ha_yr": e_per_ha_year,
-        "delta_c_tc_total": delta_total,
-        "delta_c_tc_ha": delta_ha,
-    }
-
-
 def _units_info(
     *,
     area_ha: float,
@@ -1182,7 +1086,7 @@ def _units_info(
     ``R/H/H_R/UNC/V`` требуют диапазона ``[L, U]``: без него единицы нулевые.
     Метрики ``E_proj/A/dt`` считаются независимо и остаются заполненными.
     """
-    metrics = _units_metrics(e_proj, area_ha, dt, params)
+    metrics = build_units_metrics(e_proj, area_ha, dt, params)
     if e_base is None or e_proj is None or uncertainty is None:
         note = "нет обязательных данных для расчёта единиц"
         if e_base is not None and e_proj is not None and uncertainty is None:
@@ -1477,7 +1381,7 @@ def calculate(
             max_tiles=max_tiles,
         )
         if remote_parts:
-            sources = _merge_sources(
+            sources = dedupe_sources(
                 sources,
                 [
                     source
