@@ -264,6 +264,8 @@ class Calc(Base):
     input_hash: Mapped[str] = mapped_column(
         String(64), nullable=False, unique=True, index=True
     )
+    # SHA-256 токена анонимной сессии (NULL — запись старой версии/без сессии).
+    session_hash: Mapped[str | None] = mapped_column(String(64), index=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
     status_reason: Mapped[str | None] = mapped_column(Text)
     schema_version: Mapped[str] = mapped_column(String(8), nullable=False)
@@ -465,6 +467,8 @@ class Job(Base):
 
     job_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    # SHA-256 токена анонимной сессии (NULL — задание без сессии/старое).
+    session_hash: Mapped[str | None] = mapped_column(String(64), index=True)
     request_json: Mapped[str] = mapped_column(Text, nullable=False)
     calc_id: Mapped[str | None] = mapped_column(String(36))
     error: Mapped[str | None] = mapped_column(Text)

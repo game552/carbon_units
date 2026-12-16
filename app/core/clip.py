@@ -28,6 +28,7 @@ import logging
 import os
 import re
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -1107,16 +1108,35 @@ def _iso_date(value: Any, *, end: bool) -> str:
     return text[:10]
 
 
+_MODIS_ITEM_DATE_RE = re.compile(r"^MCD64A1\.A(\d{4})(\d{3})\.")
+
+
+def _modis_item_date(item_id: str) -> date | None:
+    """Дата айтема MODIS из ``MCD64A1.A<год><день года>`` (или ``None``)."""
+    match = _MODIS_ITEM_DATE_RE.match(str(item_id))
+    if match is None:
+        return None
+    try:
+        return date(int(match.group(1)), 1, 1) + timedelta(
+            days=int(match.group(2)) - 1
+        )
+    except ValueError:
+        return None
+
+
 def existing_modis_paths(
     data_dir: str | os.PathLike[str] | None,
     aoi_key: str,
     *,
     bbox: BBox | None = None,
+    date_start: str | None = None,
+    date_end: str | None = None,
 ) -> list[Path]:
     """Валидные уже материализованные MODIS-файлы (без обращения к сети).
 
-    Нужны для cache-first режима: при ``DOWNLOAD_ENABLED=0`` файлы прошлого
-    расчёта переиспользуются, а флаг запрещает только реальную загрузку.
+    Нужны для cache-first режима: файлы прошлого расчёта переиспользуются
+    независимо от ``DOWNLOAD_ENABLED``. Если заданы ``date_start``/``date_end``
+    (``YYYY-MM-DD``), остаются только файлы айтемов внутри этого окна.
     Возвращает пустой список, если нет хотя бы ``Burn_Date``.
     """
     modis_dir = _aoi_dir(_resolve_base(data_dir), aoi_key) / MODIS_DIRNAME
@@ -1128,6 +1148,20 @@ def existing_modis_paths(
     if bbox is not None:
         # Кэш на один AOI может содержать окна другого полигона — сверяем bbox.
         paths = [path for path in paths if _bbox_matches(path, bbox)]
+    if date_start is not None or date_end is not None:
+        start_date = date.fromisoformat(date_start) if date_start else None
+        end_date = date.fromisoformat(date_end) if date_end else None
+        filtered: list[Path] = []
+        for path in paths:
+            item_date = _modis_item_date(path.stem)
+            if item_date is None:
+                continue
+            if start_date is not None and item_date < start_date:
+                continue
+            if end_date is not None and item_date > end_date:
+                continue
+            filtered.append(path)
+        paths = filtered
     if not any(path.stem.endswith("_Burn_Date") for path in paths):
         return []
     return paths
@@ -1306,10 +1340,12 @@ def materialize_modis(
     if end < start:
         raise ValueError("date_end не может быть раньше date_start")
 
-    # Cache-first: уже материализованные файлы переиспользуются без сети,
-    # ``DOWNLOAD_ENABLED`` запрещает только реальную загрузку.
-    existing = existing_modis_paths(base, aoi_key, bbox=bbox)
-    if existing and not settings.download_enabled():
+    # Cache-first: уже материализованные файлы за нужный период
+    # переиспользуются без сети независимо от ``DOWNLOAD_ENABLED``.
+    existing = existing_modis_paths(
+        base, aoi_key, bbox=bbox, date_start=start, date_end=end
+    )
+    if existing:
         _record_existing_modis(
             existing, aoi_key=aoi_key, bbox=bbox, tile_key=tile_key, session=session
         )

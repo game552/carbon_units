@@ -2,8 +2,9 @@
 
 Скрипт импортирует источники, участки с геометрией, параметры методики,
 базовую линию, каталог файлов и журнал импорта. Операция идемпотентна:
-повторный запуск не создаёт дублей. Для файловых БД схема создаётся, если её
-ещё нет; ``--check`` работает только на чтение и ничего не пишет.
+повторный запуск не создаёт дублей. Схему готовит Alembic (``alembic upgrade
+head``); скрипт таблицы не создаёт. ``--check`` работает только на чтение и
+ничего не пишет.
 
 Коды возврата:
 - ``0`` — импорт выполнен либо ``--check`` подтвердил полноту справочников;
@@ -31,10 +32,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from app.db import repository  # noqa: E402  (после настройки sys.path)
-from app.db.base import Base  # noqa: E402
 from app.db.session import (  # noqa: E402
     DATABASE_URL_ENV,
-    get_default_engine,
     reset_default_engine,
 )
 
@@ -109,9 +108,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     reset_default_engine()
 
     try:
-        if not args.check:
-            # Для новой файловой БД создаём схему; для существующей — no-op.
-            Base.metadata.create_all(get_default_engine())
         result = repository.ensure_reference_data(
             data_dir=args.data_dir,
             force=args.force,

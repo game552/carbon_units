@@ -525,16 +525,8 @@ def test_materialize_modis_limits_items(tmp_path, monkeypatch, caplog):
     assert any("лимит" in record.getMessage() for record in caplog.records)
 
 
-def test_materialize_modis_reuses_existing_without_network(tmp_path, monkeypatch):
-    """Cache-first MODIS: готовые файлы переиспользуются при DOWNLOAD_ENABLED=0."""
-    monkeypatch.setenv("DOWNLOAD_ENABLED", "0")
-    monkeypatch.setattr(
-        download,
-        "search_modis_items",
-        lambda *args, **kwargs: pytest.fail("сеть не должна вызываться"),
-    )
-    base = tmp_path / "requests"
-    item_id = "MCD64A1.A2021213.h20v03.061.2021309115600"
+def _write_existing_modis(base, item_id="MCD64A1.A2021213.h20v03.061.2021309115600"):
+    """Готовый Burn_Date-файл MODIS для проверок cache-first."""
     burn = base / "RU_TVER_01" / clip.MODIS_DIRNAME / f"{item_id}_Burn_Date.tif"
     _write_tile(
         burn,
@@ -549,6 +541,19 @@ def test_materialize_modis_reuses_existing_without_network(tmp_path, monkeypatch
             "bbox": json.dumps(list(POLYGON.bounds)),
         },
     )
+    return burn
+
+
+def test_materialize_modis_reuses_existing_without_network(tmp_path, monkeypatch):
+    """Cache-first MODIS: готовые файлы переиспользуются при DOWNLOAD_ENABLED=0."""
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "0")
+    monkeypatch.setattr(
+        download,
+        "search_modis_items",
+        lambda *args, **kwargs: pytest.fail("сеть не должна вызываться"),
+    )
+    base = tmp_path / "requests"
+    burn = _write_existing_modis(base)
 
     paths = clip.existing_modis_paths(base, "RU_TVER_01")
     assert paths == [burn]
@@ -558,6 +563,37 @@ def test_materialize_modis_reuses_existing_without_network(tmp_path, monkeypatch
     )
 
     assert result == [burn]
+
+
+def test_materialize_modis_reuses_existing_with_download_enabled(tmp_path, monkeypatch):
+    """Cache-first MODIS работает и при DOWNLOAD_ENABLED=1: сеть не нужна."""
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "1")
+    monkeypatch.setattr(
+        download,
+        "search_modis_items",
+        lambda *args, **kwargs: pytest.fail("сеть не должна вызываться"),
+    )
+    base = tmp_path / "requests"
+    burn = _write_existing_modis(base)
+
+    result = clip.materialize_modis(
+        base, "RU_TVER_01", POLYGON, "2021-01-01", "2021-12-31"
+    )
+
+    assert result == [burn]
+
+
+def test_existing_modis_paths_filters_by_date_window(tmp_path):
+    """Кэш MODIS за другой период не возвращается."""
+    base = tmp_path / "requests"
+    _write_existing_modis(base)
+
+    assert clip.existing_modis_paths(
+        base, "RU_TVER_01", date_start="2021-01-01", date_end="2021-12-31"
+    )
+    assert clip.existing_modis_paths(
+        base, "RU_TVER_01", date_start="2022-01-01", date_end="2022-12-31"
+    ) == []
 
 
 def test_materialize_modis_all_sources_404_raises_tile_not_found(
@@ -849,6 +885,7 @@ def test_materialize_gfc_multitile_tile_failure_keeps_others(
         tmp_path / "requests", "RECT_TEST", polygon, session=session
     )
     assert path.is_file()
+    assert clip._tile_keys_tag(path) == ["60N_030E"]
     with rasterio.open(path) as src:
         assert src.count == 3
         # Живой тайл 030E остался в мозаике, 040E пропущен.

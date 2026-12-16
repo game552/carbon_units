@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, status as http_status
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_session
+from app.api.deps import get_session, get_session_hash
 from app.api.schemas.jobs import JobInfo, JobList
 from app.db import repository
 
@@ -49,9 +49,12 @@ def list_jobs(
     limit: int = Query(50, ge=1, le=200, description="Размер страницы"),
     offset: int = Query(0, ge=0, description="Смещение"),
     session: Session = Depends(get_session),
+    session_hash: str = Depends(get_session_hash),
 ) -> JobList:
     """Возвращает страницу заданий и общее число записей."""
-    rows, total = repository.list_jobs(limit=limit, offset=offset, session=session)
+    rows, total = repository.list_jobs(
+        limit=limit, offset=offset, session=session, session_hash=session_hash
+    )
     return JobList(
         items=[_job_info(row) for row in rows],
         total=total,
@@ -65,9 +68,13 @@ def list_jobs(
     response_model=JobInfo,
     summary="Состояние задания",
 )
-def read_job(job_id: str, session: Session = Depends(get_session)) -> JobInfo:
+def read_job(
+    job_id: str,
+    session: Session = Depends(get_session),
+    session_hash: str = Depends(get_session_hash),
+) -> JobInfo:
     """Возвращает задание или 404, если ``job_id`` неизвестен."""
-    job = repository.get_job(job_id, session=session)
+    job = repository.get_job(job_id, session=session, session_hash=session_hash)
     if job is None:
         raise HTTPException(
             status_code=http_status.HTTP_404_NOT_FOUND,

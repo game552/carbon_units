@@ -18,7 +18,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status as http_status
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_session
+from app.api.deps import get_session, get_session_hash
 from app.api.schemas.jobs import JobCreated
 from app.api.schemas.report import Report
 from app.api.schemas.request import CalculateRequest
@@ -47,10 +47,11 @@ INTERNAL_ERROR = "внутренняя ошибка расчёта"
 def start_calculation(
     payload: CalculateRequest,
     session: Session = Depends(get_session),
+    session_hash: str = Depends(get_session_hash),
 ) -> Report:
     """Считает отчёт по запросу и сохраняет его через репозиторий."""
     try:
-        report = calculate_and_save(payload, session)
+        report = calculate_and_save(payload, session, session_hash=session_hash)
         # Коммит до ответа: клиент получает отчёт только после записи в БД.
         session.commit()
         return report
@@ -93,6 +94,7 @@ def start_calculation(
 def start_calculation_async(
     payload: CalculateRequest,
     session: Session = Depends(get_session),
+    session_hash: str = Depends(get_session_hash),
 ) -> JobCreated:
     """Ставит расчёт в очередь и возвращает идентификатор задания."""
     if not settings.job_worker_enabled():
@@ -100,7 +102,11 @@ def start_calculation_async(
             status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="воркер заданий выключен (JOB_WORKER_ENABLED=0)",
         )
-    job = repository.create_job(payload.model_dump(mode="json"), session=session)
+    job = repository.create_job(
+        payload.model_dump(mode="json"),
+        session=session,
+        session_hash=session_hash,
+    )
     session.commit()
     return JobCreated(job_id=job["job_id"], status=job["status"])
 
@@ -113,9 +119,12 @@ def start_calculation_async(
 def read_calculation(
     calc_id: UUID,
     session: Session = Depends(get_session),
+    session_hash: str = Depends(get_session_hash),
 ) -> Report:
     """Возвращает сохранённый отчёт или 404, если ``calc_id`` неизвестен."""
-    stored = repository.get_calc(str(calc_id), session=session)
+    stored = repository.get_calc(
+        str(calc_id), session=session, session_hash=session_hash
+    )
     if stored is None or not stored.get("report"):
         raise HTTPException(
             status_code=http_status.HTTP_404_NOT_FOUND,

@@ -763,3 +763,26 @@ def test_prune_script_requires_migrations(tmp_path, monkeypatch):
         assert inspect(get_default_engine()).get_table_names() == []
     finally:
         reset_default_engine()
+
+
+def test_load_reference_script_does_not_create_tables(tmp_path, monkeypatch):
+    """Импорт справочников не создаёт схему в обход Alembic."""
+    from scripts import load_reference_data as script
+
+    db_path = tmp_path / "empty.db"
+    url = f"sqlite:///{db_path.as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    reset_default_engine()
+    try:
+        code = script.main(
+            [
+                "--database-url",
+                url,
+                "--data-dir",
+                str(tmp_path / "missing-data"),
+            ]
+        )
+        assert code == 2
+        assert inspect(get_default_engine()).get_table_names() == []
+    finally:
+        reset_default_engine()

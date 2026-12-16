@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.db import models
@@ -23,36 +23,47 @@ from app.db import models
 _STATUSES = ("ok", "partial", "failed")
 
 
+def _session_condition(column: Any, session_hash: str | None) -> Any:
+    """Видимость записей сессии: свои или без владельца (старые)."""
+    if session_hash is None:
+        return None
+    return or_(column == session_hash, column.is_(None))
+
+
 def _zero_status_counts() -> dict[str, int]:
     """Словарь счётчиков по статусам, заполненный нулями."""
     return {status: 0 for status in _STATUSES}
 
 
-def summary(session: Session) -> dict[str, Any]:
-    """Сводка по всем расчётам: количество, статусы, единицы, площади, AOI, даты."""
-    totals = session.execute(
-        select(
-            func.count(models.Calc.calc_id),
-            func.coalesce(func.sum(models.Calc.area_ha), 0.0),
-            func.avg(models.Calc.area_ha),
-            func.min(models.Calc.created_at),
-            func.max(models.Calc.created_at),
-        )
-    ).one()
+def summary(session: Session, session_hash: str | None = None) -> dict[str, Any]:
+    """Сводка по расчётам сессии: количество, статусы, единицы, площади, AOI, даты."""
+    owner = _session_condition(models.Calc.session_hash, session_hash)
+
+    totals_stmt = select(
+        func.count(models.Calc.calc_id),
+        func.coalesce(func.sum(models.Calc.area_ha), 0.0),
+        func.avg(models.Calc.area_ha),
+        func.min(models.Calc.created_at),
+        func.max(models.Calc.created_at),
+    )
+    if owner is not None:
+        totals_stmt = totals_stmt.where(owner)
+    totals = session.execute(totals_stmt).one()
     calcs_total, area_total, area_avg, first_at, last_at = totals
 
     by_status = _zero_status_counts()
-    for status, count in session.execute(
-        select(models.Calc.status, func.count(models.Calc.calc_id)).group_by(
-            models.Calc.status
-        )
-    ):
+    status_stmt = select(models.Calc.status, func.count(models.Calc.calc_id)).group_by(
+        models.Calc.status
+    )
+    if owner is not None:
+        status_stmt = status_stmt.where(owner)
+    for status, count in session.execute(status_stmt):
         if status in by_status:
             by_status[status] = int(count or 0)
 
     # Внешнее соединение: расчёт без блока units (например, failed) даёт 0.
     units_by_status = _zero_status_counts()
-    for status, total in session.execute(
+    units_stmt = (
         select(
             models.Calc.status,
             func.coalesce(func.sum(models.CalcUnits.potential_units), 0),
@@ -60,16 +71,30 @@ def summary(session: Session) -> dict[str, Any]:
         .select_from(models.Calc)
         .outerjoin(models.CalcUnits, models.CalcUnits.calc_id == models.Calc.calc_id)
         .group_by(models.Calc.status)
-    ):
+    )
+    if owner is not None:
+        units_stmt = units_stmt.where(owner)
+    for status, total in session.execute(units_stmt):
         if status in units_by_status:
             units_by_status[status] = int(total or 0)
 
-    potential_total = session.scalar(
+    potential_stmt = (
         select(func.coalesce(func.sum(models.CalcUnits.potential_units), 0))
+        .select_from(models.CalcUnits)
+        .join(models.Calc, models.Calc.calc_id == models.CalcUnits.calc_id)
     )
-    aoi_count = session.scalar(
+    if owner is not None:
+        potential_stmt = potential_stmt.where(owner)
+    potential_total = session.scalar(potential_stmt)
+
+    aoi_stmt = (
         select(func.count(func.distinct(models.CalcInputAoi.aoi_id)))
+        .select_from(models.CalcInputAoi)
+        .join(models.Calc, models.Calc.calc_id == models.CalcInputAoi.calc_id)
     )
+    if owner is not None:
+        aoi_stmt = aoi_stmt.where(owner)
+    aoi_count = session.scalar(aoi_stmt)
 
     return {
         "calcs_total": int(calcs_total or 0),
@@ -85,7 +110,10 @@ def summary(session: Session) -> dict[str, Any]:
 
 
 def aoi_stats(
-    session: Session, limit: int = 50, offset: int = 0
+    session: Session,
+    limit: int = 50,
+    offset: int = 0,
+    session_hash: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Статистика по AOI с пагинацией (``items``, ``total``).
 
@@ -125,6 +153,7 @@ def aoi_stats(
     denominator = func.sum(case((valid_weight, area_expr), else_=None))
     weighted = numerator / denominator
 
+    owner = _session_condition(models.Calc.session_hash, session_hash)
     stmt = (
         select(
             pairs.c.aoi_id,
@@ -164,16 +193,25 @@ def aoi_stats(
             & (models.CalcStockByAoi.aoi_id == pairs.c.aoi_id),
         )
         .outerjoin(models.CalcStock, models.CalcStock.calc_id == pairs.c.calc_id)
-        .group_by(pairs.c.aoi_id)
+    )
+    if owner is not None:
+        stmt = stmt.where(owner)
+    stmt = (
+        stmt.group_by(pairs.c.aoi_id)
         .order_by(pairs.c.aoi_id)
         .limit(limit)
         .offset(offset)
     )
     rows = session.execute(stmt).all()
 
-    total = session.scalar(
+    total_stmt = (
         select(func.count(func.distinct(models.CalcInputAoi.aoi_id)))
+        .select_from(models.CalcInputAoi)
+        .join(models.Calc, models.Calc.calc_id == models.CalcInputAoi.calc_id)
     )
+    if owner is not None:
+        total_stmt = total_stmt.where(owner)
+    total = session.scalar(total_stmt)
 
     items = [
         {
@@ -197,8 +235,11 @@ def aoi_stats(
     return items, int(total or 0)
 
 
-def yearly_stats(session: Session) -> list[dict[str, Any]]:
-    """Годовой ряд по всем расчётам: количество, средний запас, суммы изменений."""
+def yearly_stats(
+    session: Session, session_hash: str | None = None
+) -> list[dict[str, Any]]:
+    """Годовой ряд по расчётам сессии: количество, средний запас, суммы изменений."""
+    owner = _session_condition(models.Calc.session_hash, session_hash)
     stmt = (
         select(
             models.CalcYearly.year,
@@ -211,9 +252,12 @@ def yearly_stats(session: Session) -> list[dict[str, Any]]:
                 func.sum(models.CalcYearly.emissions_t_co2e), 0.0
             ).label("emissions_t_co2e_sum"),
         )
-        .group_by(models.CalcYearly.year)
-        .order_by(models.CalcYearly.year)
+        .select_from(models.CalcYearly)
+        .join(models.Calc, models.Calc.calc_id == models.CalcYearly.calc_id)
     )
+    if owner is not None:
+        stmt = stmt.where(owner)
+    stmt = stmt.group_by(models.CalcYearly.year).order_by(models.CalcYearly.year)
     return [
         {
             "year": int(row.year),
@@ -230,8 +274,11 @@ def yearly_stats(session: Session) -> list[dict[str, Any]]:
     ]
 
 
-def changes_stats(session: Session) -> dict[str, Any]:
-    """Статистика изменений по ``cause_status`` и итоги по всем событиям."""
+def changes_stats(
+    session: Session, session_hash: str | None = None
+) -> dict[str, Any]:
+    """Статистика изменений сессии по ``cause_status`` и итоги по событиям."""
+    owner = _session_condition(models.Calc.session_hash, session_hash)
     stmt = (
         select(
             models.CalcChange.cause_status,
@@ -245,11 +292,14 @@ def changes_stats(session: Session) -> dict[str, Any]:
             ),
             func.avg(models.CalcChange.share_of_total).label("share_of_total_avg"),
         )
-        .group_by(models.CalcChange.cause_status)
-        .order_by(
-            func.count().desc(),
-            func.coalesce(models.CalcChange.cause_status, "").asc(),
-        )
+        .select_from(models.CalcChange)
+        .join(models.Calc, models.Calc.calc_id == models.CalcChange.calc_id)
+    )
+    if owner is not None:
+        stmt = stmt.where(owner)
+    stmt = stmt.group_by(models.CalcChange.cause_status).order_by(
+        func.count().desc(),
+        func.coalesce(models.CalcChange.cause_status, "").asc(),
     )
     items = [
         {
@@ -267,14 +317,19 @@ def changes_stats(session: Session) -> dict[str, Any]:
         for row in session.execute(stmt)
     ]
 
-    totals = session.execute(
+    totals_stmt = (
         select(
             func.count(),
             func.count(func.distinct(models.CalcChange.calc_id)),
             func.coalesce(func.sum(models.CalcChange.area_ha), 0.0),
             func.coalesce(func.sum(models.CalcChange.delta_c_tc), 0.0),
         )
-    ).one()
+        .select_from(models.CalcChange)
+        .join(models.Calc, models.Calc.calc_id == models.CalcChange.calc_id)
+    )
+    if owner is not None:
+        totals_stmt = totals_stmt.where(owner)
+    totals = session.execute(totals_stmt).one()
 
     return {
         "items": items,

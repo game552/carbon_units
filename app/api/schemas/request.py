@@ -8,23 +8,11 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.api.schemas.report import GeoJsonGeometry
-
-# Предел числа вершин геометрии: защита синхронного расчёта от огромных
-# полигонов (сетевые лимиты площади проверяются отдельно).
-MAX_GEOMETRY_POINTS = 200_000
-
-
-def _count_points(value: object) -> int:
-    """Число координатных пар в произвольно вложенном GeoJSON-массиве."""
-    if not isinstance(value, list):
-        return 0
-    if len(value) >= 2 and all(
-        isinstance(item, (int, float)) and not isinstance(item, bool)
-        for item in value[:2]
-    ):
-        return 1
-    return sum(_count_points(item) for item in value)
+from app.api.schemas.report import (
+    MAX_GEOMETRY_POINTS,
+    GeoJsonGeometry,
+    count_geometry_points,
+)
 
 
 class CalculateRequest(BaseModel):
@@ -52,7 +40,7 @@ class CalculateRequest(BaseModel):
             raise ValueError("year_end должен быть больше year_start")
         if not self.geometry.coordinates:
             raise ValueError("geometry.coordinates не может быть пустым")
-        points = _count_points(self.geometry.coordinates)
+        points = count_geometry_points(self.geometry.coordinates)
         if points > MAX_GEOMETRY_POINTS:
             raise ValueError(
                 f"геометрия содержит {points} вершин: лимит {MAX_GEOMETRY_POINTS}"

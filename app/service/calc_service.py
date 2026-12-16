@@ -1707,6 +1707,7 @@ def calculate_and_save(
     «остатка» вне AOI; без сессии расчёт остаётся без обращений к БД.
     """
     reference = options.pop("reference", None)
+    session_hash = options.pop("session_hash", None)
     when = options.get("computed_at") or datetime.now(timezone.utc)
 
     if reference is None:
@@ -1719,12 +1720,14 @@ def calculate_and_save(
             report = _unavailable_reference_report(
                 request, reason=exc.reason, computed_at=when
             )
-            return _save_report(report, session)
+            return _save_report(report, session, session_hash=session_hash)
     report = calculate(request, reference=reference, session=session, **options)
-    return _save_report(report, session)
+    return _save_report(report, session, session_hash=session_hash)
 
 
-def _save_report(report: Report, session: Session) -> Report:
+def _save_report(
+    report: Report, session: Session, *, session_hash: str | None = None
+) -> Report:
     """Сохраняет отчёт через репозиторий и возвращает актуальную версию.
 
     Перед записью сессия восстанавливается, если прошлые ошибки (например,
@@ -1733,7 +1736,7 @@ def _save_report(report: Report, session: Session) -> Report:
     """
     _restore_session(session)
     stored_id = repository.save_calc(
-        report.model_dump(mode="json"), session=session
+        report.model_dump(mode="json"), session=session, session_hash=session_hash
     )
     stored = repository.get_calc(stored_id, session=session)
     if stored and stored.get("report"):

@@ -258,6 +258,71 @@ def test_gfc_failure_is_only_a_warning(
     assert any("404" in text for text in part.warnings)
 
 
+def test_cleanup_requests_on_start_calls_cleanup(monkeypatch):
+    """Старт API best-effort чистит устаревшие каталоги запросов."""
+    from app.api import main as api_main
+
+    calls: list[int] = []
+    monkeypatch.setattr(
+        api_main.remote_part,
+        "_cleanup_stale_requests",
+        lambda: calls.append(1) or [],
+    )
+
+    api_main._cleanup_requests_on_start()
+
+    assert calls == [1]
+
+
+def test_gfc_partial_warning_reports_missing_tiles(monkeypatch):
+    """Неполная мозаика GFC даёт предупреждение о пропавших тайлах."""
+    monkeypatch.setattr(
+        remote_part.clip, "_tile_keys_tag", lambda path: ["60N_030E"]
+    )
+
+    warning = remote_part._gfc_partial_warning(
+        Path("merged.tif"), ["60N_030E", "60N_040E"]
+    )
+
+    assert warning is not None
+    assert "60N_040E" in warning
+    assert "неполон" in warning
+
+
+def test_gfc_sources_use_stored_tile_keys(monkeypatch):
+    """Провенанс GFC берёт фактические тайлы из тега файла, а не из запроса."""
+    from datetime import date as date_cls
+
+    monkeypatch.setattr(remote_part, "sha256_file", lambda path: "a" * 64)
+    monkeypatch.setattr(remote_part, "_band_source_urls", lambda path, band: [])
+    monkeypatch.setattr(
+        remote_part.clip, "_tile_keys_tag", lambda path: ["60N_030E"]
+    )
+
+    sources = remote_part._gfc_sources(
+        Path("merged.tif"),
+        ["60N_030E", "60N_040E"],
+        date_cls(2026, 1, 1),
+    )
+
+    assert sources
+    assert all("[60N_030E]" in source.name for source in sources)
+    assert not any("[60N_040E]" in source.name for source in sources)
+
+
+def test_gfc_partial_warning_none_when_all_tiles_present(monkeypatch):
+    """Полная мозаика не даёт лишнего предупреждения."""
+    monkeypatch.setattr(
+        remote_part.clip,
+        "_tile_keys_tag",
+        lambda path: ["60N_030E", "60N_040E"],
+    )
+
+    assert remote_part._gfc_partial_warning(
+        Path("merged.tif"), ["60N_030E", "60N_040E"]
+    ) is None
+
+
 def test_cci_tile_not_found_raises_domain_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

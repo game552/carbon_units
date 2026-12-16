@@ -1,0 +1,105 @@
+"""Тесты анонимных браузерных сессий и изоляции расчётов."""
+
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from app.api.main import app
+
+
+def test_session_cookie_is_issued_on_first_request(client: TestClient) -> None:
+    """Первый запрос получает HttpOnly cookie анонимной сессии."""
+    response = client.get("/calcs")
+
+    assert response.status_code == 200
+    header = response.headers.get("set-cookie", "")
+    assert "bu_session=" in header
+    assert "HttpOnly" in header
+    assert "samesite=lax" in header.lower()
+
+
+def test_session_cookie_secure_flag_from_env(
+    client: TestClient, monkeypatch
+) -> None:
+    """SESSION_COOKIE_SECURE=1 добавляет флаг Secure."""
+    monkeypatch.setenv("SESSION_COOKIE_SECURE", "1")
+    other = TestClient(app)
+    try:
+        response = other.get("/calcs")
+    finally:
+        other.close()
+
+    assert "Secure" in response.headers.get("set-cookie", "")
+
+
+def test_other_session_cannot_read_calc(
+    client: TestClient, valid_payload: dict[str, Any]
+) -> None:
+    """Чужой браузер не видит расчёт по calc_id и в истории."""
+    created = client.post("/calculate", json=valid_payload).json()
+    calc_id = created["calc_id"]
+
+    other = TestClient(app)
+    try:
+        assert other.get(f"/calc/{calc_id}").status_code == 404
+        assert other.get("/calcs").json()["total"] == 0
+        assert other.get("/analytics/summary").json()["calcs_total"] == 0
+    finally:
+        other.close()
+
+    assert client.get(f"/calc/{calc_id}").status_code == 200
+
+
+def test_other_session_has_own_history(
+    client: TestClient, valid_payload: dict[str, Any]
+) -> None:
+    """Вторая сессия видит только свои расчёты."""
+    first = client.post("/calculate", json=valid_payload).json()
+    second_payload = copy.deepcopy(valid_payload)
+    second_payload["year_end"] = 2030
+
+    other = TestClient(app)
+    try:
+        second = other.post("/calculate", json=second_payload).json()
+        assert second["calc_id"] != first["calc_id"]
+        other_items = other.get("/calcs").json()["items"]
+        assert [item["calc_id"] for item in other_items] == [second["calc_id"]]
+    finally:
+        other.close()
+
+    own_items = client.get("/calcs").json()["items"]
+    assert [item["calc_id"] for item in own_items] == [first["calc_id"]]
+
+
+def test_other_session_cannot_read_job(
+    client: TestClient,
+    valid_payload: dict[str, Any],
+    monkeypatch,
+) -> None:
+    """Задания тоже изолированы по сессии."""
+    monkeypatch.setenv("JOB_WORKER_ENABLED", "1")
+    created = client.post("/calculate/async", json=valid_payload).json()
+    job_id = created["job_id"]
+
+    other = TestClient(app)
+    try:
+        assert other.get(f"/jobs/{job_id}").status_code == 404
+        assert other.get("/jobs").json()["total"] == 0
+    finally:
+        other.close()
+
+    assert client.get(f"/jobs/{job_id}").status_code == 200
+
+
+def test_cross_origin_post_is_rejected(client: TestClient) -> None:
+    """POST с чужим Origin отклоняется до выполнения расчёта."""
+    client.get("/calcs")
+    response = client.post(
+        "/calculate/async",
+        json={},
+        headers={"Origin": "https://evil.example"},
+    )
+    assert response.status_code == 403

@@ -35,6 +35,21 @@ SCHEMA_VERSION = "1.2"
 # Ссылка на мета-схему, которую кладём в сгенерированный JSON Schema.
 JSON_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
 
+# Предел числа вершин геометрии для входных API-запросов.
+MAX_GEOMETRY_POINTS = 200_000
+
+
+def count_geometry_points(value: object) -> int:
+    """Число координатных пар в произвольно вложенном GeoJSON-массиве."""
+    if not isinstance(value, list):
+        return 0
+    if len(value) >= 2 and all(
+        isinstance(item, (int, float)) and not isinstance(item, bool)
+        for item in value[:2]
+    ):
+        return 1
+    return sum(count_geometry_points(item) for item in value)
+
 
 class _StrictModel(BaseModel):
     """Базовая модель: запрет лишних полей и проверка при присваивании."""

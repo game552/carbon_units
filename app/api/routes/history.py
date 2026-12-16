@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_session
+from app.api.deps import get_session, get_session_hash
 from app.api.schemas.lists import AoiInfo, AoiList, CalcList, CalcSummary
 from app.db import repository
 from app.service.aoi_service import list_aois
@@ -28,10 +28,15 @@ def list_calculations(
         None, pattern="^(ok|partial|failed)$", description="Фильтр по статусу"
     ),
     session: Session = Depends(get_session),
+    session_hash: str = Depends(get_session_hash),
 ) -> CalcList:
     """Возвращает страницу истории расчётов и общее число записей."""
     rows, total = repository.list_calcs(
-        limit=limit, offset=offset, status=status, session=session
+        limit=limit,
+        offset=offset,
+        status=status,
+        session=session,
+        session_hash=session_hash,
     )
 
     items: list[CalcSummary] = []

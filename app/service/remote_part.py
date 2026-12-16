@@ -251,15 +251,18 @@ def _gfc_sources(
     одному ``SourceInfo`` на фактический URL (дедуп).
     """
     digest = sha256_file(path)
+    stored_keys = clip._tile_keys_tag(Path(path)) or list(tile_keys)
     entries: list[SourceInfo] = []
     for band, role in enumerate(clip.GFC_BAND_ORDER, start=1):
         urls = _unique_urls(_band_source_urls(Path(path), band))
         if not urls:
             urls = [
-                download.build_hrefs(download.GFC_SOURCE_ID, role, tile_keys[0])[0]
+                download.build_hrefs(
+                    download.GFC_SOURCE_ID, role, stored_keys[0]
+                )[0]
             ]
         for index, href in enumerate(urls):
-            tile = tile_keys[index] if index < len(tile_keys) else tile_keys[-1]
+            tile = stored_keys[index] if index < len(stored_keys) else stored_keys[-1]
             entries.append(
                 SourceInfo(
                     name=f"{clip.GFC_PRODUCT} {role} [{tile}] (скачано)",
@@ -270,6 +273,20 @@ def _gfc_sources(
                 )
             )
     return entries
+
+
+def _gfc_partial_warning(path: Path, tile_keys: Sequence[str]) -> str | None:
+    """Предупреждение о неполной мозаике GFC по тегу ``tile_keys`` файла."""
+    stored_keys = clip._tile_keys_tag(Path(path))
+    if not stored_keys:
+        return None
+    missing = sorted(set(tile_keys) - set(stored_keys))
+    if not missing:
+        return None
+    return (
+        "GFC: не загружены тайлы "
+        f"{', '.join(missing)}; слой неполон"
+    )
 
 
 def _modis_sources(
@@ -539,6 +556,9 @@ def prepare_remote_part(
         except Exception as exc:
             warnings.append(_safe(f"слой GFC недоступен: {exc}"))
         else:
+            partial_warning = _gfc_partial_warning(gfc_path, gfc_tiles)
+            if partial_warning:
+                warnings.append(partial_warning)
             try:
                 sources.extend(_gfc_sources(gfc_path, gfc_tiles, when))
             except Exception as exc:

@@ -60,6 +60,19 @@ def test_coverage_partial_returns_clipped(client: TestClient):
     assert not any("CCI_V7 недоступен" in warning for warning in body["warnings"])
 
 
+def test_coverage_rejects_too_many_vertices(client: TestClient):
+    """POST /coverage отвергает огромную геометрию до тяжёлых shapely-операций."""
+    from app.api.schemas.report import MAX_GEOMETRY_POINTS
+
+    ring = [[0.0, 0.0]] * (MAX_GEOMETRY_POINTS + 1)
+    response = client.post(
+        "/coverage",
+        json={"geometry": {"type": "Polygon", "coordinates": [ring]}},
+    )
+    assert response.status_code == 422
+    assert "лимит" in response.text
+
+
 def test_coverage_outside_region(client: TestClient):
     """Полюс выше 80°: пустой effective bbox, CCI/GFC недоступны, MODIS — да."""
     response = client.get(

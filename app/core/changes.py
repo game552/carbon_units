@@ -94,6 +94,7 @@ import pandas as pd
 import rasterio
 import shapely
 from pyproj import CRS, Transformer
+from rasterio.windows import Window, from_bounds
 from shapely.geometry import box
 from shapely.geometry.base import BaseGeometry
 
@@ -379,6 +380,28 @@ def _centers_inside(polygon: BaseGeometry, transform, shape) -> np.ndarray:
     return shapely.contains_xy(polygon, xs, ys).reshape(shape)
 
 
+def _clipped_window(src: rasterio.DatasetReader, polygon_raster: BaseGeometry) -> Window | None:
+    """Окно растра по bbox полигона (в CRS растра), обрезанное по границам."""
+    raw = from_bounds(*polygon_raster.bounds, transform=src.transform)
+    row_off = max(0, int(np.floor(raw.row_off)))
+    col_off = max(0, int(np.floor(raw.col_off)))
+    row_end = min(src.height, int(np.ceil(raw.row_off + raw.height)))
+    col_end = min(src.width, int(np.ceil(raw.col_off + raw.width)))
+    if row_end <= row_off or col_end <= col_off:
+        return None
+    return Window(col_off, row_off, col_end - col_off, row_end - row_off)
+
+
+def _pixel_key_and_center(
+    transform, row: int, col: int
+) -> tuple[tuple[int, int], float, float]:
+    """Ключ пикселя (мм-точность) и координаты его центра в CRS растра."""
+    x = transform.c + transform.a * (col + 0.5) + transform.b * (row + 0.5)
+    y = transform.f + transform.d * (col + 0.5) + transform.e * (row + 0.5)
+    key = (int(np.rint(float(x) * 1000.0)), int(np.rint(float(y) * 1000.0)))
+    return key, float(x), float(y)
+
+
 def _center_pixel_areas(
     transform,
     shape: tuple[int, int],
@@ -650,17 +673,24 @@ def gfc_loss(
             result.reason = f"в {raster_path.name} нет полосы {GFC_LOSS_BAND}"
             return result
 
-        transform, shape, crs = src.transform, src.shape, src.crs
+        crs = src.crs
         polygon_raster = _project_polygon(geometry, crs)
         if not polygon_raster.intersects(box(*src.bounds)):
             result.status = "no_intersection"
             result.reason = "полигон не пересекает растр GFC"
             return result
+        window = _clipped_window(src, polygon_raster)
+        if window is None:
+            result.status = "no_intersection"
+            result.reason = "полигон не пересекает растр GFC"
+            return result
 
-        lossyear = src.read(loss_band)
+        transform = src.window_transform(window)
+        shape = (int(window.height), int(window.width))
+        lossyear = src.read(loss_band, window=window)
         datamask_band = _band_index_by_name(src, GFC_DATAMASK_BAND)
         if datamask_band is not None:
-            valid = src.read(datamask_band) == 1
+            valid = src.read(datamask_band, window=window) == 1
         else:
             valid = np.ones(shape, dtype=bool)
 
@@ -708,13 +738,6 @@ def gfc_loss(
 def _modis_qa_valid(qa: np.ndarray) -> np.ndarray:
     """Валидность по битам 0 и 1 маски QA (оба бита установлены)."""
     return (qa.astype(np.uint8) & MODIS_QA_VALID_BITS) == MODIS_QA_VALID_BITS
-
-
-def _pixel_keys(xs: np.ndarray, ys: np.ndarray) -> list[tuple[int, int]]:
-    """Ключи пикселей по координатам центров (миллиметровая точность)."""
-    rounded_x = np.rint(np.asarray(xs) * 1000.0).astype(np.int64)
-    rounded_y = np.rint(np.asarray(ys) * 1000.0).astype(np.int64)
-    return list(zip(rounded_x.tolist(), rounded_y.tolist()))
 
 
 def modis_burn(
@@ -806,8 +829,6 @@ def modis_burn(
         if not inside.any():
             continue
 
-        xs, ys = _pixel_centers(transform, shape)
-        keys = _pixel_keys(xs, ys)
         valid = inside & _modis_qa_valid(qa)
         burned_mask = valid & (burn_date > 0)
         if include_geometry and np.any(burned_mask):
@@ -815,15 +836,16 @@ def modis_burn(
 
         year = _item_year(item_id)
         for row, col in zip(*np.nonzero(inside)):
-            key = keys[row * shape[1] + col]
+            key, _, _ = _pixel_key_and_center(transform, row, col)
             inside_keys.add(key)
             area_by_key.setdefault(key, float(areas[row, col]))
 
         for row, col in zip(*np.nonzero(valid)):
-            valid_keys.add(keys[row * shape[1] + col])
+            key, _, _ = _pixel_key_and_center(transform, row, col)
+            valid_keys.add(key)
 
         for row, col in zip(*np.nonzero(burned_mask)):
-            key = keys[row * shape[1] + col]
+            key, x, y = _pixel_key_and_center(transform, row, col)
             if key in burned:
                 continue
             day_of_year = int(burn_date[row, col])
@@ -833,8 +855,8 @@ def modis_burn(
                 "date": _doy_to_date(year, day_of_year),
                 "uncertainty": int(uncertainty[row, col]),
                 "area_ha": float(areas[row, col]),
-                "x": float(xs.reshape(shape)[row, col]),
-                "y": float(ys.reshape(shape)[row, col]),
+                "x": x,
+                "y": y,
             }
 
     if not inside_keys:

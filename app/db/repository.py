@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -129,7 +129,16 @@ def _normalize_sources(sources: Any) -> list[dict] | None:
     return normalized
 
 
-def compute_input_hash(report: dict, fingerprint: Any = None) -> str:
+def _session_filter(column: Any, session_hash: str | None) -> Any:
+    """Условие видимости записей сессии: свои или без владельца (старые)."""
+    if session_hash is None:
+        return None
+    return or_(column == session_hash, column.is_(None))
+
+
+def compute_input_hash(
+    report: dict, fingerprint: Any = None, session_hash: str | None = None
+) -> str:
     """SHA-256 от канонического JSON входа, параметров, версии схемы и провенанса.
 
     В хеш входят именно входные данные расчёта, а не служебные поля
@@ -154,6 +163,8 @@ def compute_input_hash(report: dict, fingerprint: Any = None) -> str:
         provenance = {"fingerprint": fingerprint}
 
     payload = {**core, "provenance": provenance}
+    if session_hash is not None:
+        payload["session_hash"] = session_hash
     return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
 
 
@@ -211,6 +222,7 @@ def save_calc(
     report: dict,
     session: Session | None = None,
     fingerprint: Any = None,
+    session_hash: str | None = None,
 ) -> str:
     """Сохраняет отчёт расчёта и возвращает ``calc_id``.
 
@@ -232,7 +244,9 @@ def save_calc(
     через :mod:`app.db.normalize` в той же транзакции.
     """
     status = _normalize_status(report)
-    input_hash = compute_input_hash(report, fingerprint=fingerprint)
+    input_hash = compute_input_hash(
+        report, fingerprint=fingerprint, session_hash=session_hash
+    )
 
     with _session_scope(session) as (sess, _owned):
         existing = sess.scalar(
@@ -246,6 +260,7 @@ def save_calc(
         header.update(
             calc_id=calc_id,
             input_hash=input_hash,
+            session_hash=session_hash,
             normalized_at=models.utcnow(),
         )
         result = sess.execute(
@@ -283,17 +298,25 @@ def save_calc(
         )
 
 
-def get_calc(calc_id: str, session: Session | None = None) -> dict | None:
+def get_calc(
+    calc_id: str,
+    session: Session | None = None,
+    session_hash: str | None = None,
+) -> dict | None:
     """Читает сохранённый расчёт по ``calc_id`` (или ``None``).
 
     Сначала отчёт собирается из нормализованных таблиц; если нормализация
     неполная (``normalized_at`` пуст или не хватает строк), используется
-    снапшот ``report_json``.
+    снапшот ``report_json``. С ``session_hash`` чужие расчёты не видны.
     """
     with _session_scope(session, write=False) as (sess, _owned):
         cid = str(calc_id)
-        report = normalize.read_report_dict(sess, cid)
         row = sess.get(models.CalcResult, cid)
+        if row is None:
+            return None
+        if session_hash is not None and row.session_hash not in (None, session_hash):
+            return None
+        report = normalize.read_report_dict(sess, cid)
         return _calc_row_to_dict(row, report=report)
 
 
@@ -312,6 +335,7 @@ def list_calcs(
     offset: int = 0,
     status: str | None = None,
     session: Session | None = None,
+    session_hash: str | None = None,
 ) -> tuple[list[dict], int]:
     """Страница истории расчётов и общее число записей.
 
@@ -335,6 +359,10 @@ def list_calcs(
         if status is not None:
             stmt = stmt.where(models.CalcResult.status == status)
             count_stmt = count_stmt.where(models.CalcResult.status == status)
+        owner_filter = _session_filter(models.CalcResult.session_hash, session_hash)
+        if owner_filter is not None:
+            stmt = stmt.where(owner_filter)
+            count_stmt = count_stmt.where(owner_filter)
         stmt = (
             stmt.order_by(
                 models.CalcResult.created_at.desc(),
@@ -1623,6 +1651,7 @@ def _job_row_to_dict(row: models.Job) -> dict:
     return {
         "job_id": row.job_id,
         "status": row.status,
+        "session_hash": row.session_hash,
         "request_json": row.request_json,
         "calc_id": row.calc_id,
         "error": row.error,
@@ -1635,12 +1664,14 @@ def _job_row_to_dict(row: models.Job) -> dict:
 def create_job(
     request: Mapping[str, Any] | str,
     session: Session | None = None,
+    session_hash: str | None = None,
 ) -> dict:
     """Создаёт задание в статусе ``queued`` и возвращает его описание."""
     request_json = request if isinstance(request, str) else _json_dumps(request)
     row = models.Job(
         job_id=str(uuid4()),
         status="queued",
+        session_hash=session_hash,
         request_json=request_json,
     )
     with _session_scope(session) as (sess, owned):
@@ -1651,17 +1682,26 @@ def create_job(
         return _job_row_to_dict(row)
 
 
-def get_job(job_id: str, session: Session | None = None) -> dict | None:
+def get_job(
+    job_id: str,
+    session: Session | None = None,
+    session_hash: str | None = None,
+) -> dict | None:
     """Читает задание по ``job_id`` (или ``None``)."""
     with _session_scope(session, write=False) as (sess, _owned):
         row = sess.get(models.Job, str(job_id))
-        return None if row is None else _job_row_to_dict(row)
+        if row is None:
+            return None
+        if session_hash is not None and row.session_hash not in (None, session_hash):
+            return None
+        return _job_row_to_dict(row)
 
 
 def list_jobs(
     limit: int = 50,
     offset: int = 0,
     session: Session | None = None,
+    session_hash: str | None = None,
 ) -> tuple[list[dict], int]:
     """Страница заданий (новые сверху) и общее число записей."""
     if limit <= 0:
@@ -1675,8 +1715,13 @@ def list_jobs(
             .limit(limit)
             .offset(offset)
         )
+        count_stmt = select(func.count()).select_from(models.Job)
+        owner_filter = _session_filter(models.Job.session_hash, session_hash)
+        if owner_filter is not None:
+            stmt = stmt.where(owner_filter)
+            count_stmt = count_stmt.where(owner_filter)
         rows = list(sess.scalars(stmt).all())
-        total = sess.scalar(select(func.count()).select_from(models.Job)) or 0
+        total = sess.scalar(count_stmt) or 0
         return [_job_row_to_dict(row) for row in rows], int(total)
 
 

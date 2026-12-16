@@ -85,7 +85,7 @@ cp .env.example .env
 | `JOB_POLL_SECONDS` | `5` | Пауза опроса очереди заданий |
 | `JOB_SHUTDOWN_TIMEOUT` | `30` | Ожидание остановки воркера при завершении, секунды |
 | `HISTORY_RETENTION_DAYS` | `0` | Глубина хранения истории, дни (`0` — retention выключен) |
-| `REMOTE_MAX_AREA_HA_ASYNC` | `2000000` | Лимит площади части для async |
+| `REMOTE_MAX_AREA_HA_ASYNC` | `200000` | Лимит площади части для async |
 | `REMOTE_MAX_PARTS_ASYNC` | `16` | Лимит числа частей для async |
 | `REMOTE_MAX_TILES_ASYNC` | `256` | Лимит тайлов на продукт для async |
 | `REMOTE_MAX_TILES` | `64` | Лимит тайлов на продукт для sync |
@@ -125,8 +125,10 @@ docker compose config
 ```
 
 При старте `api` выполняет `alembic upgrade head`, затем запускает
-`uvicorn` на `0.0.0.0:8000`. Схема БД создаётся в томе `var_data`
-(внутри контейнера — `/app/var/app.db`).
+`uvicorn` на `0.0.0.0:8000`. Схема БД создаётся в каталоге `./var`
+рядом с `docker-compose.yml` (внутри контейнера — `/app/var/app.db`).
+На Linux перед первым запуском создайте каталог с правами uid контейнера:
+`mkdir -p var && sudo chown -R 1000:1000 var`.
 
 ### Справочники: авто-сидинг и ручной импорт
 
@@ -189,7 +191,7 @@ docker compose exec api python scripts/prune_history.py --days 90 --apply
 `0004_jobs` добавляет таблицу `job` для async-заданий. `0005_drop_cache_manifest`
 удаляет устаревшую таблицу `cache_manifest` (модель `CacheManifest` больше не
 используется; `downgrade` создаёт только пустую таблицу). Миграции применяются
-автоматически при старте нового образа на существующем томе `var_data`
+автоматически при старте нового образа на существующем каталоге `./var`
 (контейнер выполняет `alembic upgrade head`). Перед обновлением обязательно
 сделайте бэкап (см. раздел 6): миграции переписывают схему, а downgrade
 восстанавливает только схему предыдущей ревизии.
@@ -276,9 +278,9 @@ docker inspect --format '{{.State.Health.Status}}' "$(docker compose ps -q web)"
 
 - `./app/data` → `/app/app/data` с флагом **`:ro`**. Контейнер не может
   изменить или удалить исходные данные; скрипт провижна тоже только читает.
-- `var_data` → `/app/var` — **запись**, здесь лежит `app.db` и служебные
-  файлы. Это named volume, а не bind-mount, чтобы права непривилегированного
-  пользователя сохранялись между пересозданиями контейнера.
+- `./var` → `/app/var` — **запись**, здесь лежат `app.db`, кэш запросов и
+  бэкапы. Каталог находится рядом с `docker-compose.yml`; на Linux владелец
+  должен быть `1000:1000` (`mkdir -p var && sudo chown -R 1000:1000 var`).
 
 При необходимости дополнительно запретите запись на хосте:
 `chmod -R a-w /opt/carbon-units/app/data` (верните права перед обновлением
@@ -286,7 +288,24 @@ docker inspect --format '{{.State.Health.Status}}' "$(docker compose ps -q web)"
 
 ## 6. Бэкап и восстановление `var/app.db`
 
-Бэкап на работающем сервисе через SQLite Backup API (консистентная копия):
+Штатный скрипт делает консистентную копию через SQLite Backup API,
+проверяет `PRAGMA integrity_check` и чистит старые `app-*.db`:
+
+```bash
+# вручную (копии лягут в ./var/backups рядом с docker-compose.yml)
+docker compose exec -T api python scripts/backup_db.py \
+  --out-dir /app/var/backups --keep-days 14
+
+# по cron на хосте (пример: каждый день в 03:00)
+0 3 * * * cd /opt/carbon-units && docker compose exec -T api \
+  python scripts/backup_db.py --out-dir /app/var/backups --keep-days 14 \
+  >> /var/log/carbon-backup.log 2>&1
+```
+
+Копии в `./var/backups` лежат на том же диске и не защищают от потери
+сервера — периодически забирайте их во внешнее хранилище.
+
+Ручной вариант через SQLite Backup API (как раньше):
 
 ```bash
 mkdir -p backups
@@ -338,16 +357,39 @@ docker compose up -d
 docker compose up -d --force-recreate web
 ```
 
-## 8. Ограничения эксплуатации
+## 8. Публикация в интернет и безопасность
 
-- Нет аутентификации: не публикуйте порты `8000` и `8080` в интернет без
-  reverse-proxy с TLS и ограничением доступа. По умолчанию compose биндит их
-  на `127.0.0.1`; `BIND_ADDR=0.0.0.0` открывает порты наружу — включайте
-  осознанно.
+- Наружу публикуйте только reverse-proxy с TLS (Caddy/nginx/Traefik).
+  Порты `api:8000` и `web:8080` оставляйте на `127.0.0.1`/внутри Docker-сети;
+  `BIND_ADDR=0.0.0.0` для `api` не нужен.
+- В приложении нет полноценной аутентификации: браузер получает анонимную
+  `HttpOnly` cookie-сессию, и `/calcs`, `/calc/{id}`, `/jobs`, `/analytics`
+  фильтруются по ней. Но любой посетитель всё равно может получить сессию и
+  запускать расчёты. Для ограничения доступа закройте `/api` и SPA на прокси
+  (VPN/Tailscale, Basic Auth или OAuth), а также включите
+  `SESSION_COOKIE_SECURE=1` за HTTPS и лимиты запросов.
+- `web/nginx.conf` уже закрывает `/api/docs`, `/api/redoc` и
+  `/api/openapi.json` (404), ограничивает методы API `GET/POST` и добавляет
+  базовые заголовки безопасности. HSTS имеет смысл только при терминации TLS
+  на этом nginx или внешнем прокси.
+- `.env` не коммитится (`.gitignore`), в git лежит только `.env.example`.
+  `CCI_LICENSE_ACCEPTED=1` включайте только при осознанном согласии с
+  лицензией ESA CCI; `DOWNLOAD_ENABLED` по умолчанию `0`.
+- Отчёты содержат входную геометрию, координаты событий и провенанс — решите,
+  можно ли показывать их внешним пользователям, и не открывайте историю без
+  авторизации.
+- Следите за диском: `var/app.db`, `var/requests`, `var/backups` и логи.
+  Устаревшие `var/requests` чистятся при старте API и при удалённых частях
+  (`REMOTE_CACHE_TTL_DAYS`), но при публичном доступе добавьте мониторинг:
+  `docker compose exec api sh -lc 'df -h /app/var; du -sh /app/var/app.db /app/var/requests /app/var/backups'`.
+
+## 9. Ограничения эксплуатации
+
 - Один экземпляр приложения и SQLite: конкурентная запись и горизонтальное
   масштабирование не поддерживаются.
-- Подложка карты грузится с внешнего CDN (OpenFreeMap, стиль `liberty`):
-  браузеру пользователя нужен доступ в интернет к `tiles.openfreemap.org`,
-  иначе карта останется без тайлов (полигоны и расчёт работают).
-- Внешняя загрузка данных не реализована: данные готовятся и проверяются
-  вручную.
+- Подложка карты грузится из Esri World Imagery (`server.arcgisonline.com`):
+  браузеру пользователя нужен доступ в интернет к этому CDN, иначе карта
+  останется без тайлов (полигоны и расчёт работают).
+- Внешняя загрузка данных выключена по умолчанию; включайте её осознанно
+  (`DOWNLOAD_ENABLED=1`, `CCI_LICENSE_ACCEPTED=1`) после проверки лимитов и
+  квот.

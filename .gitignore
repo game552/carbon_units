@@ -79,7 +79,6 @@ env/
 .ipynb_checkpoints/
 .coverage
 htmlcov/
-.env.example
 
 # ===== Docker / Terraform =====
 .terraform/

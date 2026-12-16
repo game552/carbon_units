@@ -8,10 +8,14 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.fields import FieldInfo
 
-from app.api.schemas.report import GeoJsonGeometry
+from app.api.schemas.report import (
+    MAX_GEOMETRY_POINTS,
+    GeoJsonGeometry,
+    count_geometry_points,
+)
 
 
 def _bbox_field() -> FieldInfo:
@@ -31,6 +35,17 @@ class CoverageRequest(BaseModel):
     geometry: GeoJsonGeometry = Field(
         description="GeoJSON-геометрия Polygon/MultiPolygon в EPSG:4326"
     )
+
+    @model_validator(mode="after")
+    def _check_geometry(self) -> "CoverageRequest":
+        if not self.geometry.coordinates:
+            raise ValueError("geometry.coordinates не может быть пустым")
+        points = count_geometry_points(self.geometry.coordinates)
+        if points > MAX_GEOMETRY_POINTS:
+            raise ValueError(
+                f"геометрия содержит {points} вершин: лимит {MAX_GEOMETRY_POINTS}"
+            )
+        return self
 
 
 class CoverageProduct(BaseModel):

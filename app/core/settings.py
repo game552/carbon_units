@@ -80,6 +80,9 @@ JOB_POLL_SECONDS_ENV = "JOB_POLL_SECONDS"
 JOB_SHUTDOWN_TIMEOUT_ENV = "JOB_SHUTDOWN_TIMEOUT"
 # Глубина хранения истории расчётов/заданий (retention).
 HISTORY_RETENTION_DAYS_ENV = "HISTORY_RETENTION_DAYS"
+# Анонимная браузерная сессия: срок cookie и флаг Secure.
+SESSION_TTL_SECONDS_ENV = "SESSION_TTL_SECONDS"
+SESSION_COOKIE_SECURE_ENV = "SESSION_COOKIE_SECURE"
 
 # Порядок провайдеров по умолчанию: основной агрегатор, затем custom-зеркала.
 DEFAULT_CCI_PROVIDER_ORDER = ("ceda", "custom")
@@ -93,7 +96,7 @@ DEFAULT_REMOTE_MAX_AREA_HA = 20000.0
 DEFAULT_REMOTE_MAX_PARTS = 4
 DEFAULT_REMOTE_MAX_TILES = 64
 # Асинхронные задания рассчитаны на крупные полигоны: лимиты выше.
-DEFAULT_REMOTE_MAX_AREA_HA_ASYNC = 2_000_000.0
+DEFAULT_REMOTE_MAX_AREA_HA_ASYNC = 200_000.0
 DEFAULT_REMOTE_MAX_PARTS_ASYNC = 16
 DEFAULT_REMOTE_MAX_TILES_ASYNC = 256
 DEFAULT_REMOTE_CACHE_TTL_DAYS = 14.0
@@ -103,6 +106,8 @@ DEFAULT_JOB_POLL_SECONDS = 5.0
 DEFAULT_JOB_SHUTDOWN_TIMEOUT = 30.0
 # Глубина хранения истории по умолчанию: 0 — retention выключен.
 DEFAULT_HISTORY_RETENTION_DAYS = 0
+# Время жизни анонимной сессии, секунды (24 часа).
+DEFAULT_SESSION_TTL_SECONDS = 86400
 
 # Строки, означающие «ложь» в boolean-флагах (без учёта регистра).
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -291,6 +296,16 @@ def history_retention_days() -> int:
     return value if value > 0 else DEFAULT_HISTORY_RETENTION_DAYS
 
 
+def session_ttl_seconds() -> int:
+    """Время жизни анонимной сессии в секундах."""
+    return _env_positive_int(SESSION_TTL_SECONDS_ENV, DEFAULT_SESSION_TTL_SECONDS)
+
+
+def session_cookie_secure() -> bool:
+    """Ставить ли cookie сессии с флагом Secure (для HTTPS)."""
+    return _env_flag(SESSION_COOKIE_SECURE_ENV, False)
+
+
 __all__ = [
     "CCI_LICENSE_ACCEPTED_ENV",
     "CCI_PROVIDER_ORDER_ENV",
@@ -306,7 +321,10 @@ __all__ = [
     "DEFAULT_REMOTE_MAX_AREA_HA",
     "DEFAULT_REMOTE_MAX_PARTS",
     "DEFAULT_REQUESTS_DIR",
+    "DEFAULT_SESSION_TTL_SECONDS",
     "DOWNLOAD_ENABLED_ENV",
+    "SESSION_COOKIE_SECURE_ENV",
+    "SESSION_TTL_SECONDS_ENV",
     "DOWNLOAD_TIMEOUT_ENV",
     "GFC_PROVIDER_ORDER_ENV",
     "GFC_URL_MIRRORS_ENV",
@@ -348,4 +366,6 @@ __all__ = [
     "remote_max_tiles",
     "remote_max_tiles_async",
     "requests_dir",
+    "session_cookie_secure",
+    "session_ttl_seconds",
 ]

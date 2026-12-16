@@ -26,6 +26,7 @@ from app.core import settings
 from app.core.redact import short_reason
 from app.db import repository
 from app.db.session import get_default_session_factory
+from app.service import remote_part
 from app.service.calc_service import calculate_and_save
 
 # Переменная окружения для отключения авто-сидинга справочников.
@@ -63,6 +64,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Жизненный цикл приложения: авто-сидинг, retention и воркер (E4)."""
     _auto_seed_reference()
     _prune_history_on_start()
+    _cleanup_requests_on_start()
     worker = _start_job_worker()
     try:
         yield
@@ -100,6 +102,18 @@ def _prune_history_on_start() -> None:
         logger.exception("не удалось применить retention истории")
 
 
+def _cleanup_requests_on_start() -> None:
+    """Best-effort очистка устаревших каталогов ``REQUESTS_DIR`` на старте."""
+    try:
+        removed = remote_part._cleanup_stale_requests()
+        if removed:
+            logger.info(
+                "очищено устаревших каталогов запросов: %s", len(removed)
+            )
+    except Exception:
+        logger.exception("не удалось очистить устаревшие каталоги запросов")
+
+
 # ------------------------- in-process воркер заданий -------------------------
 
 
@@ -129,13 +143,14 @@ def run_once(session_factory=None, state: _WorkerState | None = None) -> bool:
             state.current_job_id = job["job_id"]
         try:
             payload = CalculateRequest.model_validate_json(job["request_json"])
-            report = calculate_and_save(
-                payload,
-                session,
-                max_area_ha=settings.remote_max_area_ha_async(),
-                max_parts=settings.remote_max_parts_async(),
-                max_tiles=settings.remote_max_tiles_async(),
-            )
+            options = {
+                "max_area_ha": settings.remote_max_area_ha_async(),
+                "max_parts": settings.remote_max_parts_async(),
+                "max_tiles": settings.remote_max_tiles_async(),
+            }
+            if job.get("session_hash"):
+                options["session_hash"] = job["session_hash"]
+            report = calculate_and_save(payload, session, **options)
             status = getattr(report, "status", None)
             failed = getattr(status, "value", status) == "failed"
             repository.finish_job(

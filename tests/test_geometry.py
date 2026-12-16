@@ -183,6 +183,40 @@ def test_leftover_with_aoi_excludes_covered_area() -> None:
     assert polygon_area_ha(parts[0]) == pytest.approx(expected, rel=REL_TOL)
 
 
+def test_pixel_area_cache_respects_byte_budget(monkeypatch) -> None:
+    """Большой массив не попадает в кэш при превышении бюджета байт."""
+    from app.core import geometry
+    from app.core.geometry import pixel_areas_ha_cached
+
+    geometry.pixel_areas_ha_cached.cache_clear()
+    transform = rasterio.transform.from_origin(10.0, 60.0, 0.01, 0.01)
+    polygon = Polygon([(10.0, 59.99), (10.03, 59.99), (10.03, 59.97), (10.0, 59.97)])
+    monkeypatch.setattr(geometry, "_PIXEL_AREA_CACHE_MAX_BYTES", 32)
+
+    first = pixel_areas_ha_cached(transform, (4, 4), polygon)
+    second = pixel_areas_ha_cached(transform, (4, 4), polygon)
+
+    assert geometry._PIXEL_AREA_CACHE_BYTES == 0
+    assert first is not second
+    assert (first == second).all()
+
+
+def test_pixel_areas_chunked_matches_full(monkeypatch) -> None:
+    """Разбиение окна на чанки не меняет результат по пикселям."""
+    from app.core import geometry
+
+    transform = rasterio.transform.from_origin(10.0, 60.0, 0.01, 0.01)
+    polygon = Polygon(
+        [(10.0, 59.99), (10.03, 59.99), (10.03, 59.97), (10.0, 59.97)]
+    )
+    full = geometry.pixel_areas_ha(transform, (5, 5), polygon)
+    monkeypatch.setattr(geometry, "_PIXEL_AREA_CHUNK_PIXELS", 5)
+
+    chunked = geometry.pixel_areas_ha(transform, (5, 5), polygon)
+
+    assert (full == chunked).all()
+
+
 def test_area_is_contour_based_not_forest_pixels() -> None:
     """Площадь считается по контуру, без обращения к валидным пикселям леса.
 

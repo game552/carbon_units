@@ -22,9 +22,10 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Непривилегированный пользователь и записываемый каталог БД.
-RUN groupadd --system app \
-    && useradd --system --gid app --home-dir /app --shell /usr/sbin/nologin app \
+# Непривилегированный пользователь с фиксированным UID/GID (bind-mount ./var
+# на хосте должен быть доступен этому uid: chown -R 1000:1000 var).
+RUN groupadd --gid 1000 app \
+    && useradd --uid 1000 --gid app --home-dir /app --shell /usr/sbin/nologin app \
     && mkdir -p /app/var \
     && touch /app/var/.keep \
     && chown -R app:app /app/var

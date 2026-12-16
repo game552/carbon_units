@@ -25,14 +25,14 @@ from __future__ import annotations
 import json
 import os
 import re
-from functools import lru_cache
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
 import shapely
 from pyproj import CRS, Transformer
-from shapely import wkb
 from rasterio.transform import Affine
 from rasterio.windows import from_bounds
 from shapely.geometry import shape as geojson_shape
@@ -61,6 +61,15 @@ _GEOJSON_GEOMETRY_TYPES = {
 
 # Допустимые идентификаторы AOI: используются как имя каталога в путях.
 _AOI_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+# Размер чанка при расчёте площадей пикселей: ограничивает пик памяти shapely.
+_PIXEL_AREA_CHUNK_PIXELS = 200_000
+# Бюджет кэша массивов площадей: число записей и суммарные байты.
+_PIXEL_AREA_CACHE_MAX_ENTRIES = 32
+_PIXEL_AREA_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_PIXEL_AREA_CACHE: OrderedDict[tuple, np.ndarray] = OrderedDict()
+_PIXEL_AREA_CACHE_BYTES = 0
+_PIXEL_AREA_CACHE_LOCK = threading.Lock()
 
 
 def validate_aoi_id(aoi_id: str) -> str:
@@ -223,28 +232,27 @@ def pixel_areas_ha(
         return out
     row_off, col_off, rows, cols = window
 
-    pixel_polygons_eq = _pixel_polygons_eq(
-        transform, row_off, col_off, rows, cols, raster_crs, equal_area
-    )
-    intersections = shapely.intersection(pixel_polygons_eq, polygon_eq)
-    areas = shapely.area(intersections).reshape(rows, cols) / _M2_PER_HA
-
-    out[row_off : row_off + rows, col_off : col_off + cols] = areas
+    rows_per_chunk = max(1, _PIXEL_AREA_CHUNK_PIXELS // max(1, cols))
+    row = row_off
+    row_end = row_off + rows
+    while row < row_end:
+        chunk_rows = min(rows_per_chunk, row_end - row)
+        pixel_polygons_eq = _pixel_polygons_eq(
+            transform, row, col_off, chunk_rows, cols, raster_crs, equal_area
+        )
+        intersections = shapely.intersection(pixel_polygons_eq, polygon_eq)
+        areas = shapely.area(intersections).reshape(chunk_rows, cols) / _M2_PER_HA
+        out[row : row + chunk_rows, col_off : col_off + cols] = areas
+        row += chunk_rows
     return out
 
 
-@lru_cache(maxsize=128)
-def _pixel_areas_ha_cached(
-    transform: tuple[float, ...],
-    shape: tuple[int, int],
-    polygon_wkb_hex: str,
-    raster_crs: str,
-) -> np.ndarray:
-    """Кэшированная версия :func:`pixel_areas_ha` (массив only-read)."""
-    polygon = wkb.loads(bytes.fromhex(polygon_wkb_hex))
-    return pixel_areas_ha(
-        Affine(*transform), shape, polygon, raster_crs=raster_crs
-    )
+def _pixel_area_cache_clear() -> None:
+    """Сбрасывает кэш площадей пикселей (тесты/диагностика)."""
+    global _PIXEL_AREA_CACHE_BYTES
+    with _PIXEL_AREA_CACHE_LOCK:
+        _PIXEL_AREA_CACHE.clear()
+        _PIXEL_AREA_CACHE_BYTES = 0
 
 
 def pixel_areas_ha_cached(
@@ -254,18 +262,47 @@ def pixel_areas_ha_cached(
     *,
     raster_crs: CRS | str = "EPSG:4326",
 ) -> np.ndarray:
-    """Площади пикселей с кэшем по сетке и полигону.
+    """Площади пикселей с ограниченным по байтам кэшем по сетке и полигону.
 
     Возвращённый массив **нельзя менять на месте**: он общий для всех
     вызовов с той же сеткой/полигоном. Читатели делают новые массивы
     (``np.where``/``np.zeros``) и не мутируют результат.
     """
-    return _pixel_areas_ha_cached(
-        tuple(float(value) for value in transform)[:6],
-        (int(shape[0]), int(shape[1])),
-        polygon.wkb_hex,
-        str(CRS.from_user_input(raster_crs)),
-    )
+    global _PIXEL_AREA_CACHE_BYTES
+    transform_tuple = tuple(float(value) for value in transform)[:6]
+    shape_tuple = (int(shape[0]), int(shape[1]))
+    crs_key = str(CRS.from_user_input(raster_crs))
+    key = (transform_tuple, shape_tuple, polygon.wkb_hex, crs_key)
+    nbytes = shape_tuple[0] * shape_tuple[1] * 8
+
+    if nbytes <= _PIXEL_AREA_CACHE_MAX_BYTES:
+        with _PIXEL_AREA_CACHE_LOCK:
+            cached = _PIXEL_AREA_CACHE.get(key)
+            if cached is not None:
+                _PIXEL_AREA_CACHE.move_to_end(key)
+                return cached
+
+    result = pixel_areas_ha(transform, shape, polygon, raster_crs=raster_crs)
+    if nbytes > _PIXEL_AREA_CACHE_MAX_BYTES:
+        return result
+
+    with _PIXEL_AREA_CACHE_LOCK:
+        cached = _PIXEL_AREA_CACHE.get(key)
+        if cached is not None:
+            _PIXEL_AREA_CACHE.move_to_end(key)
+            return cached
+        while _PIXEL_AREA_CACHE and (
+            len(_PIXEL_AREA_CACHE) >= _PIXEL_AREA_CACHE_MAX_ENTRIES
+            or _PIXEL_AREA_CACHE_BYTES + nbytes > _PIXEL_AREA_CACHE_MAX_BYTES
+        ):
+            _, old = _PIXEL_AREA_CACHE.popitem(last=False)
+            _PIXEL_AREA_CACHE_BYTES -= old.nbytes
+        _PIXEL_AREA_CACHE[key] = result
+        _PIXEL_AREA_CACHE_BYTES += nbytes
+    return result
+
+
+pixel_areas_ha_cached.cache_clear = _pixel_area_cache_clear  # type: ignore[attr-defined]
 
 
 def _candidate_window(
