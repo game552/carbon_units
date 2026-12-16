@@ -187,3 +187,39 @@ def test_legacy_rows_without_session_are_hidden(
 
     assert client.get(f"/calc/{calc_id}").status_code == 404
     assert client.get("/calcs").json()["total"] == 0
+
+def test_valid_session_cookie_is_refreshed(client: TestClient) -> None:
+    """Валидная cookie продлевает срок действия и сохраняет тот же токен."""
+    token = deps._new_session_token()
+    old_expiry = int(time.time()) + 10
+    response = client.get(
+        "/calcs",
+        headers={
+            "Cookie": f"{deps.SESSION_COOKIE_NAME}="
+            f"{deps._encode_cookie(token, old_expiry)}"
+        },
+    )
+    assert response.status_code == 200
+    header = response.headers.get("set-cookie", "")
+    assert f"{deps.SESSION_COOKIE_NAME}={token}." in header
+    value = header.split(";", 1)[0].split("=", 1)[1]
+    new_expiry = int(value.split(".")[1])
+    assert new_expiry > old_expiry
+
+
+def test_session_secret_survives_restart_from_file(
+    tmp_path, monkeypatch
+) -> None:
+    """Без SESSION_SECRET секрет хранится в var/session_secret и переживает рестарт."""
+    monkeypatch.setenv("SESSION_SECRET", "")
+    monkeypatch.setattr(deps, "RUNTIME_DIR", tmp_path)
+    monkeypatch.setattr(deps, "_FILE_SECRET", None)
+
+    token = deps._new_session_token()
+    expiry = int(time.time()) + 3600
+    first_cookie = deps._encode_cookie(token, expiry)
+    assert (tmp_path / deps.SESSION_SECRET_FILENAME).is_file()
+
+    # Имитация рестарта процесса: кэш секрета сброшен, файл на месте.
+    monkeypatch.setattr(deps, "_FILE_SECRET", None)
+    assert deps._encode_cookie(token, expiry) == first_cookie

@@ -37,7 +37,8 @@
 * ``HISTORY_RETENTION_DAYS`` — глубина хранения истории расчётов и заданий,
   дни (по умолчанию ``30``; ``0`` — retention выключен).
 * ``SESSION_TTL_SECONDS``/``SESSION_COOKIE_SECURE``/``SESSION_SECRET`` —
-  анонимная сессия: срок, флаг ``Secure`` и секрет подписи cookie.
+  анонимная сессия: срок, флаг ``Secure`` и секрет подписи cookie; пустой
+  ``SESSION_SECRET`` означает файл ``var/session_secret`` (создаётся сам).
 * ``MAX_QUEUED_JOBS``/``MAX_QUEUED_JOBS_PER_SESSION`` — лимиты активных
   async-заданий (глобально и на сессию).
 * ``CCI_URL_MIRRORS``/``GFC_URL_MIRRORS`` — URL-шаблоны зеркал (через
@@ -324,7 +325,7 @@ def session_cookie_secure() -> bool:
 
 
 def session_secret() -> str:
-    """Секрет подписи cookie сессии (``SESSION_SECRET``; пусто — процессный)."""
+    """Секрет подписи cookie сессии (``SESSION_SECRET``; пусто — файл var)."""
     raw = os.environ.get(SESSION_SECRET_ENV)
     return raw.strip() if raw else ""
 

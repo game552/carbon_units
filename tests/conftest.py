@@ -17,6 +17,8 @@ from sqlalchemy.pool import StaticPool
 # Тесты не должны дёргать авто-сидинг справочников при старте приложения:
 # это писало бы в БД и зависело от наличия app/data.
 os.environ["AUTO_SEED_REFERENCE"] = "0"
+# Стабильный секрет сессии в тестах: не создаёт var/session_secret.
+os.environ.setdefault("SESSION_SECRET", "pytest-session-secret")
 # In-process воркер заданий в тестах выключен: фоновый поток не должен
 # конкурировать за БД и мешать детерминированным проверкам.
 os.environ["JOB_WORKER_ENABLED"] = "0"

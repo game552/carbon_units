@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
+import os
 import re
 import secrets
+import threading
 import time
 from collections.abc import Iterator
 from urllib.parse import urlparse
@@ -20,12 +23,18 @@ from fastapi import HTTPException, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.core import settings
-from app.db.session import get_default_session_factory
+from app.db.session import RUNTIME_DIR, get_default_session_factory
+
+logger = logging.getLogger(__name__)
 
 # Имя cookie анонимной сессии и допустимый формат токена.
 SESSION_COOKIE_NAME = "bu_session"
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 _PROCESS_SECRET = secrets.token_bytes(32)
+# Файл секрета по умолчанию (переживает рестарт одного экземпляра).
+SESSION_SECRET_FILENAME = "session_secret"
+_FILE_SECRET: bytes | None = None
+_FILE_SECRET_LOCK = threading.Lock()
 
 
 def session_token_hash(token: str) -> str:
@@ -38,10 +47,50 @@ def _new_session_token() -> str:
     return secrets.token_urlsafe(32)
 
 
+def _file_secret() -> bytes:
+    """Секрет из файла ``var/session_secret``; создаётся один раз и переживает рестарт."""
+    global _FILE_SECRET
+    if _FILE_SECRET is not None:
+        return _FILE_SECRET
+    with _FILE_SECRET_LOCK:
+        if _FILE_SECRET is not None:
+            return _FILE_SECRET
+        path = RUNTIME_DIR / SESSION_SECRET_FILENAME
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+            if raw:
+                _FILE_SECRET = raw.encode("utf-8")
+                return _FILE_SECRET
+        except OSError:
+            pass
+        generated = secrets.token_hex(32)
+        temp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path.write_text(generated, encoding="utf-8")
+            try:
+                os.chmod(temp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(temp_path, path)
+            _FILE_SECRET = generated.encode("utf-8")
+        except OSError as exc:
+            logger.warning(
+                "не удалось сохранить секрет сессии в %s: %s; "
+                "используется секрет процесса (действует до рестарта)",
+                path,
+                exc,
+            )
+            _FILE_SECRET = _PROCESS_SECRET
+        finally:
+            temp_path.unlink(missing_ok=True)
+        return _FILE_SECRET
+
+
 def _secret() -> bytes:
-    """Секрет подписи cookie: env или случайный секрет процесса."""
+    """Секрет подписи cookie: env, файл ``var/session_secret`` или процесс."""
     raw = settings.session_secret()
-    return raw.encode("utf-8") if raw else _PROCESS_SECRET
+    return raw.encode("utf-8") if raw else _file_secret()
 
 
 def _sign(token: str, expiry: int) -> str:
@@ -100,16 +149,17 @@ def get_session_hash(request: Request, response: Response) -> str:
     token = _decode_cookie(request.cookies.get(SESSION_COOKIE_NAME))
     if token is None:
         token = _new_session_token()
-        expiry = int(time.time()) + settings.session_ttl_seconds()
-        response.set_cookie(
-            SESSION_COOKIE_NAME,
-            _encode_cookie(token, expiry),
-            max_age=settings.session_ttl_seconds(),
-            httponly=True,
-            secure=settings.session_cookie_secure(),
-            samesite="lax",
-            path="/",
-        )
+    ttl = settings.session_ttl_seconds()
+    expiry = int(time.time()) + ttl
+    response.set_cookie(
+        SESSION_COOKIE_NAME,
+        _encode_cookie(token, expiry),
+        max_age=ttl,
+        httponly=True,
+        secure=settings.session_cookie_secure(),
+        samesite="lax",
+        path="/",
+    )
     return session_token_hash(token)
 
 

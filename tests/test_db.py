@@ -351,6 +351,47 @@ def test_save_calc_partial_overrides_failed(session, sample_report):
     assert stored["status_reason"] == "неполные данные"
 
 
+def test_save_calc_partial_then_ok_updates_row(session, sample_report):
+    """``partial`` перекрывается более поздним ``ok`` с тем же calc_id."""
+    partial = copy.deepcopy(sample_report)
+    partial["status"] = "partial"
+    partial["status_reason"] = "неполные данные"
+    first = repository.save_calc(partial, session=session)
+    session.commit()
+
+    ok = copy.deepcopy(sample_report)
+    ok["status"] = "ok"
+    ok["status_reason"] = None
+    ok["calc_id"] = "00000000-0000-4000-8000-000000000003"
+    assert repository.save_calc(ok, session=session) == first
+    session.commit()
+
+    stored = repository.get_calc(first, session=session)
+    assert stored["status"] == "ok"
+    assert stored["status_reason"] is None
+    assert stored["report"]["status"] == "ok"
+    assert session.query(models.CalcResult).count() == 1
+
+
+def test_save_calc_keeps_partial_on_failed_repeat(session, sample_report):
+    """``failed`` не понижает уже сохранённый ``partial``."""
+    partial = copy.deepcopy(sample_report)
+    partial["status"] = "partial"
+    partial["status_reason"] = "неполные данные"
+    calc_id = repository.save_calc(partial, session=session)
+    session.commit()
+
+    failed = copy.deepcopy(sample_report)
+    failed["status"] = "failed"
+    failed["status_reason"] = "сбой повторного расчёта"
+    assert repository.save_calc(failed, session=session) == calc_id
+    session.commit()
+
+    stored = repository.get_calc(calc_id, session=session)
+    assert stored["status"] == "partial"
+    assert stored["status_reason"] == "неполные данные"
+
+
 def test_save_calc_keeps_ok_on_failed_repeat(session, sample_report):
     """Успешный расчёт не перезаписывается повтором со статусом ``failed``."""
     ok = copy.deepcopy(sample_report)
