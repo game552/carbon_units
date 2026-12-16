@@ -129,8 +129,8 @@ SQL-аналитика по сохранённым расчётам — `GET /an
 `/analytics/aoi`, `/analytics/yearly`, `/analytics/changes` (агрегаты
 считаются в БД, описание полей — `docs/api_contract.md`).
 
-История и задания чистятся по `HISTORY_RETENTION_DAYS` (по умолчанию `0` —
-выключено; глубина хранения в днях). Ручной запуск:
+История и задания чистятся по `HISTORY_RETENTION_DAYS` (по умолчанию `30`
+дней; `0` — выключено). Ручной запуск:
 
 ```bash
 .venv/Scripts/python.exe scripts/prune_history.py --days 90 --dry-run

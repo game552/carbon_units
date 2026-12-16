@@ -20,8 +20,14 @@ os.environ["AUTO_SEED_REFERENCE"] = "0"
 # In-process воркер заданий в тестах выключен: фоновый поток не должен
 # конкурировать за БД и мешать детерминированным проверкам.
 os.environ["JOB_WORKER_ENABLED"] = "0"
+# Тесты не должны запускать retention и трогать локальную var/app.db.
+os.environ["HISTORY_RETENTION_DAYS"] = "0"
 
-from app.api.deps import get_session  # noqa: E402  (env задан до импорта app)
+from app.api.deps import (  # noqa: E402  (env задан до импорта app)
+    SESSION_COOKIE_NAME,
+    get_session,
+    session_token_hash,
+)
 from app.api.main import app  # noqa: E402
 from app.db import repository  # noqa: E402
 from app.db.base import Base  # noqa: E402
@@ -144,6 +150,14 @@ def client(session_factory: sessionmaker) -> Iterator[TestClient]:
             yield test_client
     finally:
         app.dependency_overrides.pop(get_session, None)
+
+
+def client_session_hash(client: TestClient) -> str:
+    """Хэш анонимной сессии текущего тестового клиента."""
+    client.get("/calcs")
+    token = client.cookies.get(SESSION_COOKIE_NAME)
+    assert token
+    return session_token_hash(token.split(".")[0])
 
 
 @pytest.fixture()

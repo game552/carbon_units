@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.db import models
@@ -24,10 +24,10 @@ _STATUSES = ("ok", "partial", "failed")
 
 
 def _session_condition(column: Any, session_hash: str | None) -> Any:
-    """Видимость записей сессии: свои или без владельца (старые)."""
+    """Видимость записей сессии (старые строки без сессии скрыты)."""
     if session_hash is None:
         return None
-    return or_(column == session_hash, column.is_(None))
+    return column == session_hash
 
 
 def _zero_status_counts() -> dict[str, int]:

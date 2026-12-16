@@ -525,23 +525,32 @@ def test_materialize_modis_limits_items(tmp_path, monkeypatch, caplog):
     assert any("лимит" in record.getMessage() for record in caplog.records)
 
 
-def _write_existing_modis(base, item_id="MCD64A1.A2021213.h20v03.061.2021309115600"):
-    """Готовый Burn_Date-файл MODIS для проверок cache-first."""
-    burn = base / "RU_TVER_01" / clip.MODIS_DIRNAME / f"{item_id}_Burn_Date.tif"
-    _write_tile(
-        burn,
-        np.zeros((1, 10, 10), dtype=np.int16),
-        crs="EPSG:4326",
-        transform=Affine(0.01, 0.0, 32.9, 0.0, -0.01, 56.7),
-        dtype="int16",
-        descriptions=(None,),
-        nodata=-1.0,
-        tags={
-            "source_url": "https://modis.example/Burn_Date.tif",
-            "bbox": json.dumps(list(POLYGON.bounds)),
-        },
-    )
-    return burn
+def _write_existing_modis(
+    base,
+    item_id="MCD64A1.A2021213.h20v03.061.2021309115600",
+    *,
+    roles=download.MODIS_ASSETS,
+):
+    """Готовые файлы MODIS для проверок cache-first."""
+    folder = base / "RU_TVER_01" / clip.MODIS_DIRNAME
+    paths: list = []
+    for role in roles:
+        path = folder / f"{item_id}_{role}.tif"
+        _write_tile(
+            path,
+            np.zeros((1, 10, 10), dtype=np.int16),
+            crs="EPSG:4326",
+            transform=Affine(0.01, 0.0, 32.9, 0.0, -0.01, 56.7),
+            dtype="int16",
+            descriptions=(None,),
+            nodata=-1.0,
+            tags={
+                "source_url": f"https://modis.example/{role}.tif",
+                "bbox": json.dumps(list(POLYGON.bounds)),
+            },
+        )
+        paths.append(path)
+    return paths
 
 
 def test_materialize_modis_reuses_existing_without_network(tmp_path, monkeypatch):
@@ -553,16 +562,16 @@ def test_materialize_modis_reuses_existing_without_network(tmp_path, monkeypatch
         lambda *args, **kwargs: pytest.fail("сеть не должна вызываться"),
     )
     base = tmp_path / "requests"
-    burn = _write_existing_modis(base)
+    files = _write_existing_modis(base)
 
     paths = clip.existing_modis_paths(base, "RU_TVER_01")
-    assert paths == [burn]
+    assert set(paths) == set(files)
 
     result = clip.materialize_modis(
         base, "RU_TVER_01", POLYGON, "2021-01-01", "2021-12-31"
     )
 
-    assert result == [burn]
+    assert set(result) == set(files)
 
 
 def test_materialize_modis_reuses_existing_with_download_enabled(tmp_path, monkeypatch):
@@ -574,13 +583,64 @@ def test_materialize_modis_reuses_existing_with_download_enabled(tmp_path, monke
         lambda *args, **kwargs: pytest.fail("сеть не должна вызываться"),
     )
     base = tmp_path / "requests"
-    burn = _write_existing_modis(base)
+    files = _write_existing_modis(base)
 
     result = clip.materialize_modis(
         base, "RU_TVER_01", POLYGON, "2021-01-01", "2021-12-31"
     )
 
-    assert result == [burn]
+    assert set(result) == set(files)
+
+
+def test_existing_modis_paths_require_all_assets(tmp_path):
+    """Неполный кэш MODIS не считается готовым и уходит в сеть."""
+    base = tmp_path / "requests"
+    _write_existing_modis(base, roles=("Burn_Date",))
+
+    assert clip.existing_modis_paths(
+        base, "RU_TVER_01", date_start="2021-01-01", date_end="2021-12-31"
+    ) == []
+
+
+def test_materialize_modis_partial_cache_downloads_missing(tmp_path, monkeypatch):
+    """Если в кэше нет QA/Uncertainty, расчёт идёт в сеть и дополняет айтем."""
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "1")
+    base = tmp_path / "requests"
+    item_id = "MCD64A1.A2021213.h20v03.061.2021309115600"
+    _write_existing_modis(base, roles=("Burn_Date",))
+    assets = {
+        asset: {"href": f"https://modis.example/{item_id}_{asset}.tif"}
+        for asset in download.MODIS_ASSETS
+    }
+    searched: list[str] = []
+    monkeypatch.setattr(
+        download,
+        "search_modis_items",
+        lambda *args, **kwargs: searched.append("search") or [{"id": item_id, "assets": assets}],
+    )
+    read_assets: list[str] = []
+
+    def fake_read(item_id_, asset, base_href, tile_key, bbox, reference):
+        read_assets.append(asset)
+        return (
+            np.zeros((1, 2, 2), dtype=np.int16),
+            Affine.identity(),
+            "EPSG:4326",
+            "int16",
+            reference or {},
+            base_href,
+        )
+
+    monkeypatch.setattr(clip, "_read_modis_asset", fake_read)
+    monkeypatch.setattr(clip, "_write_raster", lambda *args, **kwargs: None)
+
+    paths = clip.materialize_modis(
+        base, "RU_TVER_01", POLYGON, "2021-01-01", "2021-12-31"
+    )
+
+    assert searched
+    assert set(read_assets) == set(download.MODIS_ASSETS)
+    assert len(paths) == len(download.MODIS_ASSETS)
 
 
 def test_existing_modis_paths_filters_by_date_window(tmp_path):

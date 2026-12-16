@@ -102,6 +102,18 @@ def start_calculation_async(
             status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="воркер заданий выключен (JOB_WORKER_ENABLED=0)",
         )
+    if repository.count_pending_jobs(session=session) >= settings.max_queued_jobs():
+        raise HTTPException(
+            status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="очередь заданий переполнена, попробуйте позже",
+        )
+    if repository.count_pending_jobs(
+        session=session, session_hash=session_hash
+    ) >= settings.max_queued_jobs_per_session():
+        raise HTTPException(
+            status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="слишком много активных заданий для этой сессии",
+        )
     job = repository.create_job(
         payload.model_dump(mode="json"),
         session=session,

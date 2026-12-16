@@ -14,6 +14,7 @@ from sqlalchemy.orm import sessionmaker
 from app.api.routes import history as history_route
 from app.db import models, repository
 from app.service.aoi_service import list_aois
+from conftest import client_session_hash
 
 
 def test_calcs_empty(client: TestClient) -> None:
@@ -85,9 +86,12 @@ def test_calcs_filter_and_pagination(
         _seeded_report("partial", 2025),
         _seeded_report("failed", 2026),
     ]
+    session_hash = client_session_hash(client)
     with session_factory() as session:
         for report in seeded:
-            repository.save_calc(report, session=session)
+            repository.save_calc(
+                report, session=session, session_hash=session_hash
+            )
         session.commit()
 
     for status in ("ok", "partial", "failed"):
@@ -113,8 +117,13 @@ def test_calcs_tolerates_non_object_report_json(
     client: TestClient, session_factory: sessionmaker
 ) -> None:
     """Валидный JSON-не-объект в снапшоте не роняет ``GET /calcs``."""
+    session_hash = client_session_hash(client)
     with session_factory() as session:
-        calc_id = repository.save_calc(_seeded_report("ok", 2024), session=session)
+        calc_id = repository.save_calc(
+            _seeded_report("ok", 2024),
+            session=session,
+            session_hash=session_hash,
+        )
         # Дочерних строк нет, поэтому карточка возьмёт снапшот.
         session.execute(
             models.CalcInputAoi.__table__.delete().where(

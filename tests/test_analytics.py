@@ -23,6 +23,7 @@ from app.api.schemas.analytics import (
 )
 from app.db import repository
 from app.db.session import reset_default_engine
+from conftest import client_session_hash
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SAMPLE_REPORT = Path(__file__).resolve().parent / "fixtures" / "sample_report.json"
@@ -119,8 +120,8 @@ def _stock(
     }
 
 
-def _seed_reports(session_factory: sessionmaker) -> None:
-    """Сохраняет 4 отчёта: ok, multi-AOI ok, partial и failed."""
+def _seed_reports(session_factory: sessionmaker, session_hash: str) -> None:
+    """Сохраняет 4 отчёта сессии: ok, multi-AOI ok, partial и failed."""
     reports = [
         _make_report(
             calc_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -286,7 +287,9 @@ def _seed_reports(session_factory: sessionmaker) -> None:
     ]
     with session_factory() as session:
         for report in reports:
-            repository.save_calc(report, session=session)
+            repository.save_calc(
+                report, session=session, session_hash=session_hash
+            )
         session.commit()
 
 
@@ -337,7 +340,7 @@ def test_summary_after_seeded_reports(
     client: TestClient, session_factory: sessionmaker
 ) -> None:
     """Сводка считает точные суммы, средние и даты по 4 отчётам."""
-    _seed_reports(session_factory)
+    _seed_reports(session_factory, client_session_hash(client))
 
     body = client.get("/analytics/summary").json()
     assert body["calcs_total"] == 4
@@ -363,7 +366,7 @@ def test_aoi_stats_and_attribution(
     client: TestClient, session_factory: sessionmaker
 ) -> None:
     """Агрегаты по AOI, пагинация и атрибуция Q multi-AOI расчёта."""
-    _seed_reports(session_factory)
+    _seed_reports(session_factory, client_session_hash(client))
 
     body = client.get("/analytics/aoi").json()
     assert body["total"] == 4
@@ -449,7 +452,7 @@ def test_yearly_stats_after_seeded_reports(
     client: TestClient, session_factory: sessionmaker
 ) -> None:
     """Годовой ряд: суммы и средние по годам, сортировка по году."""
-    _seed_reports(session_factory)
+    _seed_reports(session_factory, client_session_hash(client))
 
     rows = client.get("/analytics/yearly").json()
     assert [row["year"] for row in rows] == [2019, 2020, 2021]
@@ -477,7 +480,7 @@ def test_changes_stats_after_seeded_reports(
     client: TestClient, session_factory: sessionmaker
 ) -> None:
     """Изменения: разбивка по причине и итоги по всем событиям."""
-    _seed_reports(session_factory)
+    _seed_reports(session_factory, client_session_hash(client))
 
     body = client.get("/analytics/changes").json()
     assert [item["cause_status"] for item in body["items"]] == [

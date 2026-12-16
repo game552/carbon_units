@@ -84,7 +84,12 @@ cp .env.example .env
 | `JOB_WORKER_ENABLED` | `1` | In-process воркер `POST /calculate/async` |
 | `JOB_POLL_SECONDS` | `5` | Пауза опроса очереди заданий |
 | `JOB_SHUTDOWN_TIMEOUT` | `30` | Ожидание остановки воркера при завершении, секунды |
-| `HISTORY_RETENTION_DAYS` | `0` | Глубина хранения истории, дни (`0` — retention выключен) |
+| `HISTORY_RETENTION_DAYS` | `30` | Глубина хранения истории, дни (`0` — retention выключен) |
+| `SESSION_TTL_SECONDS` | `86400` | Время жизни анонимной сессии, секунды |
+| `SESSION_COOKIE_SECURE` | `0` | `1` — cookie только по HTTPS (включите в проде) |
+| `SESSION_SECRET` | — | Секрет подписи cookie; задайте длинную случайную строку |
+| `MAX_QUEUED_JOBS` | `50` | Глобальный лимит активных async-заданий |
+| `MAX_QUEUED_JOBS_PER_SESSION` | `5` | Лимит активных async-заданий на сессию |
 | `REMOTE_MAX_AREA_HA_ASYNC` | `200000` | Лимит площади части для async |
 | `REMOTE_MAX_PARTS_ASYNC` | `16` | Лимит числа частей для async |
 | `REMOTE_MAX_TILES_ASYNC` | `256` | Лимит тайлов на продукт для async |
@@ -160,8 +165,9 @@ docker compose exec api python scripts/load_reference_data.py --force --prune
 `HISTORY_RETENTION_DAYS` задаёт глубину хранения истории в днях. При старте
 `api` (после авто-сидинга, до воркера) удаляются завершённые задания
 (`ok`/`failed`) и расчёты старше этого срока; задания `queued`/`running` не
-трогаются, дочерние `calc_*` удаляются каскадом. По умолчанию `0` — удаление
-выключено. Операция best-effort: сбой логируется и не мешает старту.
+трогаются, дочерние `calc_*` удаляются каскадом. По умолчанию `30` дней
+(`0` полностью выключает retention). Операция best-effort: сбой логируется
+и не мешает старту.
 
 Ручной запуск (сначала без `--apply` — только подсчёт):
 
@@ -375,6 +381,10 @@ docker compose up -d --force-recreate web
 - `.env` не коммитится (`.gitignore`), в git лежит только `.env.example`.
   `CCI_LICENSE_ACCEPTED=1` включайте только при осознанном согласии с
   лицензией ESA CCI; `DOWNLOAD_ENABLED` по умолчанию `0`.
+- Задайте `SESSION_SECRET` длинной случайной строкой: без него подпись cookie
+  действует только до перезапуска процесса. Старые записи без `session_hash`
+  после обновления скрыты от анонимных сессий. Лимиты очереди —
+  `MAX_QUEUED_JOBS` и `MAX_QUEUED_JOBS_PER_SESSION`.
 - Отчёты содержат входную геометрию, координаты событий и провенанс — решите,
   можно ли показывать их внешним пользователям, и не открывайте историю без
   авторизации.

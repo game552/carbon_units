@@ -1137,7 +1137,7 @@ def existing_modis_paths(
     Нужны для cache-first режима: файлы прошлого расчёта переиспользуются
     независимо от ``DOWNLOAD_ENABLED``. Если заданы ``date_start``/``date_end``
     (``YYYY-MM-DD``), остаются только файлы айтемов внутри этого окна.
-    Возвращает пустой список, если нет хотя бы ``Burn_Date``.
+    Возвращает только полные айтемы (``Burn_Date``/``Burn_Date_Uncertainty``/``QA``).
     """
     modis_dir = _aoi_dir(_resolve_base(data_dir), aoi_key) / MODIS_DIRNAME
     if not modis_dir.is_dir():
@@ -1162,9 +1162,27 @@ def existing_modis_paths(
                 continue
             filtered.append(path)
         paths = filtered
-    if not any(path.stem.endswith("_Burn_Date") for path in paths):
-        return []
-    return paths
+
+    by_item: dict[str, dict[str, Path]] = {}
+    for path in paths:
+        role = next(
+            (
+                asset
+                for asset in download.MODIS_ASSETS
+                if path.stem.endswith("_" + asset)
+            ),
+            None,
+        )
+        if role is None:
+            continue
+        item_id = path.stem[: -(len(role) + 1)]
+        by_item.setdefault(item_id, {})[role] = path
+    complete: list[Path] = []
+    for item_id in sorted(by_item):
+        roles = by_item[item_id]
+        if all(asset in roles for asset in download.MODIS_ASSETS):
+            complete.extend(roles[asset] for asset in download.MODIS_ASSETS)
+    return complete
 
 
 def _record_existing_modis(

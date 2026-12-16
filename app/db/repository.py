@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -130,10 +130,10 @@ def _normalize_sources(sources: Any) -> list[dict] | None:
 
 
 def _session_filter(column: Any, session_hash: str | None) -> Any:
-    """Условие видимости записей сессии: свои или без владельца (старые)."""
+    """Условие видимости записей сессии (старые строки без сессии скрыты)."""
     if session_hash is None:
         return None
-    return or_(column == session_hash, column.is_(None))
+    return column == session_hash
 
 
 def compute_input_hash(
@@ -314,7 +314,7 @@ def get_calc(
         row = sess.get(models.CalcResult, cid)
         if row is None:
             return None
-        if session_hash is not None and row.session_hash not in (None, session_hash):
+        if session_hash is not None and row.session_hash != session_hash:
             return None
         report = normalize.read_report_dict(sess, cid)
         return _calc_row_to_dict(row, report=report)
@@ -1692,7 +1692,7 @@ def get_job(
         row = sess.get(models.Job, str(job_id))
         if row is None:
             return None
-        if session_hash is not None and row.session_hash not in (None, session_hash):
+        if session_hash is not None and row.session_hash != session_hash:
             return None
         return _job_row_to_dict(row)
 
@@ -1723,6 +1723,23 @@ def list_jobs(
         rows = list(sess.scalars(stmt).all())
         total = sess.scalar(count_stmt) or 0
         return [_job_row_to_dict(row) for row in rows], int(total)
+
+
+def count_pending_jobs(
+    session: Session | None = None,
+    session_hash: str | None = None,
+) -> int:
+    """Число активных заданий (``queued``/``running``), опционально по сессии."""
+    stmt = (
+        select(func.count())
+        .select_from(models.Job)
+        .where(models.Job.status.in_(("queued", "running")))
+    )
+    owner_filter = _session_filter(models.Job.session_hash, session_hash)
+    if owner_filter is not None:
+        stmt = stmt.where(owner_filter)
+    with _session_scope(session, write=False) as (sess, _owned):
+        return int(sess.scalar(stmt) or 0)
 
 
 def claim_next_job(session: Session | None = None) -> dict | None:
@@ -1822,6 +1839,7 @@ __all__ = [
     "ReferenceDataError",
     "claim_next_job",
     "compute_input_hash",
+    "count_pending_jobs",
     "create_job",
     "ensure_reference_data",
     "find_by_input_hash",

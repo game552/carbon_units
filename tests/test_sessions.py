@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import copy
+import time
 from typing import Any
 
 from fastapi.testclient import TestClient
 
+from app.api import deps
 from app.api.main import app
 
 
@@ -103,3 +105,85 @@ def test_cross_origin_post_is_rejected(client: TestClient) -> None:
         headers={"Origin": "https://evil.example"},
     )
     assert response.status_code == 403
+
+
+def test_same_host_different_port_is_allowed(
+    client: TestClient,
+    valid_payload: dict[str, Any],
+    monkeypatch,
+) -> None:
+    """Vite/dev-прокси меняет порт Host, но hostname тот же — POST разрешён."""
+    monkeypatch.setenv("JOB_WORKER_ENABLED", "1")
+    response = client.post(
+        "/calculate/async",
+        json=valid_payload,
+        headers={"Origin": "http://testserver:5173"},
+    )
+    assert response.status_code == 202
+
+
+def test_expired_session_cookie_is_rejected(client: TestClient) -> None:
+    """Просроченная подписанная cookie не принимается сервером."""
+    token = deps._new_session_token()
+    expired = deps._encode_cookie(token, int(time.time()) - 10)
+    response = client.get(
+        "/calcs",
+        headers={"Cookie": f"{deps.SESSION_COOKIE_NAME}={expired}"},
+    )
+    assert response.status_code == 200
+    assert "bu_session=" in response.headers.get("set-cookie", "")
+
+
+def test_tampered_session_cookie_is_rejected(client: TestClient) -> None:
+    """Подделанная подпись cookie заменяется новой сессией."""
+    token = deps._new_session_token()
+    value = deps._encode_cookie(token, int(time.time()) + 3600)
+    tampered = value[:-1] + ("0" if value[-1] != "0" else "1")
+    response = client.get(
+        "/calcs",
+        headers={"Cookie": f"{deps.SESSION_COOKIE_NAME}={tampered}"},
+    )
+    assert response.status_code == 200
+    assert "bu_session=" in response.headers.get("set-cookie", "")
+
+
+def test_async_queue_limit_per_session(
+    client: TestClient,
+    valid_payload: dict[str, Any],
+    monkeypatch,
+) -> None:
+    """После лимита активных заданий сессия получает 429."""
+    monkeypatch.setenv("JOB_WORKER_ENABLED", "1")
+    monkeypatch.setenv("MAX_QUEUED_JOBS_PER_SESSION", "1")
+    first = client.post("/calculate/async", json=valid_payload)
+    second = client.post("/calculate/async", json=valid_payload)
+    assert first.status_code == 202
+    assert second.status_code == 429
+
+
+def test_legacy_rows_without_session_are_hidden(
+    client: TestClient,
+    session_factory,
+) -> None:
+    """Старые строки без session_hash не видны анонимной сессии."""
+    from app.db import repository
+
+    report = {
+        "schema_version": "1.2",
+        "input": {
+            "geometry": None,
+            "year_start": 2019,
+            "year_end": 2024,
+            "aoi_ids": ["RU_TVER_01"],
+            "area_ha": 10.0,
+        },
+        "params": {"cf_agb": 0.5},
+        "status": "ok",
+        "units": {"potential_units": 1},
+    }
+    with session_factory() as session:
+        calc_id = repository.save_calc(report, session=session)
+        session.commit()
+
+    assert client.get(f"/calc/{calc_id}").status_code == 404
+    assert client.get("/calcs").json()["total"] == 0

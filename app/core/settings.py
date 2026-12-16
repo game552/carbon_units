@@ -35,7 +35,11 @@
 * ``JOB_SHUTDOWN_TIMEOUT`` — сколько секунд ждать остановки воркера заданий
   при завершении приложения (по умолчанию ``30``).
 * ``HISTORY_RETENTION_DAYS`` — глубина хранения истории расчётов и заданий,
-  дни (по умолчанию ``0`` — retention выключен).
+  дни (по умолчанию ``30``; ``0`` — retention выключен).
+* ``SESSION_TTL_SECONDS``/``SESSION_COOKIE_SECURE``/``SESSION_SECRET`` —
+  анонимная сессия: срок, флаг ``Secure`` и секрет подписи cookie.
+* ``MAX_QUEUED_JOBS``/``MAX_QUEUED_JOBS_PER_SESSION`` — лимиты активных
+  async-заданий (глобально и на сессию).
 * ``CCI_URL_MIRRORS``/``GFC_URL_MIRRORS`` — URL-шаблоны зеркал (через
   запятую). ``MODIS_STAC_URLS``/``MODIS_SIGN_URLS`` — конечные точки
   STAC-поиска и подписи MODIS. При сбое источника пробуется следующая.
@@ -80,9 +84,13 @@ JOB_POLL_SECONDS_ENV = "JOB_POLL_SECONDS"
 JOB_SHUTDOWN_TIMEOUT_ENV = "JOB_SHUTDOWN_TIMEOUT"
 # Глубина хранения истории расчётов/заданий (retention).
 HISTORY_RETENTION_DAYS_ENV = "HISTORY_RETENTION_DAYS"
-# Анонимная браузерная сессия: срок cookie и флаг Secure.
+# Анонимная браузерная сессия: срок cookie, флаг Secure и секрет подписи.
 SESSION_TTL_SECONDS_ENV = "SESSION_TTL_SECONDS"
 SESSION_COOKIE_SECURE_ENV = "SESSION_COOKIE_SECURE"
+SESSION_SECRET_ENV = "SESSION_SECRET"
+# Лимиты очереди async-заданий.
+MAX_QUEUED_JOBS_ENV = "MAX_QUEUED_JOBS"
+MAX_QUEUED_JOBS_PER_SESSION_ENV = "MAX_QUEUED_JOBS_PER_SESSION"
 
 # Порядок провайдеров по умолчанию: основной агрегатор, затем custom-зеркала.
 DEFAULT_CCI_PROVIDER_ORDER = ("ceda", "custom")
@@ -104,10 +112,13 @@ DEFAULT_REMOTE_CACHE_TTL_DAYS = 14.0
 DEFAULT_JOB_POLL_SECONDS = 5.0
 # Ожидание остановки воркера заданий при завершении приложения, секунды.
 DEFAULT_JOB_SHUTDOWN_TIMEOUT = 30.0
-# Глубина хранения истории по умолчанию: 0 — retention выключен.
-DEFAULT_HISTORY_RETENTION_DAYS = 0
+# Глубина хранения истории по умолчанию: 30 дней (0 отключает retention).
+DEFAULT_HISTORY_RETENTION_DAYS = 30
 # Время жизни анонимной сессии, секунды (24 часа).
 DEFAULT_SESSION_TTL_SECONDS = 86400
+# Лимиты очереди async-заданий (глобально и на сессию).
+DEFAULT_MAX_QUEUED_JOBS = 50
+DEFAULT_MAX_QUEUED_JOBS_PER_SESSION = 5
 
 # Строки, означающие «ложь» в boolean-флагах (без учёта регистра).
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -306,6 +317,24 @@ def session_cookie_secure() -> bool:
     return _env_flag(SESSION_COOKIE_SECURE_ENV, False)
 
 
+def session_secret() -> str:
+    """Секрет подписи cookie сессии (``SESSION_SECRET``; пусто — процессный)."""
+    raw = os.environ.get(SESSION_SECRET_ENV)
+    return raw.strip() if raw else ""
+
+
+def max_queued_jobs() -> int:
+    """Глобальный лимит queued/running заданий (``MAX_QUEUED_JOBS``)."""
+    return _env_positive_int(MAX_QUEUED_JOBS_ENV, DEFAULT_MAX_QUEUED_JOBS)
+
+
+def max_queued_jobs_per_session() -> int:
+    """Лимит queued/running заданий на сессию."""
+    return _env_positive_int(
+        MAX_QUEUED_JOBS_PER_SESSION_ENV, DEFAULT_MAX_QUEUED_JOBS_PER_SESSION
+    )
+
+
 __all__ = [
     "CCI_LICENSE_ACCEPTED_ENV",
     "CCI_PROVIDER_ORDER_ENV",
@@ -320,10 +349,15 @@ __all__ = [
     "DEFAULT_REMOTE_CACHE_TTL_DAYS",
     "DEFAULT_REMOTE_MAX_AREA_HA",
     "DEFAULT_REMOTE_MAX_PARTS",
+    "DEFAULT_MAX_QUEUED_JOBS",
+    "DEFAULT_MAX_QUEUED_JOBS_PER_SESSION",
     "DEFAULT_REQUESTS_DIR",
     "DEFAULT_SESSION_TTL_SECONDS",
     "DOWNLOAD_ENABLED_ENV",
+    "MAX_QUEUED_JOBS_ENV",
+    "MAX_QUEUED_JOBS_PER_SESSION_ENV",
     "SESSION_COOKIE_SECURE_ENV",
+    "SESSION_SECRET_ENV",
     "SESSION_TTL_SECONDS_ENV",
     "DOWNLOAD_TIMEOUT_ENV",
     "GFC_PROVIDER_ORDER_ENV",
@@ -355,6 +389,8 @@ __all__ = [
     "job_poll_seconds",
     "job_shutdown_timeout",
     "job_worker_enabled",
+    "max_queued_jobs",
+    "max_queued_jobs_per_session",
     "modis_provider_order",
     "modis_sign_urls",
     "modis_stac_urls",
@@ -367,5 +403,6 @@ __all__ = [
     "remote_max_tiles_async",
     "requests_dir",
     "session_cookie_secure",
+    "session_secret",
     "session_ttl_seconds",
 ]
