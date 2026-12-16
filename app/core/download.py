@@ -97,6 +97,10 @@ class TileNotFound(DownloadError):
     """Тайл/ресурс не найден (HTTP 404)."""
 
 
+class PermanentDownloadError(DownloadError):
+    """Постоянная HTTP-ошибка (4xx кроме 404/408/429): повторять бессмысленно."""
+
+
 # ------------------------------- сеть -------------------------------
 
 
@@ -378,6 +382,17 @@ def gdal_timeout_env() -> dict[str, str]:
     }
 
 
+def _http_status_from_error(text: str) -> int | None:
+    """Извлекает HTTP-статус из текста ошибки GDAL/libcurl (или ``None``)."""
+    match = re.search(
+        r"HTTP(?:/\d(?:\.\d)?)?(?:\s+(?:response|error))?"
+        r"\s*(?:code)?\s*[: ]\s*(\d{3})\b",
+        text,
+        re.IGNORECASE,
+    )
+    return int(match.group(1)) if match else None
+
+
 def retry_delay_seconds(attempt: int) -> float:
     """Экспоненциальная пауза перед повтором (``attempt`` с 0), с потолком 30 с."""
     return min(30.0, settings.download_retry_delay() * (2 ** attempt))
@@ -399,9 +414,22 @@ def open_remote(url: str) -> rasterio.DatasetReader:
                 return rasterio.open(vsi)
         except rasterio.errors.RasterioIOError as exc:
             text = str(exc)
-            if "404" in text:
+            status = _http_status_from_error(text)
+            if status == 404 or (status is None and "404" in text):
                 raise TileNotFound(
                     f"ресурс не найден (HTTP 404): {url}: {exc}"
+                ) from exc
+            if status in (401, 403):
+                raise LicenseNotAccepted(
+                    f"доступ запрещён (HTTP {status}) для {url}: "
+                    f"лицензия не принята"
+                ) from exc
+            if status is not None and 400 <= status < 500 and status not in (
+                408,
+                429,
+            ):
+                raise PermanentDownloadError(
+                    f"HTTP {status} при открытии {url}: {exc}"
                 ) from exc
             last_error = exc
             if attempt + 1 < attempts:

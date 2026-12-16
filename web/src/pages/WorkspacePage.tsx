@@ -10,7 +10,6 @@ import {
   fetchJob,
   fetchReport,
   isStatus,
-  postCalculate,
   postCalculateAsync,
   type CalcSummaryDto,
   type CoverageDto,
@@ -176,7 +175,6 @@ export default function WorkspacePage() {
   // ---------- форма нового расчёта ----------
   const [yearStart, setYearStart] = useState(2019);
   const [yearEnd, setYearEnd] = useState(2029);
-  const [background, setBackground] = useState(false);
   const [selected, setSelected] = useState<string[]>(['RU_TVER_01', 'RU_VOLOGDA_02']);
   const [mode, setMode] = useState<Mode>('aoi');
   const [manualGeometry, setManualGeometry] = useState<Geometry | null>(DEFAULT_GEOMETRY_OBJ);
@@ -507,32 +505,28 @@ export default function WorkspacePage() {
         // выбранных AOI получает серверный status=failed.
         aoi_ids: mode === 'aoi' ? selected : undefined,
       };
-      let result: Report;
-      if (background) {
-        // Большие полигоны считаем в фоне, чтобы не держать HTTP-запрос.
-        const created = await postCalculateAsync(payload);
-        const signal = controller.signal;
-        let job = await fetchJob(created.job_id, signal);
-        while (
-          (job.status === 'queued' || job.status === 'running') &&
-          Date.now() < deadline
-        ) {
-          await new Promise((resolve) => setTimeout(resolve, 1500));
-          if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-          job = await fetchJob(created.job_id, signal);
-        }
-        if (job.status === 'failed') {
-          throw new Error(job.error || 'фоновый расчёт завершился ошибкой');
-        }
-        if (job.status !== 'ok' || !job.calc_id) {
-          throw new Error(
-            'фоновый расчёт не завершился за 15 минут — результат может появиться в истории расчётов',
-          );
-        }
-        result = await fetchReport(job.calc_id);
-      } else {
-        result = await postCalculate(payload, controller.signal);
+      // Все расчёты идут через очередь на сервере (в фоне), без синхронного
+      // HTTP-запроса: так один долгий расчёт не блокирует страницу и другие запросы.
+      const created = await postCalculateAsync(payload);
+      const signal = controller.signal;
+      let job = await fetchJob(created.job_id, signal);
+      while (
+        (job.status === 'queued' || job.status === 'running') &&
+        Date.now() < deadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        job = await fetchJob(created.job_id, signal);
       }
+      if (job.status === 'failed') {
+        throw new Error(job.error || 'фоновый расчёт завершился ошибкой');
+      }
+      if (job.status !== 'ok' || !job.calc_id) {
+        throw new Error(
+          'фоновый расчёт не завершился за 15 минут — результат может появиться в истории расчётов',
+        );
+      }
+      const result = await fetchReport(job.calc_id);
       // Устаревший ответ не должен перезаписывать отчёт более нового расчёта.
       if (submitTokenRef.current !== token) return;
       // Новый расчёт отменяет возможную незавершённую загрузку отчёта из истории.
@@ -881,15 +875,6 @@ export default function WorkspacePage() {
               {error && <p className="form-error">{error}</p>}
 
               <div className="form-actions">
-                <label className="muted" style={{ marginRight: 'auto' }}>
-                  <input
-                    type="checkbox"
-                    checked={background}
-                    onChange={(event) => setBackground(event.target.checked)}
-                    disabled={submitting}
-                  />{' '}
-                  В фоне (для больших площадей)
-                </label>
                 <button className="btn" type="submit" disabled={submitting}>
                   {submitting ? 'Считаем…' : 'Рассчитать'}
                 </button>

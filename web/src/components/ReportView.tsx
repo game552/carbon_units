@@ -356,6 +356,33 @@ export default function ReportView({
           Отрицательные значения выбросов означают поглощение углерода (рост запаса),
           положительные — эмиссии.
         </p>
+        <div className="note" style={{ marginTop: 12 }}>
+          <b>Атрибуция источников данных</b>
+          <ul className="clean-list">
+            <li>
+              ESA CCI Biomass: Santoro M.; Cartus O. (2026), ESA Biomass CCI, v7.0,
+              NERC EDS CEDA. Acknowledge ESA Climate Change Initiative and Biomass CCI
+              team; DOI 10.5285/6429d1aafe1e43b9b414e4a5a7f8b903.
+            </li>
+            <li>
+              Contains modified Copernicus Sentinel data 2019–2024. Access via
+              Element 84 Earth Search.
+            </li>
+            <li>
+              Hansen et al. (2013), High-Resolution Global Maps of 21st-Century Forest
+              Cover Change; data update 2025 v1.13, University of Maryland / GLAD
+              (CC BY 4.0; native-grid crops and band stack).
+            </li>
+            <li>
+              MODIS MCD64A1: Giglio L.; Justice C.; Boschetti L.; Roy D., NASA LP DAAC,
+              DOI 10.5067/MODIS/MCD64A1.061 (Access via Microsoft Planetary Computer).
+            </li>
+            <li>
+              IPCC (2006), Guidelines for National Greenhouse Gas Inventories,
+              Volume 4, Chapters 2 and 4.
+            </li>
+          </ul>
+        </div>
       </Card>
     </>
   );

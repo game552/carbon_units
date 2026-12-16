@@ -61,6 +61,9 @@ npm run dev
 
 ## Данные
 
+Лицензии источников данных и сторонних библиотек, обязательные атрибуции и
+ограничения: [`docs/licenses.md`](docs/licenses.md).
+
 Данные лежат в `app/data`: `areas.csv`, `areas.geojson`, `sources.csv`,
 `scenes.csv`, `events.csv`, `file_catalog.csv`, таблицы методики в
 `methodology/` и растры по AOI. Для импорта справочников в БД нужны

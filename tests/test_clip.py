@@ -148,6 +148,50 @@ def test_cci_pair_retries_transient_mirror_error(monkeypatch):
     ]
 
 
+def test_cci_pair_does_not_retry_permanent_error(monkeypatch):
+    """Постоянная 4xx-ошибка не запускает повторные проходы по зеркалам."""
+    calls: list[str] = []
+
+    def fake_open(url):
+        calls.append(url)
+        raise download.PermanentDownloadError("HTTP 400")
+
+    monkeypatch.setattr(download, "open_remote", fake_open)
+    monkeypatch.setenv("DOWNLOAD_MAX_ATTEMPTS", "3")
+    monkeypatch.setattr(clip.time, "sleep", lambda seconds: pytest.fail("не спать"))
+
+    with pytest.raises(download.PermanentDownloadError, match="400"):
+        clip._read_cci_pair(
+            ["https://agb.example/2015.tif"],
+            ["https://sd.example/2015.tif"],
+            (32.9, 56.6, 33.0, 56.7),
+            2015,
+        )
+    assert calls == ["https://agb.example/2015.tif"]
+
+
+def test_cci_pair_does_not_retry_license_error(monkeypatch):
+    """401/403 (LicenseNotAccepted) не повторяются и не маскируются."""
+    calls: list[str] = []
+
+    def fake_open(url):
+        calls.append(url)
+        raise download.LicenseNotAccepted("HTTP 403")
+
+    monkeypatch.setattr(download, "open_remote", fake_open)
+    monkeypatch.setenv("DOWNLOAD_MAX_ATTEMPTS", "3")
+    monkeypatch.setattr(clip.time, "sleep", lambda seconds: pytest.fail("не спать"))
+
+    with pytest.raises(download.LicenseNotAccepted):
+        clip._read_cci_pair(
+            ["https://agb.example/2015.tif"],
+            ["https://sd.example/2015.tif"],
+            (32.9, 56.6, 33.0, 56.7),
+            2015,
+        )
+    assert calls == ["https://agb.example/2015.tif"]
+
+
 def test_cci_pair_does_not_retry_all_404(monkeypatch):
     """Если все зеркала дали 404, повторного прохода нет."""
     calls: list[str] = []

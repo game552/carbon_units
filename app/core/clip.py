@@ -552,7 +552,7 @@ def _read_cci_pair(
                             _check_grid(agb_src, sd_src, url=href_sd)
                             sd = sd_src.read(1, window=window)
                 return agb, sd, transform, crs, dtype, href_agb, href_sd
-            except download.LicenseNotAccepted:
+            except (download.LicenseNotAccepted, download.PermanentDownloadError):
                 raise
             except (download.DownloadError, rasterio.errors.RasterioIOError) as exc:
                 if isinstance(exc, download.TileNotFound):
@@ -919,6 +919,8 @@ def _read_gfc_stack(
                 index + 1: {"source_url": url} for index, url in enumerate(urls)
             }
             return arrays, crs, transform, dtype, band_tags, urls
+        except (download.LicenseNotAccepted, download.PermanentDownloadError):
+            raise
         except (download.DownloadError, rasterio.errors.RasterioIOError) as exc:
             last_error = exc
             continue
@@ -1387,6 +1389,8 @@ def _read_modis_asset(
                             f"transform MODIS {asset} не совпадает с Burn_Date: {href}"
                         )
             return array, transform, crs, dtype, reference, href
+        except (download.LicenseNotAccepted, download.PermanentDownloadError):
+            raise
         except (download.DownloadError, rasterio.errors.RasterioIOError) as exc:
             if isinstance(exc, download.TileNotFound):
                 not_found += 1

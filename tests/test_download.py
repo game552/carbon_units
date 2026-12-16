@@ -238,6 +238,82 @@ def test_open_remote_retries_with_exponential_backoff(monkeypatch):
     assert sleeps == []
 
 
+@pytest.mark.parametrize("status", [401, 403])
+def test_open_remote_maps_auth_errors_to_license_without_retry(
+    monkeypatch, status: int
+) -> None:
+    """HTTP 401/403 — LicenseNotAccepted сразу, без повторов и пауз."""
+    monkeypatch.setenv("DOWNLOAD_MAX_ATTEMPTS", "3")
+    calls = {"n": 0}
+
+    class _FakeEnv:
+        def __init__(self, **options):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_open(vsi):
+        calls["n"] += 1
+        raise download.rasterio.errors.RasterioIOError(
+            f"HTTP response code: {status}"
+        )
+
+    monkeypatch.setattr(download.rasterio, "Env", _FakeEnv)
+    monkeypatch.setattr(download.rasterio, "open", fake_open)
+    monkeypatch.setattr(
+        download.time, "sleep", lambda seconds: pytest.fail("не спать")
+    )
+
+    with pytest.raises(download.LicenseNotAccepted, match=str(status)):
+        download.open_remote("https://blob.example/secret.tif")
+    assert calls["n"] == 1
+
+
+@pytest.mark.parametrize("status", [400, 410, 416])
+def test_open_remote_does_not_retry_permanent_4xx(
+    monkeypatch, status: int
+) -> None:
+    """Постоянные 4xx (кроме 404/408/429) не повторяются."""
+    monkeypatch.setenv("DOWNLOAD_MAX_ATTEMPTS", "3")
+    calls = {"n": 0}
+
+    class _FakeEnv:
+        def __init__(self, **options):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_open(vsi):
+        calls["n"] += 1
+        raise download.rasterio.errors.RasterioIOError(
+            f"HTTP response code: {status}"
+        )
+
+    monkeypatch.setattr(download.rasterio, "Env", _FakeEnv)
+    monkeypatch.setattr(download.rasterio, "open", fake_open)
+    monkeypatch.setattr(
+        download.time, "sleep", lambda seconds: pytest.fail("не спать")
+    )
+
+    with pytest.raises(download.PermanentDownloadError, match=str(status)):
+        download.open_remote("https://blob.example/bad.tif")
+    assert calls["n"] == 1
+
+
+def test_http_status_parser_handles_gdal_text() -> None:
+    assert download._http_status_from_error("HTTP response code: 503") == 503
+    assert download._http_status_from_error("HTTP/1.1 403 Forbidden") == 403
+    assert download._http_status_from_error("not recognized as format") is None
+
+
 def test_network_disabled_raises_without_http(monkeypatch):
     """При DOWNLOAD_ENABLED=0 сеть не вызывается, поднимается DownloadError."""
     monkeypatch.setenv("DOWNLOAD_ENABLED", "0")
