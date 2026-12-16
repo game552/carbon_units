@@ -1776,7 +1776,12 @@ def finish_job(
     error: str | None = None,
     session: Session | None = None,
 ) -> dict | None:
-    """Завершает задание: ``ok`` при отсутствии ошибки, иначе ``failed``."""
+    """Завершает ``running``-задание: ``ok`` при отсутствии ошибки, иначе ``failed``.
+
+    Терминальный переход условный (``WHERE status='running'``): если задание
+    уже завершило другое владельческое окончание (например, остановка
+    сервиса), возвращается ``None`` и статус не переворачивается.
+    """
     values: dict[str, Any] = {
         "status": "failed" if error is not None else "ok",
         "finished_at": models.utcnow(),
@@ -1784,11 +1789,19 @@ def finish_job(
         "error": error,
     }
     with _session_scope(session) as (sess, owned):
+        result = sess.execute(
+            update(models.Job)
+            .where(
+                models.Job.job_id == str(job_id),
+                models.Job.status == "running",
+            )
+            .values(**values)
+        )
+        if not result.rowcount:
+            return None
         row = sess.get(models.Job, str(job_id))
         if row is None:
             return None
-        for key, value in values.items():
-            setattr(row, key, value)
         if not owned:
             sess.flush()
         return _job_row_to_dict(row)

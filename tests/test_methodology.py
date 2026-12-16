@@ -107,6 +107,18 @@ def test_methodology_info_uses_actual_cf_and_years() -> None:
     assert "2015–2040" in info["method"]
 
 
+def test_methodology_info_reflects_lk_and_actual_coverage() -> None:
+    """LK и покрытие в текстах отражают фактические значения, без старых заглушек."""
+    info = methodology_info(lk=0.1)
+    assumptions = " ".join(info["assumptions"])
+    assert "0,1" in assumptions
+    assert "равными нулю" not in assumptions
+    text = " ".join([*info["assumptions"], *info["limitations"]])
+    assert "Внешняя загрузка данных не реализована" not in text
+    assert "четырьмя AOI" not in text
+    assert "footprint" in text
+
+
 def test_methodology_info_defaults_still_reference_csv() -> None:
     """Без аргументов тексты совпадают со значениями parameters.csv."""
     info = methodology_info()

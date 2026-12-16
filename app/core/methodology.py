@@ -43,25 +43,25 @@ _CF_ASSUMPTION_TEMPLATE = (
     "Коэффициент CF = {cf} применяется к данным CCI, а не к запасу "
     "baseline_stock."
 )
+_SD_HORIZON_TEMPLATE = (
+    "SD прогноза масштабируется линейно по числу лет горизонта "
+    "({history_end}–{scenario_end}): это сценарное допущение, а не "
+    "наблюдаемый тренд."
+)
+_LK_ZERO_ASSUMPTION = "Потери от землепользования (LK) приняты равными нулю."
+_LK_ASSUMPTION_TEMPLATE = "Потери от землепользования (LK) приняты равными {lk}."
 _ASSUMPTIONS_TAIL: tuple[str, ...] = (
-    "Неопределённость прогноза задаётся сценарно через временную корреляцию "
-    "ошибок ρ; значение ρ — допущение, а не измеренная величина.",
-    "SD прогноза масштабируется линейно по числу лет горизонта: это "
-    "сценарное допущение, а не наблюдаемый тренд.",
-    "Потери от землепользования (LK) приняты равными нулю.",
     "Причина изменения запаса помечается «не установлена», если нет "
     "подтверждающих данных; догадки в качестве причины не подставляются.",
-    "Внешняя загрузка данных не реализована: используются только локальные "
-    "данные из app/data.",
 )
 
 # Ограничения методики.
-_LIMITATIONS: tuple[str, ...] = (
+_LIMITATIONS_HEAD: tuple[str, ...] = (
     "Нет наземной валидации: результаты не сверены с полевыми измерениями.",
     "SD каналов CCI не агрегируется как набор независимых наблюдений.",
     "Q — расчёт по условиям кейса, а не сертифицированные углеродные единицы.",
-    "Покрытие ограничено четырьмя AOI: RU_TVER_01, RU_VOLOGDA_02, "
-    "RU_MORDOVIA_03, RU_MORDOVIA_04.",
+)
+_LIMITATIONS_TAIL: tuple[str, ...] = (
     "Прогноз после 2024 года является сценарным.",
 )
 
@@ -83,9 +83,49 @@ def _format_cf(cf_agb: float | None) -> str:
     return f"{value:g}".replace(".", ",")
 
 
+def _format_lk(lk: float | None) -> str:
+    """LK в русской записи без лишних нулей: 0 / 0,1 / 0,25."""
+    try:
+        value = 0.0 if lk is None else float(lk)
+    except (TypeError, ValueError):
+        value = 0.0
+    if not math.isfinite(value) or value <= 0.0:
+        return "0"
+    return f"{value:g}".replace(".", ",")
+
+
+def _coverage_limitation() -> str:
+    """Ограничение покрытия из фактических footprint источников."""
+    from app.core import tiles
+
+    labels: list[str] = []
+    for source_id, name in (
+        (tiles.CCI_SOURCE_ID, "CCI"),
+        (tiles.GFC_SOURCE_ID, "GFC"),
+        (tiles.MODIS_SOURCE_ID, "MODIS"),
+    ):
+        footprint = tiles.PRODUCT_FOOTPRINTS.get(source_id)
+        if footprint is None:
+            continue
+        _west, south, _east, north = footprint
+        if south <= -90.0 and north >= 90.0:
+            span = "весь мир"
+        else:
+            span = f"широта {south:g}…{north:g}°"
+        labels.append(f"{name}: {span}")
+    if not labels:
+        return ""
+    return (
+        "Покрытие ограничено footprint спутниковых источников ("
+        + "; ".join(labels)
+        + ")."
+    )
+
+
 def methodology_info(
     cf_agb: float | None = None,
     *,
+    lk: float | None = None,
     history_start_year: int | None = None,
     history_end_year: int | None = None,
     scenario_end_year: int | None = None,
@@ -119,15 +159,31 @@ def methodology_info(
         history_end=history_end,
         scenario_end=scenario_end,
     )
+    lk_text = _format_lk(lk)
+    lk_assumption = (
+        _LK_ZERO_ASSUMPTION
+        if lk_text in ("0", "0,0")
+        else _LK_ASSUMPTION_TEMPLATE.format(lk=lk_text)
+    )
     assumptions = [
         *_ASSUMPTIONS_HEAD,
         _CF_ASSUMPTION_TEMPLATE.format(cf=cf_text),
+        lk_assumption,
+        _SD_HORIZON_TEMPLATE.format(
+            history_end=history_end,
+            scenario_end=scenario_end,
+        ),
         *_ASSUMPTIONS_TAIL,
+    ]
+    limitations = [
+        *_LIMITATIONS_HEAD,
+        _coverage_limitation(),
+        *_LIMITATIONS_TAIL,
     ]
     return {
         "method": method,
         "assumptions": assumptions,
-        "limitations": list(_LIMITATIONS),
+        "limitations": [item for item in limitations if item],
         "disclaimer": _DISCLAIMER,
     }
 

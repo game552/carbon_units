@@ -381,20 +381,6 @@ def _cleanup_stale_requests(now: float | None = None) -> list[Path]:
     return removed
 
 
-def _release_write_lock(session: Session | None) -> None:
-    """Отпускает SQLite write-lock после материализации (сеть идёт долго)."""
-    if session is None:
-        return
-    try:
-        session.commit()
-    except Exception as exc:  # провенанс важнее, но расчёт не роняем
-        logger.warning("не удалось закоммитить провенанс фрагментов: %s", exc)
-        try:
-            session.rollback()
-        except Exception:
-            pass
-
-
 def prepare_remote_part(
     geometry: BaseGeometry,
     request: CalculateRequest,
@@ -531,7 +517,6 @@ def prepare_remote_part(
         sources.extend(_cci_sources(cci_paths, cci_tiles, when))
     except Exception as exc:
         warnings.append(_safe(f"провенанс CCI недоступен: {exc}"))
-    _release_write_lock(session)
 
     # GFC — вспомогательный слой изменений: его сбой не рушит расчёт.
     gfc_tiles = _tile_keys(download.GFC_SOURCE_ID, effective)
@@ -563,7 +548,6 @@ def prepare_remote_part(
                 sources.extend(_gfc_sources(gfc_path, gfc_tiles, when))
             except Exception as exc:
                 warnings.append(_safe(f"провенанс GFC недоступен: {exc}"))
-    _release_write_lock(session)
 
     # MODIS — тоже вспомогательный и с ограниченным окном годов.
     if MODIS_YEARS:
@@ -589,7 +573,6 @@ def prepare_remote_part(
                     sources.extend(_modis_sources(modis_paths, modis_tile, when))
                 except Exception as exc:
                     warnings.append(_safe(f"провенанс MODIS недоступен: {exc}"))
-    _release_write_lock(session)
 
     # Базовая линия «на лету» по скачанным CCI.
     try:

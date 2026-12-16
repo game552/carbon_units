@@ -541,6 +541,14 @@ export default function WorkspacePage() {
       setReportError(null);
       setReportState({ report: result, key: reportInputKey });
       setActiveId(result.calc_id);
+      // Новая строка должна сразу появиться в истории без перезагрузки страницы.
+      fetchCalcs()
+        .then((data) => {
+          setRows(data.items.map(toRow));
+          setHistorySource('api');
+          setHistoryError(null);
+        })
+        .catch(() => {});
     } catch (reason) {
       // Отмена (unmount/новый расчёт) — не ошибка, ничего не показываем.
       if (

@@ -643,6 +643,26 @@ def test_materialize_modis_partial_cache_downloads_missing(tmp_path, monkeypatch
     assert len(paths) == len(download.MODIS_ASSETS)
 
 
+def test_materialize_modis_skips_unsafe_item_id(tmp_path, monkeypatch):
+    """id из удалённого STAC с разделителями пути не пишется на диск."""
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "1")
+    monkeypatch.setattr(
+        download,
+        "search_modis_items",
+        lambda *args, **kwargs: [{"id": "../../escaped", "assets": {}}],
+    )
+    monkeypatch.setattr(
+        clip, "_read_modis_asset", lambda *args, **kwargs: pytest.fail("не должно читаться")
+    )
+
+    paths = clip.materialize_modis(
+        tmp_path / "requests", "RU_TVER_01", POLYGON, "2021-01-01", "2021-12-31"
+    )
+
+    assert paths == []
+    assert not (tmp_path / "escaped_Burn_Date.tif").exists()
+
+
 def test_existing_modis_paths_filters_by_date_window(tmp_path):
     """Кэш MODIS за другой период не возвращается."""
     base = tmp_path / "requests"
