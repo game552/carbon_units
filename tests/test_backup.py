@@ -56,3 +56,32 @@ def test_backup_database_rejects_missing_source(tmp_path: Path) -> None:
 def test_main_with_non_sqlite_url_returns_error(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DATABASE_URL", "postgresql://user@localhost/db")
     assert backup_db.main(["--out-dir", str(tmp_path)]) == 2
+
+
+def _make_app_db(path: Path) -> None:
+    with closing(sqlite3.connect(path)) as conn:
+        for table in backup_db.CORE_TABLES:
+            conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)")
+        conn.commit()
+
+
+def test_verify_backup_checks_integrity_and_tables(tmp_path: Path) -> None:
+    source = tmp_path / "app.db"
+    _make_app_db(source)
+    target = backup_db.backup_database(source, tmp_path / "backups")
+
+    info = backup_db.verify_backup(target)
+    assert info["tables"] >= len(backup_db.CORE_TABLES)
+    assert backup_db.main(["--verify-backup", str(target)]) == 0
+
+    broken = tmp_path / "broken.db"
+    broken.write_bytes(b"not sqlite")
+    assert backup_db.main(["--verify-backup", str(broken)]) == 2
+
+
+def test_verify_backup_rejects_missing_tables(tmp_path: Path) -> None:
+    source = tmp_path / "app.db"
+    _make_db(source)
+    target = backup_db.backup_database(source, tmp_path / "backups")
+    with pytest.raises(RuntimeError, match="обязательных таблиц"):
+        backup_db.verify_backup(target)

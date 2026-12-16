@@ -64,6 +64,38 @@ def test_calculate_without_aoi_ids(
     assert report.input.aoi_ids
 
 
+def test_sync_remote_calculation_requires_async_when_network_enabled(
+    client: TestClient,
+    valid_payload: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Сетевой расчёт вне AOI через синхронный /calculate отклоняется."""
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "1")
+    payload = {key: value for key, value in valid_payload.items() if key != "aoi_ids"}
+    response = client.post("/calculate", json=payload)
+    assert response.status_code == 422
+    assert "async" in response.json()["detail"]
+
+
+def test_sync_calculation_concurrency_limit(
+    client: TestClient,
+    valid_payload: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """При исчерпании слотов синхронный /calculate возвращает 429."""
+    from app.api.routes import calculate as calculate_route
+
+    monkeypatch.setenv("MAX_CONCURRENT_SYNC_CALCULATIONS", "1")
+    monkeypatch.setattr(calculate_route, "_SYNC_ACTIVE", 0)
+    assert calculate_route._try_acquire_sync_slot() is True
+    try:
+        response = client.post("/calculate", json=valid_payload)
+        assert response.status_code == 429
+        assert "Retry-After" in response.headers
+    finally:
+        calculate_route._release_sync_slot()
+
+
 def test_calc_id_is_persisted(client: TestClient, valid_payload: dict[str, Any]) -> None:
     """GET /calc/{calc_id} возвращает сохранённый отчёт по calc_id."""
     created = client.post("/calculate", json=valid_payload).json()

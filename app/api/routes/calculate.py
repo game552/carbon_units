@@ -41,6 +41,28 @@ INTERNAL_ERROR = "внутренняя ошибка расчёта"
 # API понадобится атомарная транзакция/блокировка в БД.
 _ASYNC_QUEUE_LOCK = threading.Lock()
 
+# Ограничение одновременных синхронных расчётов в процессе.
+_SYNC_ACTIVE = 0
+_SYNC_LOCK = threading.Lock()
+
+
+def _try_acquire_sync_slot() -> bool:
+    """Занимает слот синхронного расчёта или возвращает False при лимите."""
+    global _SYNC_ACTIVE
+    with _SYNC_LOCK:
+        if _SYNC_ACTIVE >= settings.max_concurrent_sync_calculations():
+            return False
+        _SYNC_ACTIVE += 1
+        return True
+
+
+def _release_sync_slot() -> None:
+    """Освобождает слот синхронного расчёта."""
+    global _SYNC_ACTIVE
+    with _SYNC_LOCK:
+        if _SYNC_ACTIVE > 0:
+            _SYNC_ACTIVE -= 1
+
 
 @router.post(
     "/calculate",
@@ -57,35 +79,56 @@ def start_calculation(
     session_hash: str = Depends(get_session_hash),
 ) -> Report:
     """Считает отчёт по запросу и сохраняет его через репозиторий."""
+    if not payload.aoi_ids and settings.download_enabled():
+        # Сетевой расчёт вне AOI может идти минутами: только очередь.
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "расчёт по территории вне AOI с включённой сетью доступен "
+                "только через POST /calculate/async"
+            ),
+        )
+    if not _try_acquire_sync_slot():
+        raise HTTPException(
+            status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                "слишком много одновременных синхронных расчётов, "
+                "используйте POST /calculate/async"
+            ),
+            headers={"Retry-After": "5"},
+        )
     try:
-        report = calculate_and_save(payload, session, session_hash=session_hash)
-        # Коммит до ответа: клиент получает отчёт только после записи в БД.
-        session.commit()
-        return report
-    except HTTPException:
-        raise
-    except repository.CalcConflict as exc:
-        # Конфликт calc_id/хеша: из API достижим только при гонке записей,
-        # но ответ должен быть 409, а не общий 500.
         try:
-            session.rollback()
-        except Exception:
-            logger.exception("не удалось откатить сессию расчёта")
-        logger.warning("конфликт сохранения расчёта: %s", exc)
-        raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT,
-            detail=str(exc),
-        ) from exc
-    except Exception as exc:  # неожидаемый сбой — 500 без трейсбека наружу
-        try:
-            session.rollback()
-        except Exception:  # откат не должен маскировать исходную ошибку
-            logger.exception("не удалось откатить сессию расчёта")
-        logger.exception("ошибка расчёта или коммита")
-        raise HTTPException(
-            status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=INTERNAL_ERROR,
-        ) from exc
+            report = calculate_and_save(payload, session, session_hash=session_hash)
+            # Коммит до ответа: клиент получает отчёт только после записи в БД.
+            session.commit()
+            return report
+        except HTTPException:
+            raise
+        except repository.CalcConflict as exc:
+            # Конфликт calc_id/хеша: из API достижим только при гонке записей,
+            # но ответ должен быть 409, а не общий 500.
+            try:
+                session.rollback()
+            except Exception:
+                logger.exception("не удалось откатить сессию расчёта")
+            logger.warning("конфликт сохранения расчёта: %s", exc)
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
+        except Exception as exc:  # неожидаемый сбой — 500 без трейсбека наружу
+            try:
+                session.rollback()
+            except Exception:  # откат не должен маскировать исходную ошибку
+                logger.exception("не удалось откатить сессию расчёта")
+            logger.exception("ошибка расчёта или коммита")
+            raise HTTPException(
+                status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=INTERNAL_ERROR,
+            ) from exc
+    finally:
+        _release_sync_slot()
 
 
 @router.post(

@@ -12,13 +12,16 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
+import secrets
 import threading
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from app.api.routes import analytics, calculate, coverage, health, history, jobs
 from app.api.schemas.request import CalculateRequest
@@ -238,6 +241,40 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+def _basic_auth_ok(request: Request, user: str, password: str) -> bool:
+    """Проверяет HTTP Basic-заголовок за постоянное время."""
+    header = request.headers.get("authorization", "")
+    if not header.lower().startswith("basic "):
+        return False
+    try:
+        decoded = base64.b64decode(header[6:].strip(), validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return False
+    got_user, sep, got_password = decoded.partition(":")
+    if not sep:
+        return False
+    return secrets.compare_digest(
+        got_user.encode("utf-8"), user.encode("utf-8")
+    ) and secrets.compare_digest(
+        got_password.encode("utf-8"), password.encode("utf-8")
+    )
+
+
+@app.middleware("http")
+async def _require_basic_auth(request: Request, call_next):
+    """Необязательный Basic auth (``API_AUTH_USER``/``API_AUTH_PASSWORD``)."""
+    user = settings.api_auth_user()
+    password = settings.api_auth_password()
+    if (user or password) and request.url.path != "/health":
+        if not (user and password) or not _basic_auth_ok(request, user, password):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "требуется аутентификация"},
+                headers={"WWW-Authenticate": 'Basic realm="carbon-units"'},
+            )
+    return await call_next(request)
+
 
 app.include_router(health.router)
 app.include_router(calculate.router)

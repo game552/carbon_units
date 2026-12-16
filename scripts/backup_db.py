@@ -31,6 +31,8 @@ from app.db.session import get_database_url  # noqa: E402
 
 DEFAULT_OUT_DIR = REPO_ROOT / "var" / "backups"
 BACKUP_PREFIX = "app-"
+# Таблицы, которые должны быть в копии актуальной схемы.
+CORE_TABLES = ("aoi", "calc", "job")
 
 
 def _sqlite_path(database_url: str) -> Path:
@@ -57,6 +59,36 @@ def _prune_old(out_dir: Path, keep_days: int, now: float) -> list[Path]:
         except OSError:
             continue
     return removed
+
+
+def verify_backup(
+    path: str | Path, required_tables: Sequence[str] = CORE_TABLES
+) -> dict:
+    """Проверяет копию БД: integrity_check и наличие ключевых таблиц."""
+    backup_path = Path(path)
+    if not backup_path.is_file():
+        raise FileNotFoundError(f"файл копии не найден: {backup_path}")
+    conn = sqlite3.connect(str(backup_path))
+    try:
+        check = conn.execute("PRAGMA integrity_check").fetchone()
+        if not check or check[0] != "ok":
+            raise RuntimeError(f"копия не прошла integrity_check: {check}")
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        missing = [name for name in required_tables if name not in tables]
+        if missing:
+            raise RuntimeError(
+                f"в копии нет обязательных таблиц: {', '.join(missing)}"
+            )
+        return {
+            "path": str(backup_path),
+            "size_bytes": backup_path.stat().st_size,
+            "tables": len(tables),
+        }
+    finally:
+        conn.close()
 
 
 def backup_database(
@@ -109,6 +141,11 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--db", default=None, help="путь к файлу SQLite (по умолчанию из DATABASE_URL)")
     parser.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR), help="каталог для копий")
     parser.add_argument(
+        "--verify-backup",
+        default=None,
+        help="проверить существующую копию (integrity_check + таблицы) и выйти",
+    )
+    parser.add_argument(
         "--keep-days",
         type=int,
         default=30,
@@ -119,6 +156,17 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.verify_backup:
+        try:
+            info = verify_backup(args.verify_backup)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"ошибка проверки копии: {exc}", file=sys.stderr)
+            return 2
+        print(
+            f"копия проверена: {info['path']} "
+            f"({info['size_bytes']} Б, таблиц: {info['tables']})"
+        )
+        return 0
     try:
         db_path = Path(args.db) if args.db else _sqlite_path(get_database_url())
         if args.keep_days < 0:

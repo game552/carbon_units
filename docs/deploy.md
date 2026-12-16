@@ -1,9 +1,9 @@
 # Деплой на VDS через Docker
 
 Инструкция для одного сервера с Docker Engine и плагином Docker Compose.
-Поднимаются два сервиса: `api` (FastAPI) на порту `8000` и `web` (nginx
-со собранным SPA) на порту `8080`. Данные монтируются только для чтения,
-БД хранится в отдельном томе.
+Поднимаются три сервиса: `api` (FastAPI) на порту `8000`, `web` (nginx
+со собранным SPA) на порту `8080` и `backup` (периодический бэкап SQLite).
+Данные монтируются только для чтения, БД хранится в отдельном томе.
 
 Порты и адрес биндинга настраиваются переменными окружения `API_PORT`,
 `WEB_PORT`, `BIND_ADDR` (по умолчанию `8000`, `8080`, `127.0.0.1`).
@@ -88,8 +88,13 @@ cp .env.example .env
 | `SESSION_TTL_SECONDS` | `86400` | Время жизни анонимной сессии, секунды |
 | `SESSION_COOKIE_SECURE` | `0` | `1` — cookie только по HTTPS (включите в проде) |
 | `SESSION_SECRET` | — | Секрет подписи cookie; пусто — генерируется в `var/session_secret`; для прода задайте длинную случайную строку |
+| `API_AUTH_USER` | — | Пользователь HTTP Basic аутентификации API; пусто — аутентификация выключена |
+| `API_AUTH_PASSWORD` | — | Пароль HTTP Basic аутентификации API |
+| `MAX_CONCURRENT_SYNC_CALCULATIONS` | `2` | Предел одновременных синхронных `POST /calculate` (лишние — `429`) |
 | `MAX_QUEUED_JOBS` | `50` | Глобальный лимит активных async-заданий |
 | `MAX_QUEUED_JOBS_PER_SESSION` | `5` | Лимит активных async-заданий на сессию |
+| `BACKUP_INTERVAL_SECONDS` | `86400` | Интервал фонового бэкапа в сервисе `backup` |
+| `BACKUP_KEEP_DAYS` | `14` | Сколько дней хранить копии `var/backups/app-*.db` |
 | `REMOTE_MAX_AREA_HA_ASYNC` | `200000` | Лимит площади части для async |
 | `REMOTE_MAX_PARTS_ASYNC` | `16` | Лимит числа частей для async |
 | `REMOTE_MAX_TILES_ASYNC` | `256` | Лимит тайлов на продукт для async |
@@ -102,9 +107,10 @@ loopback и проксировать nginx/Caddy снаружи.
 
 `DATABASE_URL` задан прямо в `docker-compose.yml`. Если меняете путь, он должен
 быть абсолютным внутри контейнера и указывать в записываемый том (`/app/var`
-или другой смонтированный каталог). Секретов и внешних ключей приложению не
-требуется. Файл `.env` в git не попадает (исключён `.gitignore`), в репозитории
-лежит только `.env.example`.
+или другой смонтированный каталог). Внешних ключей источников приложению не
+требуется; для прода задайте `SESSION_SECRET`, а при необходимости доступа —
+`API_AUTH_USER`/`API_AUTH_PASSWORD`. Файл `.env` в git не попадает (исключён
+`.gitignore`), в репозитории лежит только `.env.example`.
 
 ## 3. Сборка и запуск
 
@@ -119,8 +125,9 @@ docker compose ps
 `web` — из `web/` (`web/Dockerfile`, multi-stage: `node:24-alpine` собирает
 SPA, `nginx:alpine` её отдаёт). Сервис `web` стартует после успешного
 healthcheck `api`, потому что проксирует запросы на `api:8000`. В прокси
-`/api/` (`web/nginx.conf`) таймауты чтения/записи — 300 с: расчёт по
-произвольной территории с сетевыми источниками может идти несколько минут.
+`/api/` (`web/nginx.conf`) таймауты чтения/записи — 900 с (под дедлайн 15 минут
+ожидания фоновых заданий в SPA); синхронный `/calculate` ограничен по
+параллелизму, а сетевой расчёт вне AOI требует async.
 
 Проверить итоговую конфигурацию без запуска (раскрытые значения переменных,
 порты, тома):
@@ -187,7 +194,7 @@ docker compose exec api python scripts/prune_history.py --days 90 --apply
 повторно. Зависшие `running`-задания после аварийного завершения
 возвращаются в очередь при следующем старте.
 
-### Миграции 0002–0005 на существующем томе
+### Миграции 0002–0006 на существующем томе
 
 `0002_calc_normalization` переименовывает `calc_results` → `calc`,
 нормализует сохранённые отчёты в дочерние `calc_*`-таблицы и расширяет
@@ -196,7 +203,8 @@ docker compose exec api python scripts/prune_history.py --days 90 --apply
 провенанса скачанных фрагментов растров (source_id ссылается на `sources`).
 `0004_jobs` добавляет таблицу `job` для async-заданий. `0005_drop_cache_manifest`
 удаляет устаревшую таблицу `cache_manifest` (модель `CacheManifest` больше не
-используется; `downgrade` создаёт только пустую таблицу). Миграции применяются
+используется; `downgrade` создаёт только пустую таблицу). `0006_sessions`
+добавляет `session_hash` в `calc` и `job` для изоляции анонимных сессий. Миграции применяются
 автоматически при старте нового образа на существующем каталоге `./var`
 (контейнер выполняет `alembic upgrade head`). Перед обновлением обязательно
 сделайте бэкап (см. раздел 6): миграции переписывают схему, а downgrade
@@ -205,7 +213,7 @@ docker compose exec api python scripts/prune_history.py --days 90 --apply
 Проверки после обновления:
 
 ```bash
-docker compose exec api alembic current          # ожидается 0005 (head)
+docker compose exec api alembic current          # ожидается 0006 (head)
 docker compose exec api python scripts/load_reference_data.py --check
 docker compose logs --tail=100 api               # миграция, сидинг, нет ошибок
 # число расчётов, дочерних строк и фрагментов (пример для sqlite3 внутри контейнера)
@@ -263,10 +271,10 @@ docker inspect --format '{{.State.Health.Status}}' "$(docker compose ps -q api)"
 docker inspect --format '{{.State.Health.Status}}' "$(docker compose ps -q web)"
 ```
 
-Оба сервиса используют драйвер логирования `json-file` с ротацией:
+Сервисы используют драйвер логирования `json-file` с ротацией:
 `max-size: 10m`, `max-file: 3` (не более ~30 МБ логов на сервис). Для `api`
-задан `stop_grace_period: 20s`, чтобы uvicorn успел завершить активные запросы
-при `docker compose stop`/пересоздании контейнера.
+задан `stop_grace_period: 45s`, чтобы uvicorn и воркер успели завершить
+активные запросы/задания при `docker compose stop`/пересоздании контейнера.
 
 ## 4. Healthcheck
 
@@ -294,18 +302,19 @@ docker inspect --format '{{.State.Health.Status}}' "$(docker compose ps -q web)"
 
 ## 6. Бэкап и восстановление `var/app.db`
 
-Штатный скрипт делает консистентную копию через SQLite Backup API,
-проверяет `PRAGMA integrity_check` и чистит старые `app-*.db`:
+`docker compose up -d` запускает сервис `backup`: он раз в
+`BACKUP_INTERVAL_SECONDS` (по умолчанию сутки) делает копию через SQLite
+Backup API, проверяет `PRAGMA integrity_check` и чистит копии старше
+`BACKUP_KEEP_DAYS` (14). Скрипт можно запускать и вручную:
 
 ```bash
 # вручную (копии лягут в ./var/backups рядом с docker-compose.yml)
 docker compose exec -T api python scripts/backup_db.py \
   --out-dir /app/var/backups --keep-days 14
 
-# по cron на хосте (пример: каждый день в 03:00)
-0 3 * * * cd /opt/carbon-units && docker compose exec -T api \
-  python scripts/backup_db.py --out-dir /app/var/backups --keep-days 14 \
-  >> /var/log/carbon-backup.log 2>&1
+# проверить существующую копию (integrity_check + ключевые таблицы)
+docker compose exec -T api python scripts/backup_db.py \
+  --verify-backup /app/var/backups/app-YYYYMMDD-HHMMSS.db
 ```
 
 Копии в `./var/backups` лежат на том же диске и не защищают от потери
@@ -339,7 +348,13 @@ docker compose cp ./backups/app-YYYY-MM-DD.db api:/app/var/app.db
 docker compose start api
 ```
 
-После восстановления проверьте `docker compose ps` и `/health`.
+После восстановления проверьте копию и API:
+
+```bash
+docker compose exec -T api python scripts/backup_db.py --verify-backup /app/var/app.db
+docker compose ps
+curl -fsS http://127.0.0.1:8000/health
+```
 
 ## 7. Обновление версии
 
@@ -368,12 +383,18 @@ docker compose up -d --force-recreate web
 - Наружу публикуйте только reverse-proxy с TLS (Caddy/nginx/Traefik).
   Порты `api:8000` и `web:8080` оставляйте на `127.0.0.1`/внутри Docker-сети;
   `BIND_ADDR=0.0.0.0` для `api` не нужен.
-- В приложении нет полноценной аутентификации: браузер получает анонимную
-  `HttpOnly` cookie-сессию, и `/calcs`, `/calc/{id}`, `/jobs`, `/analytics`
-  фильтруются по ней. Но любой посетитель всё равно может получить сессию и
-  запускать расчёты. Для ограничения доступа закройте `/api` и SPA на прокси
-  (VPN/Tailscale, Basic Auth или OAuth), а также включите
-  `SESSION_COOKIE_SECURE=1` за HTTPS и лимиты запросов.
+- В приложении есть опциональная HTTP Basic аутентификация: задайте
+  `API_AUTH_USER`/`API_AUTH_PASSWORD` — все маршруты кроме `/health` требуют
+  логин/пароль (nginx проксирует заголовок Authorization). Без этих переменных
+  любой посетитель может получить анонимную `HttpOnly` cookie-сессию и
+  запускать расчёты, поэтому для прода дополнительно закройте `/api` и SPA на
+  прокси (VPN/Tailscale, OAuth) и включите `SESSION_COOKIE_SECURE=1` за HTTPS.
+- Синхронный `POST /calculate` ограничен `MAX_CONCURRENT_SYNC_CALCULATIONS`
+  (лишние получают `429`), а расчёт вне AOI с включённой сетью (`aoi_ids` не
+  задан и `DOWNLOAD_ENABLED=1`) требует `/calculate/async`.
+- Мониторинг состояния (диск, размер `var/requests`, failed-задания):
+  `python scripts/check_runtime.py --min-free-mb 200 --max-failed-jobs 20`
+  (можно запускать по cron или из внешнего мониторинга).
 - `web/nginx.conf` уже закрывает `/api/docs`, `/api/redoc` и
   `/api/openapi.json` (404), ограничивает методы API `GET/POST` и добавляет
   базовые заголовки безопасности. HSTS имеет смысл только при терминации TLS

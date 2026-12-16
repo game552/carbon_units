@@ -39,6 +39,10 @@
 * ``SESSION_TTL_SECONDS``/``SESSION_COOKIE_SECURE``/``SESSION_SECRET`` —
   анонимная сессия: срок, флаг ``Secure`` и секрет подписи cookie; пустой
   ``SESSION_SECRET`` означает файл ``var/session_secret`` (создаётся сам).
+* ``API_AUTH_USER``/``API_AUTH_PASSWORD`` — необязательная HTTP Basic
+  аутентификация всех маршрутов кроме ``/health`` (пусто — выключена).
+* ``MAX_CONCURRENT_SYNC_CALCULATIONS`` — предел одновременных синхронных
+  ``POST /calculate`` (по умолчанию ``2``); лишние получают ``429``.
 * ``MAX_QUEUED_JOBS``/``MAX_QUEUED_JOBS_PER_SESSION`` — лимиты активных
   async-заданий (глобально и на сессию).
 * ``CCI_URL_MIRRORS``/``GFC_URL_MIRRORS`` — URL-шаблоны зеркал (через
@@ -92,6 +96,11 @@ SESSION_SECRET_ENV = "SESSION_SECRET"
 # Лимиты очереди async-заданий.
 MAX_QUEUED_JOBS_ENV = "MAX_QUEUED_JOBS"
 MAX_QUEUED_JOBS_PER_SESSION_ENV = "MAX_QUEUED_JOBS_PER_SESSION"
+# Необязательная HTTP Basic аутентификация API (кроме /health).
+API_AUTH_USER_ENV = "API_AUTH_USER"
+API_AUTH_PASSWORD_ENV = "API_AUTH_PASSWORD"
+# Предел одновременных синхронных POST /calculate.
+MAX_CONCURRENT_SYNC_CALCULATIONS_ENV = "MAX_CONCURRENT_SYNC_CALCULATIONS"
 
 # Порядок провайдеров по умолчанию: основной агрегатор, затем custom-зеркала.
 DEFAULT_CCI_PROVIDER_ORDER = ("ceda", "custom")
@@ -120,6 +129,7 @@ DEFAULT_SESSION_TTL_SECONDS = 86400
 # Лимиты очереди async-заданий (глобально и на сессию).
 DEFAULT_MAX_QUEUED_JOBS = 50
 DEFAULT_MAX_QUEUED_JOBS_PER_SESSION = 5
+DEFAULT_MAX_CONCURRENT_SYNC_CALCULATIONS = 2
 
 # Строки, означающие «ложь» в boolean-флагах (без учёта регистра).
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -342,7 +352,27 @@ def max_queued_jobs_per_session() -> int:
     )
 
 
+def api_auth_user() -> str:
+    """Пользователь HTTP Basic аутентификации (``API_AUTH_USER``; пусто — выкл.)."""
+    return os.environ.get(API_AUTH_USER_ENV, "").strip()
+
+
+def api_auth_password() -> str:
+    """Пароль HTTP Basic аутентификации (``API_AUTH_PASSWORD``)."""
+    return os.environ.get(API_AUTH_PASSWORD_ENV, "")
+
+
+def max_concurrent_sync_calculations() -> int:
+    """Предел одновременных синхронных расчётов (``MAX_CONCURRENT_SYNC_CALCULATIONS``)."""
+    return _env_positive_int(
+        MAX_CONCURRENT_SYNC_CALCULATIONS_ENV,
+        DEFAULT_MAX_CONCURRENT_SYNC_CALCULATIONS,
+    )
+
+
 __all__ = [
+    "API_AUTH_PASSWORD_ENV",
+    "API_AUTH_USER_ENV",
     "CCI_LICENSE_ACCEPTED_ENV",
     "CCI_PROVIDER_ORDER_ENV",
     "CCI_URL_MIRRORS_ENV",
@@ -361,6 +391,7 @@ __all__ = [
     "DEFAULT_REQUESTS_DIR",
     "DEFAULT_SESSION_TTL_SECONDS",
     "DOWNLOAD_ENABLED_ENV",
+    "MAX_CONCURRENT_SYNC_CALCULATIONS_ENV",
     "MAX_QUEUED_JOBS_ENV",
     "MAX_QUEUED_JOBS_PER_SESSION_ENV",
     "SESSION_COOKIE_SECURE_ENV",
@@ -396,6 +427,9 @@ __all__ = [
     "job_poll_seconds",
     "job_shutdown_timeout",
     "job_worker_enabled",
+    "api_auth_password",
+    "api_auth_user",
+    "max_concurrent_sync_calculations",
     "max_queued_jobs",
     "max_queued_jobs_per_session",
     "modis_provider_order",

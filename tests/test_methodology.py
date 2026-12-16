@@ -117,6 +117,7 @@ def test_methodology_info_reflects_lk_and_actual_coverage() -> None:
     assert "Внешняя загрузка данных не реализована" not in text
     assert "четырьмя AOI" not in text
     assert "footprint" in text
+    assert text.count("CCI:") == 1
 
 
 def test_methodology_info_defaults_still_reference_csv() -> None:

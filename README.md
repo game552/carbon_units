@@ -144,12 +144,21 @@ SQL-аналитика по сохранённым расчётам — `GET /an
 системные пакеты не нужны (добавлен только `libgomp1`). Контейнер работает
 от непривилегированного пользователя; миграции выполняются при старте.
 
-`docker-compose.yml` поднимает два сервиса:
+`docker-compose.yml` поднимает три сервиса:
 
 - `api` — FastAPI на `http://127.0.0.1:8000` (напрямую и для диагностики);
 - `web` — nginx со собранным SPA на `http://127.0.0.1:8080`; запросы
   `/api/...` проксируются на `api:8000` (префикс `/api` срезается,
-  поэтому `/api/health` → `GET /health`).
+  поэтому `/api/health` → `GET /health`);
+- `backup` — периодический бэкап `var/app.db` в `var/backups`
+  (`BACKUP_INTERVAL_SECONDS`, `BACKUP_KEEP_DAYS`), скрипт `scripts/backup_db.py`
+  поддерживает `--verify-backup PATH`.
+
+Для прода можно включить HTTP Basic аутентификацию API переменными
+`API_AUTH_USER`/`API_AUTH_PASSWORD` (маршрут `/health` остаётся открытым),
+задать `SESSION_SECRET` и `SESSION_COOKIE_SECURE=1` за HTTPS. Синхронный
+`/calculate` ограничен `MAX_CONCURRENT_SYNC_CALCULATIONS`, а сетевой расчёт
+вне AOI при `DOWNLOAD_ENABLED=1` требует `/calculate/async`.
 
 ```bash
 docker compose build
@@ -213,9 +222,12 @@ curl http://127.0.0.1:8080/api/health    # то же через nginx-прокс
 
 ## Ограничения
 
-- Поддержаны 4 AOI: `RU_TVER_01`, `RU_VOLOGDA_02`, `RU_MORDOVIA_03`,
-  `RU_MORDOVIA_04`.
-- Нет аутентификации и авторизации — API рассчитан на доверенный контур.
+- Поддержаны 4 именованных AOI: `RU_TVER_01`, `RU_VOLOGDA_02`, `RU_MORDOVIA_03`,
+  `RU_MORDOVIA_04`; произвольный полигон считается on-demand через
+  multi-tile конвейер (в пределах footprint источников).
+- Аутентификации по умолчанию нет — API рассчитан на доверенный контур;
+  для прода включите опциональный HTTP Basic (`API_AUTH_USER`/`API_AUTH_PASSWORD`)
+  и/или закройте прокси с TLS.
 - Внешняя загрузка (STAC/GFC/CCI) используется только для «остатка»
   запроса вне AOI (когда `aoi_ids` не задан). По умолчанию она **выключена**
   (`DOWNLOAD_ENABLED=0`, `CCI_LICENSE_ACCEPTED=0`); включайте осознанно.
