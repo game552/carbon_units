@@ -749,6 +749,32 @@ def test_prune_history_rejects_non_positive_days(session):
         repository.prune_history(0, session=session)
 
 
+def test_history_retention_days_zero_disables(monkeypatch):
+    """``HISTORY_RETENTION_DAYS=0`` отключает retention, а не даёт 30."""
+    from app.core import settings
+
+    monkeypatch.setenv("HISTORY_RETENTION_DAYS", "0")
+    assert settings.history_retention_days() == 0
+    monkeypatch.delenv("HISTORY_RETENTION_DAYS", raising=False)
+    assert settings.history_retention_days() == settings.DEFAULT_HISTORY_RETENTION_DAYS
+    monkeypatch.setenv("HISTORY_RETENTION_DAYS", "-5")
+    assert settings.history_retention_days() == settings.DEFAULT_HISTORY_RETENTION_DAYS
+
+
+def test_retention_startup_skips_when_disabled(monkeypatch):
+    """При дневном значении 0 старт не вызывает prune_history."""
+    from app.api import main as api_main
+    from app.core import settings
+
+    monkeypatch.setattr(settings, "history_retention_days", lambda: 0)
+    calls: list[int] = []
+    monkeypatch.setattr(
+        api_main.repository, "prune_history", lambda days: calls.append(days)
+    )
+    api_main._prune_history_on_start()
+    assert calls == []
+
+
 def test_prune_script_requires_migrations(tmp_path, monkeypatch):
     """Скрипт на пустой БД не создаёт таблиц и требует ``alembic upgrade head``."""
     from scripts import prune_history as script

@@ -8,6 +8,8 @@ side effect'ов на импорте нет — всё выполняется п
 from __future__ import annotations
 
 import hashlib
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -156,11 +158,42 @@ def select_aoi(catalog: pd.DataFrame, aoi_id: str) -> pd.DataFrame:
     return selected
 
 
+# Кэш (путь, размер, mtime_ns) -> (sha256, размер). Файлы материализации
+# неизменяемы после записи, поэтому повторный провенанс не перечитывает их.
+_SHA_CACHE_MAX = 256
+_SHA_CACHE: OrderedDict[tuple[str, int, int], tuple[str, int]] = OrderedDict()
+_SHA_CACHE_LOCK = threading.Lock()
+
+
+def sha256_file_with_size(path: str | Path) -> tuple[str, int]:
+    """Потоковые SHA-256 и размер файла с кэшем по (путь, размер, mtime_ns)."""
+    file_path = Path(path)
+    stat = file_path.stat()
+    key = (str(file_path.resolve()), stat.st_size, stat.st_mtime_ns)
+    with _SHA_CACHE_LOCK:
+        cached = _SHA_CACHE.get(key)
+        if cached is not None:
+            _SHA_CACHE.move_to_end(key)
+            return cached
+    digest = hashlib.sha256()
+    with file_path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(DEFAULT_CHUNK_SIZE), b""):
+            digest.update(chunk)
+    result = (digest.hexdigest(), int(stat.st_size))
+    with _SHA_CACHE_LOCK:
+        _SHA_CACHE[key] = result
+        _SHA_CACHE.move_to_end(key)
+        while len(_SHA_CACHE) > _SHA_CACHE_MAX:
+            _SHA_CACHE.popitem(last=False)
+    return result
+
+
 def sha256_file(path: str | Path, chunk_size: int = DEFAULT_CHUNK_SIZE) -> str:
     """Считает SHA-256 файла потоково, не загружая его целиком в память."""
     if chunk_size <= 0:
         raise ValueError("chunk_size должен быть положительным")
-
+    if chunk_size == DEFAULT_CHUNK_SIZE:
+        return sha256_file_with_size(path)[0]
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(chunk_size), b""):

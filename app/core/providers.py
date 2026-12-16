@@ -219,7 +219,13 @@ def providers_for(source_id: str) -> list[Provider]:
     """Провайдеры источника в порядке из env (E2)."""
     if source_id == download.CCI_SOURCE_ID:
         available: list[Provider] = [
-            CciProvider("ceda", (download.CCI_URL_TEMPLATE,))
+            CciProvider(
+                "ceda",
+                (
+                    download.CCI_URL_TEMPLATE,
+                    download.CCI_ALTERNATE_URL_TEMPLATE,
+                ),
+            )
         ]
         mirrors = settings.cci_url_mirrors(())
         if mirrors:

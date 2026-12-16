@@ -639,7 +639,7 @@ def test_materialize_modis_partial_cache_downloads_missing(tmp_path, monkeypatch
     )
 
     assert searched
-    assert set(read_assets) == set(download.MODIS_ASSETS)
+    assert set(read_assets) == {"Burn_Date_Uncertainty", "QA"}
     assert len(paths) == len(download.MODIS_ASSETS)
 
 
@@ -843,8 +843,10 @@ def test_materialize_cci_multitile_tile_failure_raises(tmp_path, session, monkey
                 descriptions=(role,),
             )
 
+    broken_name = broken.rsplit("/", 1)[-1]
+
     def fake_open(url):
-        if url == broken:
+        if url.rsplit("/", 1)[-1] == broken_name:
             raise download.DownloadError("тайл недоступен")
         return rasterio.open(mapping[url])
 

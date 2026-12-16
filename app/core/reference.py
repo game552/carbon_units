@@ -114,6 +114,9 @@ class ReferenceData:
     data_dir: Path | None = None
     baseline_path: Path | None = None
     params_path: Path | None = None
+    _fingerprint_cache: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def is_db(self) -> bool:
@@ -335,6 +338,8 @@ class ReferenceData:
         канонизируются shapely (``normalize``) — порядок вершин и обхода
         колец не влияет на результат.
         """
+        if self._fingerprint_cache is not None:
+            return self._fingerprint_cache
         payload = {
             "baseline": self._baseline_payload(),
             "params": self._params_payload(),
@@ -346,7 +351,8 @@ class ReferenceData:
         encoded = json.dumps(
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
-        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        self._fingerprint_cache = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        return self._fingerprint_cache
 
     def _baseline_payload(self) -> dict[str, Any] | None:
         """Содержимое таблицы базовой линии в каноническом виде."""

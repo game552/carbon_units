@@ -296,7 +296,11 @@ def job_shutdown_timeout() -> float:
 
 
 def history_retention_days() -> int:
-    """Глубина хранения истории, дни (``HISTORY_RETENTION_DAYS``; 0 — выкл.)."""
+    """Глубина хранения истории, дни (``HISTORY_RETENTION_DAYS``; 0 — выкл.).
+
+    0 отключает retention. Отсутствующее/битое/отрицательное значение даёт
+    значение по умолчанию.
+    """
     raw = os.environ.get(HISTORY_RETENTION_DAYS_ENV)
     if raw is None or raw.strip() == "":
         return DEFAULT_HISTORY_RETENTION_DAYS
@@ -304,6 +308,8 @@ def history_retention_days() -> int:
         value = int(raw)
     except ValueError:
         return DEFAULT_HISTORY_RETENTION_DAYS
+    if value == 0:
+        return 0
     return value if value > 0 else DEFAULT_HISTORY_RETENTION_DAYS
 
 

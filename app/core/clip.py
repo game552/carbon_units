@@ -39,7 +39,7 @@ from rasterio.windows import Window, from_bounds
 from shapely.geometry import box
 from shapely.geometry.base import BaseGeometry
 
-from app.core import coverage, download, mosaic, settings
+from app.core import catalog, coverage, download, mosaic, settings
 from app.core.geometry import load_polygon, validate_aoi_id
 from app.core.tiles import crosses_antimeridian
 from app.db import repository
@@ -81,12 +81,8 @@ logger = logging.getLogger(__name__)
 
 
 def _sha256_file(path: Path) -> tuple[str, int]:
-    """SHA-256 и размер файла потоком (без загрузки целиком в память)."""
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest(), path.stat().st_size
+    """SHA-256 и размер файла потоком (с кэшем по stat)."""
+    return catalog.sha256_file_with_size(path)
 
 
 def _resolve_base(data_dir: str | os.PathLike[str] | None) -> Path:
@@ -1395,18 +1391,53 @@ def materialize_modis(
         item_paths: list[Path] = []
         reference: dict[str, Any] | None = None
         for asset in download.MODIS_ASSETS:
-            array, transform, crs, dtype, reference, href = _read_modis_asset(
-                item_id,
-                asset,
-                base_hrefs[asset],
-                tile_key,
-                bbox,
-                reference,
-            )
-
             path = modis_dir / f"{item_id}_{asset}.tif"
-            reused = _valid_existing(path)
+            reused = False
+            if _valid_existing(path):
+                try:
+                    with rasterio.open(path) as src:
+                        ex_crs = src.crs
+                        ex_transform = src.transform
+                        ex_shape = src.shape
+                        ex_dtype = src.dtypes[0]
+                        ex_href = str(
+                            src.tags().get("source_url") or base_hrefs[asset]
+                        )
+                    grid_ok = reference is None or (
+                        ex_crs == reference["crs"]
+                        and ex_shape == reference["shape"]
+                        and np.allclose(
+                            tuple(ex_transform)[:6],
+                            tuple(reference["transform"])[:6],
+                            atol=1e-6,
+                        )
+                    )
+                    if grid_ok:
+                        reused = True
+                        crs, transform, dtype, href = (
+                            ex_crs,
+                            ex_transform,
+                            ex_dtype,
+                            ex_href,
+                        )
+                        if reference is None:
+                            reference = {
+                                "crs": ex_crs,
+                                "shape": ex_shape,
+                                "transform": ex_transform,
+                            }
+                except rasterio.errors.RasterioIOError:
+                    reused = False
+
             if not reused:
+                array, transform, crs, dtype, reference, href = _read_modis_asset(
+                    item_id,
+                    asset,
+                    base_hrefs[asset],
+                    tile_key,
+                    bbox,
+                    reference,
+                )
                 _write_raster(
                     path,
                     array,

@@ -157,6 +157,39 @@ def test_open_remote_applies_gdal_timeouts(monkeypatch):
     assert captured["CPL_VSIL_CURL_USE_HEAD"] == "NO"
 
 
+def test_open_remote_retries_transient_format_error(monkeypatch):
+    """Не-404 сбой открытия COG повторяется один раз (CEDA 500/HTML)."""
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "1")
+    calls = {"n": 0}
+
+    class _FakeEnv:
+        def __init__(self, **options):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    opened = object()
+
+    def fake_open(vsi):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise download.rasterio.errors.RasterioIOError(
+                "not recognized as being in a supported file format"
+            )
+        return opened
+
+    monkeypatch.setattr(download.rasterio, "Env", _FakeEnv)
+    monkeypatch.setattr(download.rasterio, "open", fake_open)
+    monkeypatch.setattr(download.time, "sleep", lambda seconds: None)
+
+    assert download.open_remote("https://blob.example/x.tif") is opened
+    assert calls["n"] == 2
+
+
 def test_network_disabled_raises_without_http(monkeypatch):
     """При DOWNLOAD_ENABLED=0 сеть не вызывается, поднимается DownloadError."""
     monkeypatch.setenv("DOWNLOAD_ENABLED", "0")
@@ -205,6 +238,8 @@ def test_href_candidates_include_mirrors(monkeypatch):
     assert candidates == [
         [
             "https://dap.ceda.ac.uk/neodc/esacci/biomass/data/agb/maps/v7.0/"
+            "geotiff/2019/N60E030_ESACCI-BIOMASS-L4-AGB-MERGED-100m-2019-fv7.0.tif",
+            "https://data.ceda.ac.uk/neodc/esacci/biomass/data/agb/maps/v7.0/"
             "geotiff/2019/N60E030_ESACCI-BIOMASS-L4-AGB-MERGED-100m-2019-fv7.0.tif",
             "https://a.example/2019/N60E030_AGB.tif",
             "https://b.example/2019/N60E030_AGB.tif",

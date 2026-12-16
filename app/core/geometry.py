@@ -233,18 +233,59 @@ def pixel_areas_ha(
     row_off, col_off, rows, cols = window
 
     rows_per_chunk = max(1, _PIXEL_AREA_CHUNK_PIXELS // max(1, cols))
+    boundary = polygon_eq.boundary
     row = row_off
     row_end = row_off + rows
     while row < row_end:
         chunk_rows = min(rows_per_chunk, row_end - row)
-        pixel_polygons_eq = _pixel_polygons_eq(
+        coords = _pixel_corners_eq(
             transform, row, col_off, chunk_rows, cols, raster_crs, equal_area
         )
-        intersections = shapely.intersection(pixel_polygons_eq, polygon_eq)
-        areas = shapely.area(intersections).reshape(chunk_rows, cols) / _M2_PER_HA
-        out[row : row + chunk_rows, col_off : col_off + cols] = areas
+        areas_ha = _chunk_pixel_areas_ha(coords, polygon_eq, boundary)
+        out[row : row + chunk_rows, col_off : col_off + cols] = areas_ha.reshape(
+            chunk_rows, cols
+        )
         row += chunk_rows
     return out
+
+
+def _chunk_pixel_areas_ha(
+    coords: np.ndarray, polygon_eq: BaseGeometry, boundary: BaseGeometry
+) -> np.ndarray:
+    """Площади пикселей чанка: внутренние без shapely, граничные — точно."""
+    count = coords.shape[0]
+    if count == 0:
+        return np.zeros(0, dtype=float)
+    centers = coords.mean(axis=1)
+    points = shapely.points(centers[:, 0], centers[:, 1])
+    center_inside = shapely.contains_xy(polygon_eq, centers[:, 0], centers[:, 1])
+    dist_to_boundary = shapely.distance(points, boundary)
+    radius = np.sqrt(
+        ((coords - centers[:, None, :]) ** 2).sum(axis=2)
+    ).max(axis=1)
+    tolerance = 1e-9
+    interior = center_inside & (dist_to_boundary > radius + tolerance)
+    possibly_intersect = center_inside | (
+        dist_to_boundary <= radius + tolerance
+    )
+
+    areas_ha = np.zeros(count, dtype=float)
+    if np.any(interior):
+        inner = coords[interior]
+        x = inner[:, :, 0]
+        y = inner[:, :, 1]
+        next_x = np.roll(x, -1, axis=1)
+        next_y = np.roll(y, -1, axis=1)
+        areas_ha[interior] = (
+            0.5 * np.abs(np.sum(x * next_y - next_x * y, axis=1)) / _M2_PER_HA
+        )
+
+    boundary_idx = np.flatnonzero(possibly_intersect & ~interior)
+    if boundary_idx.size:
+        pixel_polygons = shapely.polygons(coords[boundary_idx])
+        intersections = shapely.intersection(pixel_polygons, polygon_eq)
+        areas_ha[boundary_idx] = shapely.area(intersections) / _M2_PER_HA
+    return areas_ha
 
 
 def _pixel_area_cache_clear() -> None:
@@ -322,7 +363,7 @@ def _candidate_window(
     return row_off, col_off, row_end - row_off, col_end - col_off
 
 
-def _pixel_polygons_eq(
+def _pixel_corners_eq(
     transform: Affine,
     row_off: int,
     col_off: int,
@@ -330,8 +371,8 @@ def _pixel_polygons_eq(
     cols: int,
     raster_crs: CRS,
     equal_area: CRS,
-) -> shapely.Geometry:
-    """Строит пиксельные полигоны окна, перепроецированные в равновеликую."""
+) -> np.ndarray:
+    """Четыре угла пикселей окна в равновеликой проекции: форма (N, 4, 2)."""
     row_index, col_index = np.meshgrid(
         np.arange(row_off, row_off + rows),
         np.arange(col_off, col_off + cols),
@@ -340,7 +381,6 @@ def _pixel_polygons_eq(
     col_index = col_index.ravel()
     row_index = row_index.ravel()
 
-    # Четыре угла пикселя через аффинное преобразование; форма (4, N).
     corner_offsets = [(0, 0), (1, 0), (1, 1), (0, 1)]
     xs = np.empty((len(corner_offsets), col_index.size))
     ys = np.empty_like(xs)
@@ -350,14 +390,11 @@ def _pixel_polygons_eq(
         xs[index] = transform.c + transform.a * col + transform.b * row
         ys[index] = transform.f + transform.d * col + transform.e * row
 
-    source = raster_crs
-    if not source.equals(equal_area):
-        transformer = Transformer.from_crs(source, equal_area, always_xy=True)
+    if not raster_crs.equals(equal_area):
+        transformer = Transformer.from_crs(raster_crs, equal_area, always_xy=True)
         xs, ys = transformer.transform(xs, ys)
 
-    # (4, N, 2) → (N, 4, 2): по одной замкнутой четвёрке углов на пиксель.
-    coords = np.stack([xs, ys], axis=-1).transpose(1, 0, 2)
-    return shapely.polygons(coords)
+    return np.stack([xs, ys], axis=-1).transpose(1, 0, 2)
 
 
 def split_by_aoi(

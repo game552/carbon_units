@@ -1193,12 +1193,10 @@ def _read_csv_rows(path: Path) -> list[dict[str, str]]:
 
 
 def _file_sha256(path: Path) -> str:
-    """SHA-256 файла (потоком, без загрузки целиком в память)."""
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    """SHA-256 файла (потоком, с кэшем по stat)."""
+    from app.core.catalog import sha256_file
+
+    return sha256_file(path)
 
 
 def _load_geometry_by_aoi(path: Path) -> dict[str, dict]:

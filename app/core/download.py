@@ -41,6 +41,12 @@ CCI_URL_TEMPLATE = (
     "https://dap.ceda.ac.uk/neodc/esacci/biomass/data/agb/maps/v7.0/"
     "geotiff/{year}/{tile}_ESACCI-BIOMASS-L4-{role}-MERGED-100m-{year}-fv7.0.tif"
 )
+# Тот же файл на альтернативном хосте CEDA: dap.ceda.ac.uk иногда отвечает
+# 500 на Range-запросы, из-за чего GDAL не может открыть COG.
+CCI_ALTERNATE_URL_TEMPLATE = (
+    "https://data.ceda.ac.uk/neodc/esacci/biomass/data/agb/maps/v7.0/"
+    "geotiff/{year}/{tile}_ESACCI-BIOMASS-L4-{role}-MERGED-100m-{year}-fv7.0.tif"
+)
 GFC_URL_TEMPLATE = (
     "https://storage.googleapis.com/earthenginepartners-hansen/GFC-2025-v1.13/"
     "Hansen_GFC-2025-v1.13_{role}_{tile}.tif"
@@ -368,18 +374,32 @@ def gdal_timeout_env() -> dict[str, str]:
 
 
 def open_remote(url: str) -> rasterio.DatasetReader:
-    """Открывает удалённый COG через GDAL ``/vsicurl/`` (без скачивания целиком)."""
+    """Открывает удалённый COG через GDAL ``/vsicurl/`` (без скачивания целиком).
+
+    Не-404 сбой пробуется ещё раз: CEDA периодически отвечает 500/пустым
+    телом на Range-запрос, и GDAL сообщает «not recognized as supported
+    file format».
+    """
     ensure_network_enabled()
     vsi = url if url.startswith("/vsicurl/") else "/vsicurl/" + url
-    try:
-        with rasterio.Env(**gdal_timeout_env()):
-            return rasterio.open(vsi)
-    except rasterio.errors.RasterioIOError as exc:
-        # GDAL отдаёт 404 текстом: различаем «тайла нет» от прочих сбоев,
-        # чтобы clip мог переключить зеркало/зонд и не врать общим текстом.
-        if "404" in str(exc):
-            raise TileNotFound(f"ресурс не найден (HTTP 404): {url}: {exc}") from exc
-        raise DownloadError(f"не удалось открыть удалённый растр {url}: {exc}") from exc
+    last_error: rasterio.errors.RasterioIOError | None = None
+    for attempt in range(2):
+        try:
+            with rasterio.Env(**gdal_timeout_env()):
+                return rasterio.open(vsi)
+        except rasterio.errors.RasterioIOError as exc:
+            # GDAL отдаёт 404 текстом: различаем «тайла нет» от прочих сбоев,
+            # чтобы clip мог переключить зеркало/зонд и не врать общим текстом.
+            if "404" in str(exc):
+                raise TileNotFound(
+                    f"ресурс не найден (HTTP 404): {url}: {exc}"
+                ) from exc
+            last_error = exc
+            if attempt == 0:
+                time.sleep(0.5)
+    raise DownloadError(
+        f"не удалось открыть удалённый растр {url}: {last_error}"
+    ) from last_error
 
 
 def _next_modis_link(payload: Mapping[str, Any]) -> Mapping[str, Any] | None:

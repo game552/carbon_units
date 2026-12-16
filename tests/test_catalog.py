@@ -83,9 +83,23 @@ def test_select_aoi_switches_scope(catalog: pd.DataFrame) -> None:
 
 @pytest.mark.requires_data
 def test_sha256_file(catalog_row: pd.Series, data_dir: Path) -> None:
-    """Потоковый расчёт SHA-256 одного файла совпадает с каталогом."""
-    path = data_dir / str(catalog_row["relative_path"])
+    """SHA-256 файла совпадает с записью каталога."""
+    path = data_dir / catalog_row["relative_path"]
     assert sha256_file(path) == catalog_row["sha256"]
+
+
+def test_sha256_cache_recomputes_after_file_change(tmp_path: Path) -> None:
+    """Кэш хэшей учитывает изменение файла."""
+    from app.core.catalog import sha256_file_with_size
+
+    path = tmp_path / "changing.bin"
+    path.write_bytes(b"first")
+    first_hash, first_size = sha256_file_with_size(path)
+    assert (first_hash, first_size) == (sha256_file_with_size(path))
+    path.write_bytes(b"second-longer")
+    second_hash, second_size = sha256_file_with_size(path)
+    assert second_size != first_size
+    assert second_hash != first_hash
 
 
 @pytest.mark.requires_data
