@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status as http_status
@@ -33,6 +34,12 @@ logger = logging.getLogger(__name__)
 
 # Общий текст для неожидаемых сбоев: наружу не уходят трейсбеки.
 INTERNAL_ERROR = "внутренняя ошибка расчёта"
+
+# Проверка лимитов и вставка задания — одна критическая секция процесса,
+# чтобы параллельные запросы не обходили лимит очереди.
+# shortcut: блокировка в пределах одного процесса; при нескольких воркерах
+# API понадобится атомарная транзакция/блокировка в БД.
+_ASYNC_QUEUE_LOCK = threading.Lock()
 
 
 @router.post(
@@ -102,24 +109,25 @@ def start_calculation_async(
             status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="воркер заданий выключен (JOB_WORKER_ENABLED=0)",
         )
-    if repository.count_pending_jobs(session=session) >= settings.max_queued_jobs():
-        raise HTTPException(
-            status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="очередь заданий переполнена, попробуйте позже",
+    with _ASYNC_QUEUE_LOCK:
+        if repository.count_pending_jobs(session=session) >= settings.max_queued_jobs():
+            raise HTTPException(
+                status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="очередь заданий переполнена, попробуйте позже",
+            )
+        if repository.count_pending_jobs(
+            session=session, session_hash=session_hash
+        ) >= settings.max_queued_jobs_per_session():
+            raise HTTPException(
+                status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="слишком много активных заданий для этой сессии",
+            )
+        job = repository.create_job(
+            payload.model_dump(mode="json"),
+            session=session,
+            session_hash=session_hash,
         )
-    if repository.count_pending_jobs(
-        session=session, session_hash=session_hash
-    ) >= settings.max_queued_jobs_per_session():
-        raise HTTPException(
-            status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="слишком много активных заданий для этой сессии",
-        )
-    job = repository.create_job(
-        payload.model_dump(mode="json"),
-        session=session,
-        session_hash=session_hash,
-    )
-    session.commit()
+        session.commit()
     return JobCreated(job_id=job["job_id"], status=job["status"])
 
 

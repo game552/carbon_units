@@ -903,12 +903,13 @@ def _build_uncertainty(
 def _methodology_info(methodology: Any = None) -> MethodologyInfo:
     """Тексты методики под контракт 1.2 с фактическими CF и годами.
 
-    ``parameters.csv`` может задавать другой CF_AGB или годы горизонта, чем
-    значения по умолчанию; тексты не должны закреплять «CF = 0,47» жёстко.
+    ``parameters.csv`` может задавать другой CF_AGB, LK или годы горизонта,
+    чем значения по умолчанию; тексты берут фактические значения.
     """
     return MethodologyInfo(
         **methodology_info(
             cf_agb=getattr(methodology, "cf_agb", None),
+            lk=getattr(methodology, "lk", None),
             history_start_year=getattr(methodology, "history_start_year", None),
             history_end_year=getattr(methodology, "history_end_year", None),
             scenario_end_year=getattr(methodology, "scenario_end_year", None),

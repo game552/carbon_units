@@ -346,20 +346,6 @@ def _request_hash(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _commit_external(session: Any) -> None:
-    """Отпускает write-lock после провенанса тайла/года (SQLite, async)."""
-    if session is None:
-        return
-    try:
-        session.commit()
-    except Exception as exc:  # провенанс не должен ронять расчёт
-        logger.warning("не удалось закоммитить провенанс фрагмента: %s", exc)
-        try:
-            session.rollback()
-        except Exception:
-            pass
-
-
 def _record(
     session: Any,
     *,
@@ -559,7 +545,6 @@ def _materialize_cci_one(
                     ),
                 )
             paths.append(path)
-            _commit_external(session)
             continue
 
         if not settings.cci_license_accepted():
@@ -631,7 +616,6 @@ def _materialize_cci_one(
                 ),
             )
         paths.append(path)
-        _commit_external(session)
     return paths
 
 
@@ -675,7 +659,6 @@ def _record_existing_cci(
                     {"years": [year], "version": CCI_VERSION},
                 ),
             )
-    _commit_external(session)
 
 
 def _merge_cci(
@@ -882,7 +865,6 @@ def _materialize_gfc_one(
                     {"version": GFC_VERSION},
                 ),
             )
-        _commit_external(session)
         return path
 
     download.ensure_network_enabled()
@@ -929,7 +911,6 @@ def _materialize_gfc_one(
                 {"version": GFC_VERSION},
             ),
         )
-    _commit_external(session)
     return path
 
 
@@ -968,7 +949,6 @@ def _record_existing_gfc(
                     {"version": GFC_VERSION},
                 ),
             )
-    _commit_external(session)
 
 
 def _merge_gfc(
@@ -1106,6 +1086,9 @@ def _iso_date(value: Any, *, end: bool) -> str:
 
 _MODIS_ITEM_DATE_RE = re.compile(r"^MCD64A1\.A(\d{4})(\d{3})\.")
 
+# id айтема из удалённого STAC используется как имя файла: только безопасные символы.
+_MODIS_ITEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
 
 def _modis_item_date(item_id: str) -> date | None:
     """Дата айтема MODIS из ``MCD64A1.A<год><день года>`` (или ``None``)."""
@@ -1231,7 +1214,6 @@ def _record_existing_modis(
                 {"dates": [item_id], "version": MODIS_VERSION},
             ),
         )
-    _commit_external(session)
 
 
 def _modis_item_tile(item_id: str) -> str | None:
@@ -1380,7 +1362,10 @@ def materialize_modis(
     written: list[Path] = []
 
     for item in items:
-        item_id = str(item["id"])
+        item_id = str(item.get("id", ""))
+        if not _MODIS_ITEM_RE.match(item_id):
+            logger.warning("MODIS: пропущен айтем с недопустимым id: %r", item_id)
+            continue
         item_tile = _modis_item_tile(item_id) or tile_key
         assets = item.get("assets", {})
         base_hrefs = {
@@ -1477,7 +1462,6 @@ def materialize_modis(
                 ),
             )
             item_paths.append(path)
-            _commit_external(session)
         written.extend(item_paths)
 
     return written

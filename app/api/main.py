@@ -78,12 +78,15 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 # Поток не успел завершиться: помечаем задание failed, а не
                 # queued — иначе после рестарта оно выполнилось бы повторно.
                 try:
-                    repository.finish_job(job_id, error="остановка сервиса")
-                    logger.warning(
-                        "задание %s не завершилось за %s с; помечено failed",
-                        job_id,
-                        settings.job_shutdown_timeout(),
+                    finished = repository.finish_job(
+                        job_id, error="остановка сервиса"
                     )
+                    if finished is not None:
+                        logger.warning(
+                            "задание %s не завершилось за %s с; помечено failed",
+                            job_id,
+                            settings.job_shutdown_timeout(),
+                        )
                 except Exception:
                     logger.exception(
                         "не удалось пометить задание %s failed при остановке", job_id
@@ -153,7 +156,7 @@ def run_once(session_factory=None, state: _WorkerState | None = None) -> bool:
             report = calculate_and_save(payload, session, **options)
             status = getattr(report, "status", None)
             failed = getattr(status, "value", status) == "failed"
-            repository.finish_job(
+            finished = repository.finish_job(
                 job["job_id"],
                 calc_id=str(report.calc_id),
                 error=(
@@ -164,17 +167,25 @@ def run_once(session_factory=None, state: _WorkerState | None = None) -> bool:
                 else None,
                 session=session,
             )
-            session.commit()
+            if finished is None:
+                # Задание уже завершено другим владельцем (остановка сервиса):
+                # не сохраняем расчёт, иначе статус и результат разойдутся.
+                session.rollback()
+            else:
+                session.commit()
         except Exception as exc:  # сбой задания не должен ронять воркер
             session.rollback()
             logger.exception("задание %s завершилось ошибкой", job["job_id"])
             # В БД — короткая причина без путей/SAS; полный текст в логе.
-            repository.finish_job(
+            finished = repository.finish_job(
                 job["job_id"],
                 error=short_reason(str(exc) or repr(exc)),
                 session=session,
             )
-            session.commit()
+            if finished is None:
+                session.rollback()
+            else:
+                session.commit()
         finally:
             if state is not None:
                 state.current_job_id = None

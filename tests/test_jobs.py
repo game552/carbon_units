@@ -115,6 +115,29 @@ def test_claim_finish_and_requeue(session_factory, payload) -> None:
         assert again["started_at"] is None
 
 
+def test_finish_job_is_conditional_on_running(session_factory, payload) -> None:
+    """Повторное завершение уже терминального задания статус не переворачивает."""
+    with session_factory() as session:
+        job = repository.create_job(payload, session=session)
+        session.commit()
+        repository.claim_next_job(session=session)
+        session.commit()
+        first = repository.finish_job(
+            job["job_id"], error="остановка сервиса", session=session
+        )
+        session.commit()
+        assert first is not None and first["status"] == "failed"
+
+        second = repository.finish_job(
+            job["job_id"], calc_id=str(uuid4()), session=session
+        )
+        session.commit()
+        assert second is None
+        got = repository.get_job(job["job_id"], session=session)
+    assert got["status"] == "failed"
+    assert got["calc_id"] is None
+
+
 def test_run_once_empty_queue(session_factory) -> None:
     """Пустая очередь: ``run_once`` возвращает False."""
     assert api_main.run_once(session_factory=session_factory) is False
