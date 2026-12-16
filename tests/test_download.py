@@ -190,6 +190,54 @@ def test_open_remote_retries_transient_format_error(monkeypatch):
     assert calls["n"] == 2
 
 
+def test_open_remote_retries_with_exponential_backoff(monkeypatch):
+    """5xx/сетевые сбои повторяются с растущей паузой; 404 — сразу."""
+    monkeypatch.setenv("DOWNLOAD_MAX_ATTEMPTS", "3")
+    monkeypatch.setenv("DOWNLOAD_RETRY_DELAY", "0.5")
+    sleeps: list[float] = []
+    calls = {"n": 0}
+
+    class _FakeEnv:
+        def __init__(self, **options):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_open(vsi):
+        calls["n"] += 1
+        raise download.rasterio.errors.RasterioIOError(
+            "HTTP response code: 503"
+        )
+
+    monkeypatch.setattr(download.rasterio, "Env", _FakeEnv)
+    monkeypatch.setattr(download.rasterio, "open", fake_open)
+    monkeypatch.setattr(download.time, "sleep", sleeps.append)
+
+    with pytest.raises(download.DownloadError, match="503"):
+        download.open_remote("https://blob.example/flaky.tif")
+    assert calls["n"] == 3
+    assert sleeps == [0.5, 1.0]
+
+    calls["n"] = 0
+    sleeps.clear()
+
+    def fake_404(vsi):
+        calls["n"] += 1
+        raise download.rasterio.errors.RasterioIOError(
+            "HTTP response code: 404"
+        )
+
+    monkeypatch.setattr(download.rasterio, "open", fake_404)
+    with pytest.raises(download.TileNotFound):
+        download.open_remote("https://blob.example/missing.tif")
+    assert calls["n"] == 1
+    assert sleeps == []
+
+
 def test_network_disabled_raises_without_http(monkeypatch):
     """При DOWNLOAD_ENABLED=0 сеть не вызывается, поднимается DownloadError."""
     monkeypatch.setenv("DOWNLOAD_ENABLED", "0")

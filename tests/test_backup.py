@@ -111,7 +111,10 @@ def test_restore_backup_replaces_db_and_removes_wal(tmp_path: Path) -> None:
     wal.write_bytes(b"old-wal")
     shm.write_bytes(b"old-shm")
 
-    restored = restore_db.restore_backup(target, source)
+    # Без --force существующая БД не перезаписывается.
+    assert restore_db.main(["--backup", str(target), "--db", str(source)]) == 2
+
+    restored = restore_db.restore_backup(target, source, force=True)
 
     assert restored == source
     assert not wal.exists() and not shm.exists()
@@ -119,8 +122,28 @@ def test_restore_backup_replaces_db_and_removes_wal(tmp_path: Path) -> None:
         ids = [row[0] for row in conn.execute("SELECT id FROM calc ORDER BY id")]
         assert ids == [1]
     assert (
-        restore_db.main(["--backup", str(target), "--db", str(source)]) == 0
+        restore_db.main(
+            ["--backup", str(target), "--db", str(source), "--force"]
+        )
+        == 0
     )
+
+
+def test_restore_backup_refuses_locked_db(tmp_path: Path) -> None:
+    from scripts import restore_db
+
+    source = tmp_path / "app.db"
+    _make_app_db_with_rows(source)
+    target = backup_db.backup_database(source, tmp_path / "backups")
+
+    conn = sqlite3.connect(source)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        with pytest.raises(RuntimeError, match="занята"):
+            restore_db.restore_backup(target, source, force=True)
+    finally:
+        conn.rollback()
+        conn.close()
 
 
 def test_restore_backup_missing_file_returns_error(tmp_path: Path) -> None:

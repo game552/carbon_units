@@ -1113,6 +1113,18 @@ def _prepare_remote_parts(
             removed = remote_part._cleanup_stale_requests()
             if removed:
                 logger.info("очищено устаревших каталогов запросов: %s", len(removed))
+                try:
+                    deleted = repository.delete_data_fragments(
+                        [path.name for path in removed], session=session
+                    )
+                    if deleted:
+                        logger.info(
+                            "удалено устаревших записей провенанса: %s", deleted
+                        )
+                except Exception:
+                    logger.warning(
+                        "не удалось удалить провенанс удалённых каталогов запросов"
+                    )
         except Exception:
             logger.warning("не удалось очистить устаревшие каталоги запросов")
     for piece in pieces:

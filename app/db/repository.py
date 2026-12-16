@@ -25,7 +25,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.db import models, normalize
 from app.db.session import get_default_session_factory
@@ -355,7 +355,9 @@ def list_calcs(
         raise ValueError(f"недопустимый статус: {status!r}")
 
     with _session_scope(session, write=False) as (sess, _owned):
-        stmt = select(models.CalcResult)
+        stmt = select(models.CalcResult).options(
+            defer(models.CalcResult.report_json)
+        )
         count_stmt = select(func.count()).select_from(models.CalcResult)
         if status is not None:
             stmt = stmt.where(models.CalcResult.status == status)
@@ -1098,6 +1100,22 @@ def source_exists(source_id: str, session: Session | None = None) -> bool:
         return sess.get(models.Source, source_id) is not None
 
 
+def delete_data_fragments(
+    request_hashes: Iterable[str], session: Session | None = None
+) -> int:
+    """Удаляет провенанс фрагментов для перечисленных ``request_hash``."""
+    hashes = [str(value) for value in request_hashes if value]
+    if not hashes:
+        return 0
+    with _session_scope(session) as (sess, _owned):
+        result = sess.execute(
+            delete(models.DataFragment).where(
+                models.DataFragment.request_hash.in_(hashes)
+            )
+        )
+        return int(result.rowcount or 0)
+
+
 def upsert_data_fragment(
     fragment: Mapping[str, Any], session: Session | None = None
 ) -> dict:
@@ -1645,19 +1663,21 @@ def ensure_reference_data(
 JOB_STATUSES = frozenset({"queued", "running", "ok", "failed"})
 
 
-def _job_row_to_dict(row: models.Job) -> dict:
+def _job_row_to_dict(row: models.Job, *, include_request: bool = True) -> dict:
     """ORM-строка задания -> словарь для API."""
-    return {
+    result = {
         "job_id": row.job_id,
         "status": row.status,
         "session_hash": row.session_hash,
-        "request_json": row.request_json,
         "calc_id": row.calc_id,
         "error": row.error,
         "created_at": row.created_at,
         "started_at": row.started_at,
         "finished_at": row.finished_at,
     }
+    if include_request:
+        result["request_json"] = row.request_json
+    return result
 
 
 def create_job(
@@ -1710,6 +1730,7 @@ def list_jobs(
     with _session_scope(session, write=False) as (sess, _owned):
         stmt = (
             select(models.Job)
+            .options(defer(models.Job.request_json))
             .order_by(models.Job.created_at.desc(), models.Job.job_id.desc())
             .limit(limit)
             .offset(offset)
@@ -1721,7 +1742,9 @@ def list_jobs(
             count_stmt = count_stmt.where(owner_filter)
         rows = list(sess.scalars(stmt).all())
         total = sess.scalar(count_stmt) or 0
-        return [_job_row_to_dict(row) for row in rows], int(total)
+        return [
+            _job_row_to_dict(row, include_request=False) for row in rows
+        ], int(total)
 
 
 def count_pending_jobs(
@@ -1820,11 +1843,13 @@ def requeue_running(session: Session | None = None) -> int:
 
 
 def prune_history(days: int, session: Session | None = None) -> dict:
-    """Удаляет завершённые задания и расчёты старше ``days`` дней (retention).
+    """Удаляет старые задания, расчёты и провенанс фрагментов (retention).
 
     Задания ``queued``/``running`` не трогаются: активную работу нельзя
     потерять. Дочерние ``calc_*`` удаляются каскадом (``ON DELETE CASCADE``).
-    Оба удаления выполняются в одной транзакции; возвращаются счётчики.
+    Строки ``data_fragment`` старше ``days`` удаляются вместе с историей,
+    чтобы провенанс не ссылался на давно удалённые файлы кэша.
+    Все удаления выполняются в одной транзакции; возвращаются счётчики.
     """
     if days <= 0:
         raise ValueError("days должен быть положительным")
@@ -1839,7 +1864,16 @@ def prune_history(days: int, session: Session | None = None) -> dict:
         calcs = sess.execute(
             delete(models.Calc).where(models.Calc.created_at < cutoff)
         ).rowcount or 0
-        return {"jobs": int(jobs), "calcs": int(calcs)}
+        fragments = sess.execute(
+            delete(models.DataFragment).where(
+                models.DataFragment.created_at < cutoff
+            )
+        ).rowcount or 0
+        return {
+            "jobs": int(jobs),
+            "calcs": int(calcs),
+            "fragments": int(fragments),
+        }
 
 
 __all__ = [
@@ -1853,6 +1887,7 @@ __all__ = [
     "compute_input_hash",
     "count_pending_jobs",
     "create_job",
+    "delete_data_fragments",
     "ensure_reference_data",
     "find_by_input_hash",
     "finish_job",

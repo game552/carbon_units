@@ -15,6 +15,10 @@
   принимайте лицензию осознанно, а не по умолчанию.
 * ``DOWNLOAD_TIMEOUT`` — таймаут HTTP/TIFF-запросов в секундах
   (по умолчанию ``60``).
+* ``DOWNLOAD_MAX_ATTEMPTS`` — число попыток открыть/прочитать удалённый
+  растр при 5xx/сетевых сбоях (по умолчанию ``3``).
+* ``DOWNLOAD_RETRY_DELAY`` — базовая пауза перед повтором, секунды
+  (по умолчанию ``1``; растёт экспоненциально).
 * ``REQUESTS_DIR`` — корень материализованных окон под запросы
   (по умолчанию ``var/requests``).
 * ``REMOTE_MAX_AREA_HA`` — максимальная площадь одной синтетической части
@@ -66,6 +70,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 DOWNLOAD_ENABLED_ENV = "DOWNLOAD_ENABLED"
 CCI_LICENSE_ACCEPTED_ENV = "CCI_LICENSE_ACCEPTED"
 DOWNLOAD_TIMEOUT_ENV = "DOWNLOAD_TIMEOUT"
+DOWNLOAD_MAX_ATTEMPTS_ENV = "DOWNLOAD_MAX_ATTEMPTS"
+DOWNLOAD_RETRY_DELAY_ENV = "DOWNLOAD_RETRY_DELAY"
 REQUESTS_DIR_ENV = "REQUESTS_DIR"
 REMOTE_MAX_AREA_HA_ENV = "REMOTE_MAX_AREA_HA"
 REMOTE_MAX_PARTS_ENV = "REMOTE_MAX_PARTS"
@@ -109,6 +115,8 @@ DEFAULT_MODIS_PROVIDER_ORDER = ("planetary_computer", "custom", "constructed")
 
 # Значения по умолчанию.
 DEFAULT_DOWNLOAD_TIMEOUT = 60.0
+DEFAULT_DOWNLOAD_MAX_ATTEMPTS = 3
+DEFAULT_DOWNLOAD_RETRY_DELAY = 1.0
 DEFAULT_REQUESTS_DIR = _REPO_ROOT / "var" / "requests"
 DEFAULT_REMOTE_MAX_AREA_HA = 20000.0
 DEFAULT_REMOTE_MAX_PARTS = 4
@@ -163,6 +171,20 @@ def download_timeout() -> float:
     except ValueError:
         return DEFAULT_DOWNLOAD_TIMEOUT
     return value if value > 0 else DEFAULT_DOWNLOAD_TIMEOUT
+
+
+def download_max_attempts() -> int:
+    """Число попыток сетевого открытия/чтения растра (``DOWNLOAD_MAX_ATTEMPTS``)."""
+    return _env_positive_int(
+        DOWNLOAD_MAX_ATTEMPTS_ENV, DEFAULT_DOWNLOAD_MAX_ATTEMPTS
+    )
+
+
+def download_retry_delay() -> float:
+    """Базовая пауза перед повтором загрузки, секунды (``DOWNLOAD_RETRY_DELAY``)."""
+    return _env_positive_float(
+        DOWNLOAD_RETRY_DELAY_ENV, DEFAULT_DOWNLOAD_RETRY_DELAY
+    )
 
 
 def _env_positive_float(name: str, default: float) -> float:
@@ -377,6 +399,8 @@ __all__ = [
     "CCI_PROVIDER_ORDER_ENV",
     "CCI_URL_MIRRORS_ENV",
     "DEFAULT_CCI_PROVIDER_ORDER",
+    "DEFAULT_DOWNLOAD_MAX_ATTEMPTS",
+    "DEFAULT_DOWNLOAD_RETRY_DELAY",
     "DEFAULT_DOWNLOAD_TIMEOUT",
     "DEFAULT_GFC_PROVIDER_ORDER",
     "DEFAULT_HISTORY_RETENTION_DAYS",
@@ -397,6 +421,8 @@ __all__ = [
     "SESSION_COOKIE_SECURE_ENV",
     "SESSION_SECRET_ENV",
     "SESSION_TTL_SECONDS_ENV",
+    "DOWNLOAD_MAX_ATTEMPTS_ENV",
+    "DOWNLOAD_RETRY_DELAY_ENV",
     "DOWNLOAD_TIMEOUT_ENV",
     "GFC_PROVIDER_ORDER_ENV",
     "GFC_URL_MIRRORS_ENV",
@@ -419,6 +445,8 @@ __all__ = [
     "cci_provider_order",
     "cci_url_mirrors",
     "download_enabled",
+    "download_max_attempts",
+    "download_retry_delay",
     "download_timeout",
     "env_list",
     "gfc_provider_order",

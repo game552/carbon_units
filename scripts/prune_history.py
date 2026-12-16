@@ -4,9 +4,9 @@
     .venv/Scripts/python.exe scripts/prune_history.py --days 90 --dry-run
     .venv/Scripts/python.exe scripts/prune_history.py --days 90 --apply
 
-Удаляет завершённые задания (``ok``/``failed``) и ``calc`` старше N дней
-(дочерние ``calc_*`` уходят по CASCADE). Задания ``queued``/``running`` не
-трогаются. По умолчанию ничего не удаляет, пока не указан ``--apply``;
+Удаляет завершённые задания (``ok``/``failed``), ``calc`` и провенанс
+``data_fragment`` старше N дней (дочерние ``calc_*`` уходят по CASCADE).
+Задания ``queued``/``running`` не трогаются. По умолчанию ничего не удаляет, пока не указан ``--apply``;
 без флага показывается только количество. Таблицы не создаются: схему
 готовит ``alembic upgrade head``.
 """
@@ -57,7 +57,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     reset_default_engine()
 
     tables = set(inspect(get_default_engine()).get_table_names())
-    if not {"calc", "job"} <= tables:
+    if not {"calc", "job", "data_fragment"} <= tables:
         print(
             "таблицы истории не найдены; примените миграции: alembic upgrade head",
             file=sys.stderr,
@@ -66,7 +66,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.apply:
         result = repository.prune_history(args.days)
-        print(f"удалено: расчётов={result['calcs']}, заданий={result['jobs']}")
+        print(
+            f"удалено: расчётов={result['calcs']}, заданий={result['jobs']}, "
+            f"фрагментов={result['fragments']}"
+        )
         return 0
 
     cutoff = models.utcnow() - timedelta(days=args.days)
@@ -85,7 +88,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 models.Job.created_at < cutoff,
             )
         ) or 0
-    print(f"старше {args.days} дн.: расчётов={calcs}, заданий={jobs}")
+        fragments = session.scalar(
+            select(func.count())
+            .select_from(models.DataFragment)
+            .where(models.DataFragment.created_at < cutoff)
+        ) or 0
+    print(
+        f"старше {args.days} дн.: расчётов={calcs}, заданий={jobs}, "
+        f"фрагментов={fragments}"
+    )
     print("режим проверки: добавьте --apply, чтобы удалить")
     return 0
 

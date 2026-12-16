@@ -31,7 +31,9 @@ from app.db.session import RUNTIME_DIR, get_database_url  # noqa: E402
 SCAN_ENTRY_LIMIT = 5000
 
 
-def _dir_size_mb(path: Path) -> tuple[float, bool]:
+def _dir_size_mb(
+    path: Path, *, max_entries: int = SCAN_ENTRY_LIMIT
+) -> tuple[float, bool]:
     """Размер файла/каталога в МБ и признак обрыва обхода по лимиту записей."""
     if not path.exists():
         return 0.0, False
@@ -40,6 +42,7 @@ def _dir_size_mb(path: Path) -> tuple[float, bool]:
             return path.stat().st_size / (1024.0 * 1024.0), False
         except OSError:
             return 0.0, False
+    limit = max(1, int(max_entries))
     total = 0
     seen = 0
     stack = [path]
@@ -49,7 +52,7 @@ def _dir_size_mb(path: Path) -> tuple[float, bool]:
             with os.scandir(current) as entries:
                 for entry in entries:
                     seen += 1
-                    if seen > SCAN_ENTRY_LIMIT:
+                    if seen > limit:
                         return total / (1024.0 * 1024.0), True
                     try:
                         if entry.is_file(follow_symlinks=False):
@@ -105,6 +108,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--min-free-mb", type=float, default=200.0)
     parser.add_argument("--max-requests-mb", type=float, default=4096.0)
+    parser.add_argument(
+        "--max-requests-entries",
+        type=int,
+        default=SCAN_ENTRY_LIMIT,
+        help="лимит записей при обходе var/requests; при превышении — проблема",
+    )
     parser.add_argument("--max-failed-jobs", type=int, default=20)
     parser.add_argument(
         "--failed-window-hours",
@@ -130,7 +139,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             db_path, since_hours=args.failed_window_hours
         )
         free_mb = shutil.disk_usage(var_dir).free / (1024.0 * 1024.0)
-        requests_mb, requests_truncated = _dir_size_mb(var_dir / "requests")
+        requests_mb, requests_truncated = _dir_size_mb(
+            var_dir / "requests",
+            max_entries=args.max_requests_entries,
+        )
         backups_mb, _ = _dir_size_mb(var_dir / "backups")
         db_mb, _ = _dir_size_mb(db_path)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
@@ -138,7 +150,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     requests_label = (
-        f"{requests_mb:.1f} МБ (обход прерван на {SCAN_ENTRY_LIMIT} записях)"
+        f"{requests_mb:.1f} МБ (обход прерван на "
+        f"{max(1, args.max_requests_entries)} записях)"
         if requests_truncated
         else f"{requests_mb:.1f} МБ"
     )
@@ -152,6 +165,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     problems: list[str] = []
     if args.min_free_mb > 0 and free_mb < args.min_free_mb:
         problems.append(f"мало места: {free_mb:.1f} < {args.min_free_mb:g} МБ")
+    if requests_truncated:
+        problems.append(
+            "кэш запросов: обход прерван на "
+            f"{max(1, args.max_requests_entries)} записях "
+            "(--max-requests-entries)"
+        )
     if args.max_requests_mb > 0 and requests_mb > args.max_requests_mb:
         problems.append(
             f"кэш запросов велик: {requests_mb:.1f} > {args.max_requests_mb:g} МБ"

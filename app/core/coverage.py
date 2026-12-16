@@ -205,10 +205,14 @@ def _tiles_for_parts(
 def _tile_hits(
     product: ProductCoverage, polygon: BaseGeometry
 ) -> list[tuple[float, TileSpec]]:
-    """Пары (площадь пересечения, тайл) по частям, в порядке убывания площади."""
+    """Пары (площадь пересечения, тайл) по частям, в порядке убывания площади.
+
+    Кандидаты отбираются через кэшированный STRtree (``_tiles_for_parts``),
+    а не линейным перебором всех тайлов продукта.
+    """
     parts = split_antimeridian(polygon)
     candidates: list[tuple[float, TileSpec]] = []
-    for tile in product.tiles:
+    for tile in _tiles_for_parts(product, parts):
         tile_box = box(*tile.bounds)
         area = 0.0
         for part in parts:

@@ -173,6 +173,18 @@ def test_record_commits_provenance_in_separate_session_for_file_db(
         engine.dispose()
 
 
+def test_delete_data_fragments_by_request_hash(session: Session):
+    """Удаление каталога запроса удаляет его строки провенанса, чужие остаются."""
+    repository.upsert_data_fragment(_fragment(request_hash="old"), session=session)
+    repository.upsert_data_fragment(
+        _fragment(request_hash="new", tile_key="N60E031"), session=session
+    )
+
+    assert repository.delete_data_fragments(["old"], session=session) == 1
+    remaining = list(session.scalars(select(models.DataFragment)).all())
+    assert [row.request_hash for row in remaining] == ["new"]
+
+
 def test_upsert_requires_identity_fields(session: Session):
     """Без обязательных полей ключа — понятная ошибка."""
     with pytest.raises(ValueError):

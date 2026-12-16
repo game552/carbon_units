@@ -53,16 +53,32 @@ def test_create_get_list_job(session_factory, payload) -> None:
     assert first["calc_id"] is None and first["error"] is None
 
     with session_factory() as session:
+        from sqlalchemy import event
+
+        statements: list[str] = []
+
+        def _collect(_conn, _cursor, statement, _params, _context, _many):
+            if statement.lstrip().upper().startswith("SELECT"):
+                statements.append(statement)
+
+        engine = session.get_bind()
+        event.listen(engine, "before_cursor_execute", _collect)
+        try:
+            items, total = repository.list_jobs(session=session)
+        finally:
+            event.remove(engine, "before_cursor_execute", _collect)
+        assert all("request_json" not in statement for statement in statements)
         got = repository.get_job(first["job_id"], session=session)
         assert got is not None
         assert json.loads(got["request_json"]) == payload
-        items, total = repository.list_jobs(session=session)
 
     assert total == 2
     assert {item["job_id"] for item in items} == {
         first["job_id"],
         second["job_id"],
     }
+    # Список не тянет тяжёлый request_json.
+    assert all("request_json" not in item for item in items)
 
     with session_factory() as session:
         assert repository.get_job("unknown", session=session) is None

@@ -95,6 +95,8 @@ cp .env.example .env
 | `MAX_QUEUED_JOBS_PER_SESSION` | `5` | Лимит активных async-заданий на сессию |
 | `BACKUP_INTERVAL_SECONDS` | `86400` | Интервал фонового бэкапа в сервисе `backup` |
 | `BACKUP_KEEP_DAYS` | `14` | Сколько дней хранить копии `var/backups/app-*.db` |
+| `DOWNLOAD_MAX_ATTEMPTS` | `3` | Число попыток открыть/прочитать удалённый растр при 5xx/сетевых сбоях |
+| `DOWNLOAD_RETRY_DELAY` | `1` | Базовая пауза перед повтором загрузки, секунды (backoff экспоненциальный) |
 | `REMOTE_MAX_AREA_HA_ASYNC` | `200000` | Лимит площади части для async |
 | `REMOTE_MAX_PARTS_ASYNC` | `16` | Лимит числа частей для async |
 | `REMOTE_MAX_TILES_ASYNC` | `256` | Лимит тайлов на продукт для async |
@@ -381,6 +383,8 @@ docker compose up -d --force-recreate web
   задан и `DOWNLOAD_ENABLED=1`) требует `/calculate/async`.
 - Мониторинг состояния (диск, размер `var/requests`, failed-задания):
   `python scripts/check_runtime.py --min-free-mb 200 --max-failed-jobs 20`
+  (лимит записей при обходе кэша — `--max-requests-entries`, по умолчанию 5000;
+  его превышение считается проблемой).
   (можно запускать по cron или из внешнего мониторинга).
 - `web/nginx.conf` уже закрывает `/api/docs`, `/api/redoc` и
   `/api/openapi.json` (404), ограничивает методы API `GET/POST` и добавляет

@@ -733,6 +733,30 @@ def test_prune_history_keeps_active_jobs_and_recent_rows(session, sample_report)
     session.execute(text("PRAGMA foreign_keys=ON"))
     old = models.utcnow() - timedelta(days=40)
     recent = models.utcnow() - timedelta(days=1)
+    session.add(models.Source(source_id="CCI_V7", product="ESA CCI Biomass"))
+    session.flush()
+    session.add(
+        models.DataFragment(
+            source_id="CCI_V7",
+            role="AGB",
+            tile_key="N60E030",
+            request_hash="old",
+            status="ok",
+            license_accepted=True,
+            created_at=old,
+        )
+    )
+    session.add(
+        models.DataFragment(
+            source_id="CCI_V7",
+            role="AGB",
+            tile_key="N60E031",
+            request_hash="new",
+            status="ok",
+            license_accepted=True,
+            created_at=recent,
+        )
+    )
 
     for job_id, status, created in (
         ("job-ok", "ok", old),
@@ -770,11 +794,15 @@ def test_prune_history_keeps_active_jobs_and_recent_rows(session, sample_report)
     result = repository.prune_history(30, session=session)
     session.commit()
 
-    assert result == {"jobs": 2, "calcs": 1}
+    assert result == {"jobs": 2, "calcs": 1, "fragments": 1}
     remaining = {row.job_id for row in session.query(models.Job).all()}
     assert remaining == {"job-queued", "job-running", "job-new"}
     assert repository.get_calc(old_calc, session=session) is None
     assert repository.get_calc(recent_calc, session=session) is not None
+    remaining_fragments = {
+        row.request_hash for row in session.query(models.DataFragment).all()
+    }
+    assert remaining_fragments == {"new"}
     # Дочерние строки удалённого расчёта ушли каскадом.
     assert (
         session.query(models.CalcStock)

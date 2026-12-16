@@ -97,3 +97,29 @@ def test_check_runtime_missing_db_returns_error(tmp_path: Path) -> None:
         ["--var-dir", str(tmp_path), "--database-url", url, "--min-free-mb", "0"]
     )
     assert code == 2
+
+
+def test_check_runtime_truncated_requests_is_problem(tmp_path: Path) -> None:
+    """Обрыв обхода var/requests — проблема, даже если порог МБ не превышен."""
+    db_path = tmp_path / "app.db"
+    _make_job_db(db_path, failed=0)
+    requests_dir = tmp_path / "requests"
+    requests_dir.mkdir()
+    (requests_dir / "a.tif").write_bytes(b"a")
+    (requests_dir / "b.tif").write_bytes(b"b")
+    url = f"sqlite:///{db_path.as_posix()}"
+    code = check_runtime.main(
+        [
+            "--var-dir",
+            str(tmp_path),
+            "--database-url",
+            url,
+            "--min-free-mb",
+            "0",
+            "--max-failed-jobs",
+            "0",
+            "--max-requests-entries",
+            "1",
+        ]
+    )
+    assert code == 1

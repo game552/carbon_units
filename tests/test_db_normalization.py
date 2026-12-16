@@ -357,6 +357,8 @@ def test_list_calcs_no_n_plus_one_and_ordering(session_factory, engine):
     assert total == 3
     assert [item["calc_id"] for item in items] == list(reversed(calc_ids))
     assert len(statements) <= 5  # шапки + count + input_aoi + units
+    # Тяжёлый снапшот report_json не читается для списка, если есть дети.
+    assert all("report_json" not in statement for statement in statements)
     first = items[0]
     assert first["report"]["input"]["aoi_ids"] == ["RU_TVER_01"]
     assert first["report"]["units"]["potential_units"] == 0

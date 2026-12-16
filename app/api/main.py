@@ -116,6 +116,18 @@ def _cleanup_requests_on_start() -> None:
             logger.info(
                 "очищено устаревших каталогов запросов: %s", len(removed)
             )
+            try:
+                deleted = repository.delete_data_fragments(
+                    [path.name for path in removed]
+                )
+                if deleted:
+                    logger.info(
+                        "удалено устаревших записей провенанса: %s", deleted
+                    )
+            except Exception:
+                logger.warning(
+                    "не удалось удалить провенанс удалённых каталогов запросов"
+                )
     except Exception:
         logger.exception("не удалось очистить устаревшие каталоги запросов")
 

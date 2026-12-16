@@ -10,6 +10,8 @@
 
 Скрипт проверяет копию, атомарно заменяет файл БД и удаляет старые
 ``app.db-wal``/``app.db-shm``, затем проверяет восстановленный файл.
+Существующую БД перезаписывает только с явным ``--force`` и отказывается
+работать, если БД заблокирована другим процессом.
 """
 
 from __future__ import annotations
@@ -30,14 +32,48 @@ from app.db.session import get_database_url  # noqa: E402
 from scripts import backup_db  # noqa: E402
 
 
+def _ensure_db_idle(target: Path) -> None:
+    """Проверяет, что БД не заблокирована активным писателем."""
+    try:
+        conn = sqlite3.connect(str(target), timeout=1.0)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.rollback()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError as exc:
+        message = str(exc).lower()
+        if "locked" in message or "busy" in message:
+            raise RuntimeError(
+                "целевая БД занята другим процессом; остановите api и backup"
+            ) from exc
+        # Повреждённая/необычная старая БД не должна блокировать восстановление.
+
+
 def restore_backup(
     backup_path: str | Path,
     db_path: str | Path,
+    *,
+    force: bool = False,
 ) -> Path:
     """Проверяет копию и атомарно восстанавливает её в ``db_path``."""
     backup = Path(backup_path)
     backup_db.verify_backup(backup)
     target = Path(db_path)
+    if target.exists():
+        if not force:
+            raise RuntimeError(
+                f"БД {target} уже существует; остановите api и backup "
+                "и повторите с --force"
+            )
+        _ensure_db_idle(target)
+        for suffix in ("-wal", "-shm"):
+            if Path(str(target) + suffix).exists():
+                print(
+                    f"предупреждение: рядом с БД есть {suffix}; "
+                    "убедитесь, что api и backup остановлены",
+                    file=sys.stderr,
+                )
     target.parent.mkdir(parents=True, exist_ok=True)
     temp_path = target.with_name(f".{target.name}.restore.{os.getpid()}.tmp")
     try:
@@ -66,6 +102,11 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         default=None,
         help="целевой файл БД (по умолчанию из DATABASE_URL)",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="перезаписать существующую БД (сервисы api и backup должны быть остановлены)",
+    )
     return parser.parse_args(argv)
 
 
@@ -77,7 +118,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.db
             else backup_db._sqlite_path(get_database_url())
         )
-        target = restore_backup(args.backup, db_path)
+        target = restore_backup(args.backup, db_path, force=args.force)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         print(f"ошибка восстановления: {exc}", file=sys.stderr)
         return 2

@@ -98,6 +98,78 @@ def _write_tile(
 # ------------------------------- CCI -------------------------------
 
 
+def test_cci_pair_retries_transient_mirror_error(monkeypatch):
+    """Временный сбой зеркала повторяется вторым проходом, 404 — нет."""
+    calls: list[str] = []
+
+    class _Src:
+        crs = CRS.from_epsg(4326)
+        transform = Affine(0.001, 0.0, 32.9, 0.0, -0.001, 56.7)
+        height = 10
+        width = 10
+        shape = (10, 10)
+        dtypes = ("uint16",)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def window_transform(self, window):
+            return self.transform
+
+        def read(self, band=1, window=None):
+            return np.ones((int(window.height), int(window.width)), dtype="uint16")
+
+    def fake_open(url):
+        calls.append(url)
+        if len(calls) == 1:
+            raise download.DownloadError("HTTP response code: 503")
+        return _Src()
+
+    monkeypatch.setattr(download, "open_remote", fake_open)
+    monkeypatch.setenv("DOWNLOAD_MAX_ATTEMPTS", "2")
+    monkeypatch.setenv("DOWNLOAD_RETRY_DELAY", "0.01")
+    monkeypatch.setattr(clip.time, "sleep", lambda seconds: None)
+
+    result = clip._read_cci_pair(
+        ["https://agb.example/2015.tif"],
+        ["https://sd.example/2015.tif"],
+        (32.9, 56.6, 33.0, 56.7),
+        2015,
+    )
+
+    assert result[5] == "https://agb.example/2015.tif"
+    assert calls == [
+        "https://agb.example/2015.tif",
+        "https://agb.example/2015.tif",
+        "https://sd.example/2015.tif",
+    ]
+
+
+def test_cci_pair_does_not_retry_all_404(monkeypatch):
+    """Если все зеркала дали 404, повторного прохода нет."""
+    calls: list[str] = []
+
+    def fake_open(url):
+        calls.append(url)
+        raise download.TileNotFound("404")
+
+    monkeypatch.setattr(download, "open_remote", fake_open)
+    monkeypatch.setenv("DOWNLOAD_MAX_ATTEMPTS", "3")
+    monkeypatch.setattr(clip.time, "sleep", lambda seconds: pytest.fail("не спать"))
+
+    with pytest.raises(download.TileNotFound):
+        clip._read_cci_pair(
+            ["https://agb.example/2015.tif"],
+            ["https://sd.example/2015.tif"],
+            (32.9, 56.6, 33.0, 56.7),
+            2015,
+        )
+    assert calls == ["https://agb.example/2015.tif"]
+
+
 def test_materialize_cci_schema_and_stock_compat(tmp_path, session, monkeypatch):
     """CCI: 2 канала AGB/AGB_SD в EPSG:4326 и чтение через ``stock``."""
     transform = Affine(0.0008888888888888889, 0.0, 32.9, 0.0, -0.0008888888888888889, 56.65)

@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from datetime import datetime
@@ -29,6 +30,8 @@ import httpx
 import rasterio
 
 from app.core import settings
+
+logger = logging.getLogger(__name__)
 
 # ------------------------------- источники -------------------------------
 
@@ -368,35 +371,50 @@ def gdal_timeout_env() -> dict[str, str]:
         "GDAL_HTTP_TIMEOUT": seconds,
         "GDAL_HTTP_CONNECTTIMEOUT": seconds,
         "CPL_VSIL_CURL_USE_HEAD": "NO",
-        "GDAL_HTTP_MAX_RETRY": "2",
-        "GDAL_HTTP_RETRY_DELAY": "1",
+        "GDAL_HTTP_MAX_RETRY": str(
+            max(0, settings.download_max_attempts() - 1)
+        ),
+        "GDAL_HTTP_RETRY_DELAY": f"{settings.download_retry_delay():g}",
     }
+
+
+def retry_delay_seconds(attempt: int) -> float:
+    """Экспоненциальная пауза перед повтором (``attempt`` с 0), с потолком 30 с."""
+    return min(30.0, settings.download_retry_delay() * (2 ** attempt))
 
 
 def open_remote(url: str) -> rasterio.DatasetReader:
     """Открывает удалённый COG через GDAL ``/vsicurl/`` (без скачивания целиком).
 
-    Не-404 сбой пробуется ещё раз: CEDA периодически отвечает 500/пустым
-    телом на Range-запрос, и GDAL сообщает «not recognized as supported
-    file format».
+    При 5xx/сетевых сбоях делает настраиваемые повторы с экспоненциальной
+    паузой; 404 и ошибки лицензии не повторяются.
     """
     ensure_network_enabled()
     vsi = url if url.startswith("/vsicurl/") else "/vsicurl/" + url
+    attempts = settings.download_max_attempts()
     last_error: rasterio.errors.RasterioIOError | None = None
-    for attempt in range(2):
+    for attempt in range(attempts):
         try:
             with rasterio.Env(**gdal_timeout_env()):
                 return rasterio.open(vsi)
         except rasterio.errors.RasterioIOError as exc:
-            # GDAL отдаёт 404 текстом: различаем «тайла нет» от прочих сбоев,
-            # чтобы clip мог переключить зеркало/зонд и не врать общим текстом.
-            if "404" in str(exc):
+            text = str(exc)
+            if "404" in text:
                 raise TileNotFound(
                     f"ресурс не найден (HTTP 404): {url}: {exc}"
                 ) from exc
             last_error = exc
-            if attempt == 0:
-                time.sleep(0.5)
+            if attempt + 1 < attempts:
+                delay = retry_delay_seconds(attempt)
+                logger.warning(
+                    "не удалось открыть %s (попытка %d/%d): %s; повтор через %.1f с",
+                    url,
+                    attempt + 1,
+                    attempts,
+                    exc,
+                    delay,
+                )
+                time.sleep(delay)
     raise DownloadError(
         f"не удалось открыть удалённый растр {url}: {last_error}"
     ) from last_error
@@ -519,6 +537,7 @@ __all__ = [
     "href_candidates",
     "modis_asset_hrefs",
     "open_remote",
+    "retry_delay_seconds",
     "search_modis_items",
     "sign_modis",
 ]

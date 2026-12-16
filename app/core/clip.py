@@ -28,6 +28,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -528,32 +529,58 @@ def _read_cci_pair(
     last_error: Exception | None = None
     attempts = 0
     not_found = 0
-    for href_agb, href_sd in zip(agb_candidates, sd_candidates):
-        attempts += 1
-        try:
-            # Таймауты GDAL должны действовать и на чтение окна, не только на open.
-            with rasterio.Env(**download.gdal_timeout_env()):
-                with download.open_remote(href_agb) as agb_src:
-                    window = _window_for_bbox(agb_src, bbox)
-                    if window is None:
-                        raise download.DownloadError(
-                            f"bbox не пересекается с тайлом CCI за {year}: {href_agb}"
-                        )
-                    agb = agb_src.read(1, window=window)
-                    transform = agb_src.window_transform(window)
-                    crs = agb_src.crs
-                    dtype = agb_src.dtypes[0]
-                    with download.open_remote(href_sd) as sd_src:
-                        _check_grid(agb_src, sd_src, url=href_sd)
-                        sd = sd_src.read(1, window=window)
-            return agb, sd, transform, crs, dtype, href_agb, href_sd
-        except download.LicenseNotAccepted:
-            raise
-        except (download.DownloadError, rasterio.errors.RasterioIOError) as exc:
-            if isinstance(exc, download.TileNotFound):
-                not_found += 1
-            last_error = exc
-            continue
+    passes = max(1, settings.download_max_attempts())
+    pairs = list(zip(agb_candidates, sd_candidates))
+    for pass_index in range(passes):
+        pass_not_found = 0
+        for href_agb, href_sd in pairs:
+            attempts += 1
+            try:
+                # Таймауты GDAL должны действовать и на чтение окна, не только на open.
+                with rasterio.Env(**download.gdal_timeout_env()):
+                    with download.open_remote(href_agb) as agb_src:
+                        window = _window_for_bbox(agb_src, bbox)
+                        if window is None:
+                            raise download.DownloadError(
+                                f"bbox не пересекается с тайлом CCI за {year}: {href_agb}"
+                            )
+                        agb = agb_src.read(1, window=window)
+                        transform = agb_src.window_transform(window)
+                        crs = agb_src.crs
+                        dtype = agb_src.dtypes[0]
+                        with download.open_remote(href_sd) as sd_src:
+                            _check_grid(agb_src, sd_src, url=href_sd)
+                            sd = sd_src.read(1, window=window)
+                return agb, sd, transform, crs, dtype, href_agb, href_sd
+            except download.LicenseNotAccepted:
+                raise
+            except (download.DownloadError, rasterio.errors.RasterioIOError) as exc:
+                if isinstance(exc, download.TileNotFound):
+                    not_found += 1
+                    pass_not_found += 1
+                last_error = exc
+                logger.warning(
+                    "CCI %s: зеркало %s не открылось (проход %d/%d): %s",
+                    year,
+                    href_agb,
+                    pass_index + 1,
+                    passes,
+                    exc,
+                )
+        if pairs and pass_not_found == len(pairs):
+            # Все зеркала дали 404: это «тайла нет», а не временный сбой.
+            raise download.TileNotFound(
+                f"тайл CCI за {year} не найден (HTTP 404): {last_error}"
+            ) from last_error
+        if pass_index + 1 >= passes:
+            break
+        delay = download.retry_delay_seconds(pass_index)
+        logger.warning(
+            "CCI за %s: все зеркала недоступны, повторный проход через %.1f с",
+            year,
+            delay,
+        )
+        time.sleep(delay)
     # Все зеркала дали 404: это «тайла нет», а не общий сетевой сбой.
     if attempts and not_found == attempts:
         raise download.TileNotFound(
