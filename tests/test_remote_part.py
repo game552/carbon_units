@@ -847,6 +847,57 @@ def test_dateline_leftover_is_split_into_two_parts(monkeypatch):
     assert all(piece.bounds[2] - piece.bounds[0] < 180.0 for piece in calls)
 
 
+def test_dateline_parts_counted_against_parts_limit(monkeypatch):
+    """Одна полоса через ±180 даёт две части: лимит проверяется после split."""
+    monkeypatch.setenv("REMOTE_MAX_PARTS", "1")
+    polygon = Polygon(
+        [[170.0, 60.0], [-170.0, 60.0], [-170.0, 70.0], [170.0, 70.0]]
+    )
+    request = CalculateRequest(
+        geometry=_geojson(polygon), year_start=2019, year_end=2024
+    )
+    monkeypatch.setattr(
+        remote_part,
+        "prepare_remote_part",
+        lambda *args, **kwargs: pytest.fail("конвейер не должен запускаться"),
+    )
+
+    parts, warnings, reasons = calc_service._prepare_remote_parts(
+        polygon, {}, request, Params(), session=None
+    )
+
+    assert parts == []
+    assert warnings == reasons
+    assert any("REMOTE_MAX_PARTS" in text for text in reasons)
+
+
+def test_cleanup_called_once_per_calculation(monkeypatch):
+    """Очистка старого кэша идёт один раз на расчёт, а не на каждую часть."""
+    boxes = [
+        box(33.0 + index * 0.002, 56.6, 33.001 + index * 0.002, 56.601)
+        for index in range(2)
+    ]
+    query = MultiPolygon(boxes)
+    request = CalculateRequest(
+        geometry=_geojson(query), year_start=2019, year_end=2024
+    )
+    cleanups: list[int] = []
+    monkeypatch.setattr(
+        remote_part,
+        "_cleanup_stale_requests",
+        lambda: cleanups.append(1) or [],
+    )
+    monkeypatch.setattr(
+        remote_part, "prepare_remote_part", lambda *args, **kwargs: None
+    )
+
+    calc_service._prepare_remote_parts(
+        query, {}, request, Params(), session=None
+    )
+
+    assert cleanups == [1]
+
+
 def test_multipolygon_without_dateline_not_rejected(monkeypatch):
     """Легитимный MultiPolygon без дата-линии проходит guard антимеридиана."""
     geometry = MultiPolygon(

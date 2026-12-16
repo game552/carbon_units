@@ -11,7 +11,6 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-import pandas as pd
 import pytest
 
 from app.core.catalog import (
@@ -34,17 +33,21 @@ EXPECTED_AOIS = [
 
 
 @pytest.fixture(scope="module")
-def catalog(data_dir: Path) -> pd.DataFrame:
+def catalog(data_dir: Path) -> list[dict[str, str]]:
     """Каталог файлов, загруженный из app/data/file_catalog.csv."""
     return load_catalog(data_dir / "file_catalog.csv")
 
 
 @pytest.fixture(scope="module")
-def catalog_row(catalog: pd.DataFrame) -> pd.Series:
+def catalog_row(catalog: list[dict[str, str]]) -> dict[str, object]:
     """Запись каталога с типичным вложенным путём (используется в негативных тестах)."""
-    rows = catalog[catalog["relative_path"] == "RU_TVER_01/CCI_Biomass_2015.tif"]
+    rows = [
+        row
+        for row in catalog
+        if row.get("relative_path") == "RU_TVER_01/CCI_Biomass_2015.tif"
+    ]
     assert len(rows) == 1
-    return rows.iloc[0]
+    return rows[0]
 
 
 def _copy_with_same_size(src: Path, dst: Path) -> bytearray:
@@ -57,23 +60,23 @@ def _copy_with_same_size(src: Path, dst: Path) -> bytearray:
 # ----------------------- загрузка и выбор AOI -----------------------
 
 @pytest.mark.requires_data
-def test_catalog_loads_all_records(catalog: pd.DataFrame) -> None:
+def test_catalog_loads_all_records(catalog: list[dict[str, str]]) -> None:
     """Каталог читается целиком и содержит обязательные для проверки колонки."""
     assert len(catalog) == 177
     for column in ("relative_path", "aoi_id", "size_bytes", "sha256"):
-        assert column in catalog.columns
-    assert catalog["relative_path"].is_unique
-    assert catalog["size_bytes"].notna().all()
-    assert catalog["sha256"].notna().all()
+        assert column in catalog[0]
+    assert len({row["relative_path"] for row in catalog}) == len(catalog)
+    assert all(row.get("size_bytes") for row in catalog)
+    assert all(row.get("sha256") for row in catalog)
 
 
 @pytest.mark.requires_data
-def test_select_aoi_switches_scope(catalog: pd.DataFrame) -> None:
+def test_select_aoi_switches_scope(catalog: list[dict[str, str]]) -> None:
     """Выбор AOI оставляет только его записи и отвергает неизвестный AOI."""
     for aoi_id in EXPECTED_AOIS:
         selected = select_aoi(catalog, aoi_id)
         assert len(selected) > 0
-        assert (selected["aoi_id"] == aoi_id).all()
+        assert all(row["aoi_id"] == aoi_id for row in selected)
 
     with pytest.raises(ValueError):
         select_aoi(catalog, "RU_UNKNOWN_99")
@@ -82,7 +85,7 @@ def test_select_aoi_switches_scope(catalog: pd.DataFrame) -> None:
 # ----------------------- позитивные проверки -----------------------
 
 @pytest.mark.requires_data
-def test_sha256_file(catalog_row: pd.Series, data_dir: Path) -> None:
+def test_sha256_file(catalog_row: dict[str, object], data_dir: Path) -> None:
     """SHA-256 файла совпадает с записью каталога."""
     path = data_dir / catalog_row["relative_path"]
     assert sha256_file(path) == catalog_row["sha256"]
@@ -104,7 +107,7 @@ def test_sha256_cache_recomputes_after_file_change(tmp_path: Path) -> None:
 
 @pytest.mark.requires_data
 @pytest.mark.parametrize("aoi_id", EXPECTED_AOIS)
-def test_each_aoi_catalog_records_ok(aoi_id: str, catalog: pd.DataFrame,
+def test_each_aoi_catalog_records_ok(aoi_id: str, catalog: list[dict[str, str]],
                                      data_dir: Path) -> None:
     """Для каждого AOI все записи каталога проходят проверку провенанса."""
     report = verify_catalog(aoi_id, catalog=catalog, data_dir=data_dir)
@@ -118,7 +121,7 @@ def test_each_aoi_catalog_records_ok(aoi_id: str, catalog: pd.DataFrame,
 
 
 @pytest.mark.requires_data
-def test_subdirectories_are_checked(catalog: pd.DataFrame, data_dir: Path) -> None:
+def test_subdirectories_are_checked(catalog: list[dict[str, str]], data_dir: Path) -> None:
     """Записи из подкаталогов Sentinel2/ и MODIS/ реально проверяются и проходят."""
     report = verify_catalog("RU_MORDOVIA_03", catalog=catalog, data_dir=data_dir)
     checked = {check.relative_path for check in report.checks}
@@ -130,7 +133,7 @@ def test_subdirectories_are_checked(catalog: pd.DataFrame, data_dir: Path) -> No
 
 
 @pytest.mark.requires_data
-def test_all_aois_catalog_records_ok(catalog: pd.DataFrame, data_dir: Path) -> None:
+def test_all_aois_catalog_records_ok(catalog: list[dict[str, str]], data_dir: Path) -> None:
     """Без выбора AOI проверяются все записи каталога, включая общие файлы."""
     report = verify_catalog(catalog=catalog, data_dir=data_dir)
 
@@ -143,7 +146,7 @@ def test_all_aois_catalog_records_ok(catalog: pd.DataFrame, data_dir: Path) -> N
 # ----------------------- негативные проверки -----------------------
 
 @pytest.mark.requires_data
-def test_corrupted_copy_sha_mismatch(catalog_row: pd.Series, data_dir: Path,
+def test_corrupted_copy_sha_mismatch(catalog_row: dict[str, object], data_dir: Path,
                                      tmp_path: Path) -> None:
     """Порча одного байта в копии файла даёт статус sha_mismatch."""
     relative_path = str(catalog_row["relative_path"])
@@ -168,11 +171,15 @@ def test_corrupted_copy_sha_mismatch(catalog_row: pd.Series, data_dir: Path,
 
 
 @pytest.mark.requires_data
-def test_corrupted_copy_reported_by_catalog(catalog: pd.DataFrame, data_dir: Path,
+def test_corrupted_copy_reported_by_catalog(catalog: list[dict[str, str]], data_dir: Path,
                                             tmp_path: Path) -> None:
     """Проверка по каталогу сообщает sha_mismatch для испорченной копии."""
-    rows = catalog[catalog["relative_path"] == "RU_TVER_01/CCI_Biomass_2015.tif"]
-    relative_path = str(rows.iloc[0]["relative_path"])
+    rows = [
+        row
+        for row in catalog
+        if row.get("relative_path") == "RU_TVER_01/CCI_Biomass_2015.tif"
+    ]
+    relative_path = str(rows[0]["relative_path"])
     target = tmp_path / relative_path
     payload = _copy_with_same_size(data_dir / relative_path, target)
     payload[0] ^= 0xFF
@@ -187,7 +194,7 @@ def test_corrupted_copy_reported_by_catalog(catalog: pd.DataFrame, data_dir: Pat
 
 
 @pytest.mark.requires_data
-def test_missing_file(catalog_row: pd.Series, tmp_path: Path) -> None:
+def test_missing_file(catalog_row: dict[str, object], tmp_path: Path) -> None:
     """Отсутствующий файл получает статус missing без чтения SHA-256."""
     check = verify_file(
         str(catalog_row["relative_path"]),
@@ -202,7 +209,7 @@ def test_missing_file(catalog_row: pd.Series, tmp_path: Path) -> None:
 
 
 @pytest.mark.requires_data
-def test_size_mismatch(catalog_row: pd.Series, data_dir: Path, tmp_path: Path) -> None:
+def test_size_mismatch(catalog_row: dict[str, object], data_dir: Path, tmp_path: Path) -> None:
     """Файл другого размера получает статус size_mismatch до расчёта SHA-256."""
     relative_path = str(catalog_row["relative_path"])
     target = tmp_path / relative_path
@@ -223,26 +230,17 @@ def test_size_mismatch(catalog_row: pd.Series, data_dir: Path, tmp_path: Path) -
 
 def test_catalog_index_skips_empty_relative_path() -> None:
     """catalog_index отбрасывает записи без relative_path (None/NaN/пустая строка)."""
-    df = pd.DataFrame(
-        [
-            {"relative_path": "a.tif", "sha256": "x"},
-            {"relative_path": None, "sha256": "y"},
-            {"relative_path": float("nan"), "sha256": "z"},
-            {"relative_path": "", "sha256": "w"},
-        ]
-    )
-    assert set(catalog_index(df)) == {"a.tif"}
-
     records = [
-        {"relative_path": "b.tif"},
-        {"relative_path": None},
-        {"relative_path": ""},
+        {"relative_path": "a.tif", "sha256": "x"},
+        {"relative_path": None, "sha256": "y"},
+        {"relative_path": float("nan"), "sha256": "z"},
+        {"relative_path": "", "sha256": "w"},
     ]
-    assert set(catalog_index(records)) == {"b.tif"}
+    assert set(catalog_index(records)) == {"a.tif"}
 
 
-def test_catalog_index_rejects_pandas_series(catalog_row: pd.Series) -> None:
-    """pandas.Series не источник каталога: понятный TypeError вместо падения pandas."""
+def test_catalog_index_rejects_non_list(catalog_row: dict[str, object]) -> None:
+    """Словарь не список записей: понятный TypeError."""
     with pytest.raises(TypeError):
         catalog_index(catalog_row)
 

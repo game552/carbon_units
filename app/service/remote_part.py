@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import re
 import shutil
@@ -43,6 +42,7 @@ from app.core import baseline_onthefly, clip, coverage, download, settings
 from app.core.catalog import sha256_file
 from app.core.changes import DEFAULT_GFC_YEARS
 from app.core.geometry import polygon_area_ha, validate_aoi_id
+from app.core.raster_utils import band_source_urls, unique_values
 from app.core.params import MethodologyParams
 from app.core.redact import dedupe as _dedupe
 from app.core.redact import short_reason as _safe
@@ -173,35 +173,9 @@ def _cci_years(methodology: MethodologyParams) -> list[int]:
     return sorted(years)
 
 
-def _band_source_urls(path: Path, band: int) -> list[str]:
-    """URL-ы канала из тега ``source_urls`` (JSON) либо ``source_url`` (если есть)."""
-    try:
-        with rasterio.open(path) as src:
-            tags = src.tags(int(band))
-    except rasterio.errors.RasterioIOError:
-        return []
-    raw = tags.get("source_urls")
-    if raw:
-        try:
-            values = json.loads(raw)
-        except (TypeError, ValueError):
-            values = None
-        if isinstance(values, list):
-            return [str(value) for value in values if value]
-    url = tags.get("source_url")
-    return [str(url)] if url else []
-
-
-def _unique_urls(urls: Sequence[str]) -> list[str]:
-    """Убирает повторы URL, сохраняя порядок."""
-    seen: set[str] = set()
-    result: list[str] = []
-    for url in urls:
-        if url in seen:
-            continue
-        seen.add(url)
-        result.append(url)
-    return result
+# Общие URL-хелперы вынесены в raster_utils.
+_band_source_urls = band_source_urls
+_unique_urls = unique_values
 
 
 def _cci_sources(
@@ -473,9 +447,6 @@ def prepare_remote_part(
     # Cache-first: ранних проверок сети/лицензии здесь нет. Сначала пытаемся
     # материализовать/переиспользовать уже готовые валидные файлы; сеть и
     # флаги проверяются в download/materialize только при реальной загрузке.
-    # Best-effort очистка старого кэша запросов (не роняет расчёт).
-    _cleanup_stale_requests()
-
     data_dir = settings.requests_dir() / request_hash
     data_dir.mkdir(parents=True, exist_ok=True)
 

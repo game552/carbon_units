@@ -24,7 +24,10 @@ from app.api.schemas.jobs import JobCreated
 from app.api.schemas.report import Report
 from app.api.schemas.request import CalculateRequest
 from app.core import settings
+from app.core.geometry import leftover_geometries, load_polygon
+from app.core.reference import ReferenceData, ReferenceDataUnavailable
 from app.db import repository
+from app.service import remote_part
 from app.service.calc_service import calculate_and_save
 
 router = APIRouter(tags=["расчёт"])
@@ -64,6 +67,27 @@ def _release_sync_slot() -> None:
             _SYNC_ACTIVE -= 1
 
 
+def _needs_remote_network(payload: CalculateRequest, session: Session) -> bool:
+    """Нужен ли sync-запросу сетевой расчёт остатка вне локальных AOI."""
+    if payload.aoi_ids or not settings.download_enabled():
+        return False
+    try:
+        query = load_polygon(payload.geometry.model_dump())
+        reference = ReferenceData.from_db(session)
+        leftovers = leftover_geometries(
+            query,
+            reference.aoi_geometries,
+            min_area_ha=remote_part.MIN_REMOTE_AREA_HA,
+        )
+        return bool(leftovers)
+    except ReferenceDataUnavailable:
+        return False
+    except Exception as exc:
+        # Не смогли определить остаток — безопаснее отправить в очередь.
+        logger.warning("не удалось проверить остаток вне AOI: %s", exc)
+        return True
+
+
 @router.post(
     "/calculate",
     response_model=Report,
@@ -79,13 +103,13 @@ def start_calculation(
     session_hash: str = Depends(get_session_hash),
 ) -> Report:
     """Считает отчёт по запросу и сохраняет его через репозиторий."""
-    if not payload.aoi_ids and settings.download_enabled():
+    if _needs_remote_network(payload, session):
         # Сетевой расчёт вне AOI может идти минутами: только очередь.
         raise HTTPException(
             status_code=422,
             detail=(
                 "расчёт по территории вне AOI с включённой сетью доступен "
-                "только через POST /calculate/async"
+                "только через POST /calculate/async (включите «В фоне»)"
             ),
         )
     if not _try_acquire_sync_slot():

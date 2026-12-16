@@ -22,6 +22,7 @@ Area) с начальным меридианом и широтой начала 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -313,7 +314,8 @@ def pixel_areas_ha_cached(
     transform_tuple = tuple(float(value) for value in transform)[:6]
     shape_tuple = (int(shape[0]), int(shape[1]))
     crs_key = str(CRS.from_user_input(raster_crs))
-    key = (transform_tuple, shape_tuple, polygon.wkb_hex, crs_key)
+    polygon_digest = hashlib.sha256(polygon.wkb).hexdigest()
+    key = (transform_tuple, shape_tuple, polygon_digest, crs_key)
     nbytes = shape_tuple[0] * shape_tuple[1] * 8
 
     if nbytes <= _PIXEL_AREA_CACHE_MAX_BYTES:

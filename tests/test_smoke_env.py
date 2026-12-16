@@ -7,7 +7,6 @@ import pytest
 # Библиотеки, необходимые проекту; проверяется только импорт.
 IMPORTABLE_MODULES = [
     "numpy",
-    "pandas",
     "rasterio",
     "pyproj",
     "shapely",

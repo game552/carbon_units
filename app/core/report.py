@@ -26,6 +26,7 @@ from app.api.schemas.report import (
     YearlyPoint,
     YearlySeries,
 )
+from app.core.raster_utils import index_by_year
 from app.core.stock import (
     CURRENT_YEAR,
     DEFAULT_C_TO_CO2,
@@ -52,15 +53,8 @@ def _as_mapping(
 
 
 def _index_by_year(series: Sequence[YearlyStock], aoi_id: str) -> dict[int, YearlyStock]:
-    """Индексирует ряд одного участка по году, отвергая дубли и пустоту."""
-    index: dict[int, YearlyStock] = {}
-    for stock in series:
-        if stock.year in index:
-            raise StockError(f"{aoi_id}: год {stock.year} встречается дважды")
-        index[stock.year] = stock
-    if not index:
-        raise StockError(f"{aoi_id}: пустой годовой ряд")
-    return index
+    """Индексирует ряд участка по году (общий хелпер с ошибкой StockError)."""
+    return index_by_year(series, prefix=f"{aoi_id}: ", error_cls=StockError)
 
 
 def _aggregate_year(

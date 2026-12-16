@@ -85,16 +85,15 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field, fields
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
-import pandas as pd
+import csv
 import rasterio
 import shapely
 from pyproj import CRS, Transformer
-from rasterio.windows import Window, from_bounds
 from shapely.geometry import box
 from shapely.geometry.base import BaseGeometry
 
@@ -104,6 +103,7 @@ from app.core.geometry import (
     polygon_area_ha,
     validate_aoi_id,
 )
+from app.core.raster_utils import clipped_window
 from scripts.carbon_units import Params, c_from_biomass
 
 # Каталог данных по умолчанию: app/core/changes.py -> app/data.
@@ -380,16 +380,7 @@ def _centers_inside(polygon: BaseGeometry, transform, shape) -> np.ndarray:
     return shapely.contains_xy(polygon, xs, ys).reshape(shape)
 
 
-def _clipped_window(src: rasterio.DatasetReader, polygon_raster: BaseGeometry) -> Window | None:
-    """Окно растра по bbox полигона (в CRS растра), обрезанное по границам."""
-    raw = from_bounds(*polygon_raster.bounds, transform=src.transform)
-    row_off = max(0, int(np.floor(raw.row_off)))
-    col_off = max(0, int(np.floor(raw.col_off)))
-    row_end = min(src.height, int(np.ceil(raw.row_off + raw.height)))
-    col_end = min(src.width, int(np.ceil(raw.col_off + raw.width)))
-    if row_end <= row_off or col_end <= col_off:
-        return None
-    return Window(col_off, row_off, col_end - col_off, row_end - row_off)
+_clipped_window = clipped_window
 
 
 def _pixel_key_and_center(
@@ -903,24 +894,33 @@ def modis_burn(
 # --------------------------------------------------------------------------
 
 
-def _load_scenes(data_dir: Path, scenes_path: str | Path | None) -> pd.DataFrame:
+def _load_scenes(data_dir: Path, scenes_path: str | Path | None) -> list[dict[str, Any]]:
     """Читает ``scenes.csv`` и приводит дату к UTC."""
     path = Path(scenes_path) if scenes_path is not None else data_dir / SCENES_FILENAME
-    table = pd.read_csv(path, encoding="utf-8-sig")
-    required = {
-        "aoi_id",
-        "item_id",
-        "datetime_utc",
-        "reflectance_path",
-        "scl_path",
-    }
-    missing = sorted(required.difference(table.columns))
-    if missing:
-        raise ValueError(f"в {path} нет обязательных колонок: {missing}")
-
-    table = table.copy()
-    table["datetime_utc"] = pd.to_datetime(table["datetime_utc"], utc=True)
-    return table
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        columns = set(reader.fieldnames or [])
+        required = {
+            "aoi_id",
+            "item_id",
+            "datetime_utc",
+            "reflectance_path",
+            "scl_path",
+        }
+        missing = sorted(required.difference(columns))
+        if missing:
+            raise ValueError(f"в {path} нет обязательных колонок: {missing}")
+        rows: list[dict[str, Any]] = []
+        for row in reader:
+            raw_dt = str(row.get("datetime_utc") or "").strip()
+            moment = datetime.fromisoformat(raw_dt.replace("Z", "+00:00"))
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            else:
+                moment = moment.astimezone(timezone.utc)
+            row["datetime_utc"] = moment
+            rows.append(row)
+    return rows
 
 
 def _spec_to_date(spec: int | date | datetime | str) -> date | None:
@@ -947,7 +947,7 @@ def _cloud_percent(row: Mapping[str, Any]) -> float:
 
 
 def _select_scene(
-    scenes: pd.DataFrame,
+    scenes: Sequence[Mapping[str, Any]],
     aoi_id: str,
     spec: int | date | datetime | str,
 ) -> Mapping[str, Any] | None:
@@ -956,34 +956,41 @@ def _select_scene(
     Облачная сцена из ``BLOCKED_SCENE_DATES`` исключается до выбора.
     При равенстве облачности берётся более ранняя сцена.
     """
-    subset = scenes[scenes["aoi_id"] == aoi_id]
-    if subset.empty:
-        return None
-
-    subset = subset[subset["datetime_utc"].dt.month.isin(SENTINEL_SUMMER_MONTHS)]
-    subset = subset[~subset["datetime_utc"].dt.date.isin(BLOCKED_SCENE_DATES)]
-    if subset.empty:
+    subset = [
+        row
+        for row in scenes
+        if row.get("aoi_id") == aoi_id
+        and row["datetime_utc"].month in SENTINEL_SUMMER_MONTHS
+        and row["datetime_utc"].date() not in BLOCKED_SCENE_DATES
+    ]
+    if not subset:
         return None
 
     target = _spec_to_date(spec)
     if target is None:
-        candidate = subset[subset["datetime_utc"].dt.year == int(spec)]
-        if candidate.empty:
+        candidate = [
+            row for row in subset if row["datetime_utc"].year == int(spec)
+        ]
+        if not candidate:
             return None
         ordered = sorted(
-            candidate.to_dict("records"),
+            candidate,
             key=lambda row: (_cloud_percent(row), row["datetime_utc"]),
         )
         return ordered[0]
 
-    candidate = subset[subset["datetime_utc"].dt.date == target]
-    if candidate.empty:
-        candidate = subset[subset["datetime_utc"].dt.year == target.year]
-    if candidate.empty:
+    candidate = [
+        row for row in subset if row["datetime_utc"].date() == target
+    ]
+    if not candidate:
+        candidate = [
+            row for row in subset if row["datetime_utc"].year == target.year
+        ]
+    if not candidate:
         return None
 
     ordered = sorted(
-        candidate.to_dict("records"),
+        candidate,
         key=lambda row: (
             abs((row["datetime_utc"].date() - target).days),
             _cloud_percent(row),

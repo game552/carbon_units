@@ -130,6 +130,49 @@ def test_get_and_list_data_fragments(session: Session):
     )
 
 
+def test_record_commits_provenance_in_separate_session_for_file_db(
+    tmp_path: Path,
+) -> None:
+    """Для файловой БД провенанс коммитится сразу, не растягивая транзакцию."""
+    from app.core import clip
+    from app.db.session import make_engine
+
+    engine = make_engine(f"sqlite:///{(tmp_path / 'app.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with factory() as setup:
+        setup.add(models.Source(source_id="CCI_V7", product="ESA CCI Biomass"))
+        setup.commit()
+
+    raster = tmp_path / "fragment.bin"
+    raster.write_bytes(b"fragment-bytes")
+    caller = factory()
+    try:
+        # Открытая транзакция чтения в вызывающей сессии не должна мешать
+        # отдельному короткому коммиту провенанса.
+        assert caller.query(models.Source).count() == 1
+        clip._record(
+            caller,
+            source_id="CCI_V7",
+            product="ESA CCI Biomass AGB/AGB_SD v7.0",
+            role="AGB",
+            url="https://example.invalid/tile.tif",
+            tile_key="N60E030",
+            bbox=(30.0, 50.0, 40.0, 60.0),
+            crs="EPSG:4326",
+            resolution_m=100.0,
+            path=raster,
+            license_accepted=True,
+            request_hash="b" * 64,
+        )
+        with factory() as other:
+            rows = other.scalars(select(models.DataFragment)).all()
+            assert [row.source_id for row in rows] == ["CCI_V7"]
+    finally:
+        caller.close()
+        engine.dispose()
+
+
 def test_upsert_requires_identity_fields(session: Session):
     """Без обязательных полей ключа — понятная ошибка."""
     with pytest.raises(ValueError):

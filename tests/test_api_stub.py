@@ -70,11 +70,63 @@ def test_sync_remote_calculation_requires_async_when_network_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Сетевой расчёт вне AOI через синхронный /calculate отклоняется."""
+    from app.api.routes import calculate as calculate_route
+
     monkeypatch.setenv("DOWNLOAD_ENABLED", "1")
+    monkeypatch.setattr(
+        calculate_route, "_needs_remote_network", lambda payload, session: True
+    )
     payload = {key: value for key, value in valid_payload.items() if key != "aoi_ids"}
     response = client.post("/calculate", json=payload)
     assert response.status_code == 422
     assert "async" in response.json()["detail"]
+
+
+def test_needs_remote_network_checks_leftover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sync-отказ только когда вне AOI реально остаётся сетевой остаток."""
+    from types import SimpleNamespace
+
+    from shapely.geometry import box
+
+    from app.api.routes import calculate as calculate_route
+    from app.api.schemas.request import CalculateRequest
+
+    def make_payload(geometry: dict[str, Any], aoi_ids=None) -> CalculateRequest:
+        return CalculateRequest(
+            geometry=geometry,
+            year_start=2019,
+            year_end=2024,
+            aoi_ids=aoi_ids,
+        )
+
+    inside = {
+        "type": "Polygon",
+        "coordinates": [[[1, 1], [2, 1], [2, 2], [1, 2], [1, 1]]],
+    }
+    outside = {
+        "type": "Polygon",
+        "coordinates": [[[20, 20], [21, 20], [21, 21], [20, 21], [20, 20]]],
+    }
+    reference = SimpleNamespace(aoi_geometries={"A": box(0, 0, 10, 10)})
+    monkeypatch.setattr(
+        calculate_route.ReferenceData,
+        "from_db",
+        staticmethod(lambda session, data_dir=None: reference),
+    )
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "1")
+
+    assert calculate_route._needs_remote_network(make_payload(inside), None) is False
+    assert calculate_route._needs_remote_network(make_payload(outside), None) is True
+    assert (
+        calculate_route._needs_remote_network(
+            make_payload(outside, ["A"]), None
+        )
+        is False
+    )
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "0")
+    assert calculate_route._needs_remote_network(make_payload(outside), None) is False
 
 
 def test_sync_calculation_concurrency_limit(

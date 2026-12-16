@@ -33,10 +33,10 @@ from typing import Iterable, Mapping, Sequence
 
 import numpy as np
 import rasterio
-from rasterio.windows import Window, from_bounds
 from shapely.geometry.base import BaseGeometry
 
 from app.core.geometry import load_polygon, pixel_areas_ha_cached, validate_aoi_id
+from app.core.raster_utils import clipped_window, index_by_year, read_band
 from scripts.carbon_units import Params, c_from_biomass, e_per_ha_per_year
 
 # Каталог данных по умолчанию: app/core/stock.py -> app/data.
@@ -145,38 +145,9 @@ def load_aoi_polygon(
     return polygon
 
 
-def _clipped_window(src: rasterio.DatasetReader, polygon: BaseGeometry) -> Window | None:
-    """Окно растра, покрывающее bbox полигона и обрезанное по границам растра.
-
-    Смещения округляются вниз, а концы — вверх, чтобы окно гарантированно
-    покрывало весь полигон (частично попавшие в него пиксели входят целиком).
-    """
-    raw = from_bounds(*polygon.bounds, transform=src.transform)
-    row_off = max(0, int(np.floor(raw.row_off)))
-    col_off = max(0, int(np.floor(raw.col_off)))
-    row_end = min(src.height, int(np.ceil(raw.row_off + raw.height)))
-    col_end = min(src.width, int(np.ceil(raw.col_off + raw.width)))
-    if row_end <= row_off or col_end <= col_off:
-        return None
-    return Window(col_off, row_off, col_end - col_off, row_end - row_off)
-
-
-def _read_band(
-    src: rasterio.DatasetReader, band: int, window: Window
-) -> np.ndarray:
-    """Читает канал окна как float с учётом scale/offset и NoData.
-
-    NoData сравнивается с сырыми значениями (до scale/offset), потому что
-    тег относится именно к ним. Ноль — валидное значение: в маску попадает
-    только реальный NoData и NaN.
-    """
-    raw = src.read(band, window=window)
-    data = raw.astype(float)
-    if src.nodata is not None:
-        data = np.where(raw == src.nodata, np.nan, data)
-    scale = src.scales[band - 1] if src.scales else 1.0
-    offset = src.offsets[band - 1] if src.offsets else 0.0
-    return data * scale + offset
+# Общие хелперы вынесены в raster_utils; имена оставлены для совместимости.
+_clipped_window = clipped_window
+_read_band = read_band
 
 
 def _weighted_mean(values: np.ndarray, weights: np.ndarray) -> float:
@@ -285,21 +256,9 @@ def stock_series(
     ]
 
 
-def _index_by_year(
-    stocks: Sequence[YearlyStock] | Mapping[int, YearlyStock],
-) -> dict[int, YearlyStock]:
-    """Индексирует запасы по году, отвергая дубли и пустой набор."""
-    items = (
-        stocks.values() if isinstance(stocks, Mapping) else stocks
-    )
-    index: dict[int, YearlyStock] = {}
-    for stock in items:
-        if stock.year in index:
-            raise StockError(f"год {stock.year} встречается в ряду дважды")
-        index[stock.year] = stock
-    if not index:
-        raise StockError("пустой годовой ряд: нечего сравнивать")
-    return index
+def _index_by_year(stocks):
+    """Индексирует запасы по году (общий хелпер с ошибкой StockError)."""
+    return index_by_year(stocks, error_cls=StockError)
 
 
 def stock_change(

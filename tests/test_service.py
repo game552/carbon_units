@@ -192,6 +192,20 @@ def test_calculate_and_save_roundtrip(session, data_dir: Path):
 
 
 @requires_data
+def test_cached_changes_key_uses_geometry_digest(clear_service_caches, monkeypatch):
+    """В ключе кэша — SHA-256 WKB, а не много мегабайт исходной геометрии."""
+    from shapely.geometry import Polygon
+
+    monkeypatch.setattr(calc_service, "changes_features", lambda *a, **k: [])
+    polygon = Polygon([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
+    calc_service._cached_changes("A", polygon.wkb_hex, "/tmp", 0.47)
+
+    keys = list(calc_service._CHANGES_CACHE)
+    assert len(keys) == 1
+    assert len(keys[0][1]) == 64
+    assert keys[0][1] != polygon.wkb_hex
+
+
 def test_data_directory_is_not_modified(data_dir: Path):
     """Расчёт не создаёт БД и файлов внутри ``app/data``."""
     before = sorted(path.name for path in data_dir.iterdir())

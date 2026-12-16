@@ -1,6 +1,6 @@
 """Параметры методики из app/data/methodology/parameters.csv.
 
-Модуль читает таблицу параметров (pandas, `utf-8-sig` — в файле BOM),
+Модуль читает таблицу параметров (stdlib csv, `utf-8-sig` — в файле BOM),
 разбирает числа и отношение `CO2_per_C="44/12"`, а также сверяет ключевые
 значения с `Params` из scripts/carbon_units.py, чтобы код и CSV не расходились.
 """
@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List
 
-import pandas as pd
+import csv
 
 from scripts.carbon_units import Params
 
@@ -68,8 +68,18 @@ def parse_number(value) -> float:
 
 def load_params(path: str) -> MethodologyParams:
     """Загружает parameters.csv в `MethodologyParams`."""
-    df = pd.read_csv(path, encoding="utf-8-sig")
-    values = dict(zip(df["parameter"].astype(str).str.strip(), df["value"]))
+    with open(path, encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        columns = set(reader.fieldnames or [])
+        if "parameter" not in columns or "value" not in columns:
+            raise ValueError(
+                f"в {path} нет обязательных колонок parameter/value"
+            )
+        values = {}
+        for row in reader:
+            name = str(row.get("parameter") or "").strip()
+            if name:
+                values[name] = row.get("value")
     return params_from_values(values)
 
 

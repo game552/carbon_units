@@ -31,10 +31,10 @@ from typing import Any
 
 import numpy as np
 import rasterio
-from rasterio.windows import Window, from_bounds
 from shapely.geometry.base import BaseGeometry
 
 from app.core.geometry import pixel_areas_ha_cached, validate_aoi_id
+from app.core.raster_utils import clipped_window, read_band
 from app.core.stock import (
     AGB_BAND,
     DEFAULT_CF,
@@ -115,44 +115,12 @@ def _resolve_data_dir(data_dir: str | Path | None) -> Path:
     return Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
 
 
-def _clipped_window(
-    src: rasterio.DatasetReader, polygon: BaseGeometry
-) -> Window | None:
-    """Окно растра, покрывающее bbox полигона и обрезанное по его границам.
-
-    Логика совпадает с :mod:`app.core.stock`: смещения округляются вниз, а
-    концы — вверх, чтобы частично попавшие в полигон пиксели входили целиком.
-    """
-    raw = from_bounds(*polygon.bounds, transform=src.transform)
-    row_off = max(0, int(np.floor(raw.row_off)))
-    col_off = max(0, int(np.floor(raw.col_off)))
-    row_end = min(src.height, int(np.ceil(raw.row_off + raw.height)))
-    col_end = min(src.width, int(np.ceil(raw.col_off + raw.width)))
-    if row_end <= row_off or col_end <= col_off:
-        return None
-    return Window(col_off, row_off, col_end - col_off, row_end - row_off)
+_clipped_window = clipped_window
 
 
-def _read_band(
-    src: rasterio.DatasetReader, band: int, window: Window
-) -> np.ndarray:
-    """Читает канал окна как float с учётом scale/offset и NoData.
-
-    NoData сравнивается с сырыми значениями до scale/offset; ноль остаётся
-    допустимым значением. Отсутствующий канал — ошибка входных данных:
-    молчаливые нули дали бы ложную «нулевую неопределённость».
-    """
-    if src.count < band:
-        raise UncertaintyError(
-            f"нет канала {band} в растре {src.name} (каналов: {src.count})"
-        )
-    raw = src.read(band, window=window)
-    data = raw.astype(float)
-    if src.nodata is not None:
-        data = np.where(raw == src.nodata, np.nan, data)
-    scale = src.scales[band - 1] if src.scales else 1.0
-    offset = src.offsets[band - 1] if src.offsets else 0.0
-    return data * scale + offset
+def _read_band(src, band: int, window):
+    """Читает канал; отсутствие канала — ошибка входных данных."""
+    return read_band(src, band, window, require=True, error_cls=UncertaintyError)
 
 
 def _same_grid(a: rasterio.DatasetReader, b: rasterio.DatasetReader) -> bool:

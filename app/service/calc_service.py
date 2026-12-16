@@ -19,12 +19,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from uuid import UUID, uuid4
@@ -415,7 +417,43 @@ def _geometry_from_wkb(geometry_wkb_hex: str) -> BaseGeometry:
     return wkb.loads(bytes.fromhex(geometry_wkb_hex))
 
 
-@lru_cache(maxsize=16)
+def _geometry_digest(geometry_wkb_hex: str) -> str:
+    """SHA-256 WKB-геометрии: в ключе кэша хранится хеш, а не мегабайты WKB."""
+    return hashlib.sha256(geometry_wkb_hex.encode("ascii")).hexdigest()
+
+
+# Кэши ограничены числом записей; ключи — по хешу WKB, чтобы большие
+# пользовательские полигоны не удерживались в памяти ключами.
+_CACHE_LOCK = threading.Lock()
+_CHANGES_CACHE: OrderedDict[tuple, tuple] = OrderedDict()
+_CHANGES_CACHE_MAX = 16
+_STOCK_CACHE: OrderedDict[tuple, tuple] = OrderedDict()
+_STOCK_CACHE_MAX = 64
+_UNCERTAINTY_CACHE: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
+_UNCERTAINTY_CACHE_MAX = 64
+
+
+def _cache_get(cache: OrderedDict, key: tuple) -> Any:
+    with _CACHE_LOCK:
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+        return value
+
+
+def _cache_put(cache: OrderedDict, maxsize: int, key: tuple, value: Any) -> None:
+    with _CACHE_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > maxsize:
+            cache.popitem(last=False)
+
+
+def _cache_clear(cache: OrderedDict) -> None:
+    with _CACHE_LOCK:
+        cache.clear()
+
+
 def _cached_changes(
     aoi_id: str, geometry_wkb_hex: str, data_dir_key: str, cf: float
 ) -> tuple[dict[str, Any], ...]:
@@ -424,11 +462,20 @@ def _cached_changes(
     ``cf`` входит в ключ, потому что от него зависит оценка ΔC по событиям:
     смена параметра методики не должна отдавать результат старого расчёта.
     ``data_dir_key`` разводит каталоги данных. Исключения не кэшируются:
-    ``lru_cache`` запоминает только успешный результат, поэтому временный
-    сбой чтения не «залипает» навсегда.
+    в кэш попадает только успешный результат, поэтому временный сбой чтения
+    не «залипает» навсегда.
     """
+    key = (
+        aoi_id,
+        _geometry_digest(geometry_wkb_hex),
+        data_dir_key,
+        float(cf),
+    )
+    cached = _cache_get(_CHANGES_CACHE, key)
+    if cached is not None:
+        return cached
     geometry = _geometry_from_wkb(geometry_wkb_hex)
-    return tuple(
+    result = tuple(
         changes_features(
             aoi_id,
             geometry,
@@ -438,9 +485,13 @@ def _cached_changes(
             include_geometry=True,
         )
     )
+    _cache_put(_CHANGES_CACHE, _CHANGES_CACHE_MAX, key, result)
+    return result
 
 
-@lru_cache(maxsize=64)
+_cached_changes.cache_clear = lambda: _cache_clear(_CHANGES_CACHE)  # type: ignore[attr-defined]
+
+
 def _cached_stock_series(
     aoi_id: str,
     year_start: int,
@@ -450,8 +501,19 @@ def _cached_stock_series(
     cf: float,
 ) -> tuple[YearlyStock, ...]:
     """Наблюдаемый ряд CCI ``year_start..year_end`` (кэш по AOI/геометрии/CF)."""
+    key = (
+        aoi_id,
+        year_start,
+        year_end,
+        _geometry_digest(geometry_wkb_hex),
+        data_dir_key,
+        float(cf),
+    )
+    cached = _cache_get(_STOCK_CACHE, key)
+    if cached is not None:
+        return cached
     geometry = _geometry_from_wkb(geometry_wkb_hex)
-    return tuple(
+    result = tuple(
         stock_series(
             aoi_id,
             range(year_start, year_end + 1),
@@ -460,9 +522,13 @@ def _cached_stock_series(
             cf=cf,
         )
     )
+    _cache_put(_STOCK_CACHE, _STOCK_CACHE_MAX, key, result)
+    return result
 
 
-@lru_cache(maxsize=64)
+_cached_stock_series.cache_clear = lambda: _cache_clear(_STOCK_CACHE)  # type: ignore[attr-defined]
+
+
 def _uncertainty_range_cached(
     aoi_id: str,
     year_start: int,
@@ -473,8 +539,20 @@ def _uncertainty_range_cached(
     c_to_co2: float,
 ) -> dict[str, Any]:
     """Сценарный диапазон E по двум годам CCI (кэш по тем же ключам, что и ряд)."""
+    key = (
+        aoi_id,
+        year_start,
+        year_end,
+        _geometry_digest(geometry_wkb_hex),
+        data_dir_key,
+        float(cf),
+        float(c_to_co2),
+    )
+    cached = _cache_get(_UNCERTAINTY_CACHE, key)
+    if cached is not None:
+        return cached
     geometry = _geometry_from_wkb(geometry_wkb_hex)
-    return uncertainty_range(
+    result = uncertainty_range(
         aoi_id,
         year_start,
         year_end,
@@ -483,6 +561,11 @@ def _uncertainty_range_cached(
         cf=cf,
         c_to_co2=c_to_co2,
     )
+    _cache_put(_UNCERTAINTY_CACHE, _UNCERTAINTY_CACHE_MAX, key, result)
+    return result
+
+
+_uncertainty_range_cached.cache_clear = lambda: _cache_clear(_UNCERTAINTY_CACHE)  # type: ignore[attr-defined]
 
 
 def _cached_uncertainty_range(
@@ -1007,63 +1090,73 @@ def _prepare_remote_parts(
         reason = f"не удалось выделить территорию вне AOI: {_short_reason(str(exc))}"
         return [], [reason], [reason]
 
-    # Защита POST: общий лимит числа частей остатка.
+    # Часть за дата-линией считаем отдельно: bbox 340° не должен попадать
+    # в мозаику (иначе merge аллоцирует полосу на весь мир). Лимит частей
+    # проверяем уже после разбиения, иначе одна полоса через ±180 обходит его.
+    pieces = [
+        piece for geometry in leftovers for piece in split_antimeridian(geometry)
+    ]
     parts_limit = settings.remote_max_parts() if max_parts is None else int(max_parts)
-    if len(leftovers) > parts_limit:
+    if len(pieces) > parts_limit:
         reason = (
             "остаток вне AOI разбит на "
-            f"{len(leftovers)} частей, превышен лимит "
+            f"{len(pieces)} частей, превышен лимит "
             f"{parts_limit} (REMOTE_MAX_PARTS или async-лимит); "
             "расчёт разбит на части не выполняется"
         )
         logger.warning("%s", reason)
         return [], [reason], [reason]
 
-    for geometry in leftovers:
-        # Часть за дата-линией считаем отдельно: bbox 340° не должен
-        # попадать в мозаику (иначе merge аллоцирует полосу на весь мир).
-        for piece in split_antimeridian(geometry):
-            try:
-                part = remote_part.prepare_remote_part(
-                    piece,
-                    request,
-                    params,
-                    session=session,
-                    max_area_ha=max_area_ha,
-                    max_tiles=max_tiles,
-                )
-            except remote_part.RemotePartUncovered as exc:
-                # Остаток был, но покрытия источников для него нет: не теряем
-                # его молча — стабильное предупреждение + причина статуса.
-                _restore_session(session)
-                logger.warning("%s", exc.reason)
-                warnings.append(exc.reason)
-                warnings.extend(_dedupe(exc.warnings))
-                reasons.append(exc.reason)
-                continue
-            except remote_part.RemotePartError as exc:
-                _restore_session(session)
-                reason = f"расчёт по территории вне AOI недоступен: {exc.reason}"
-                logger.warning("%s", reason)
-                warnings.append(reason)
-                reasons.append(reason)
-                continue
-            except Exception as exc:  # непредвиденный сбой конвейера — fallback
-                # Конвейер мог уронить внешнюю сессию: без отката save_calc упадёт.
-                _restore_session(session)
-                logger.warning("сетевой конвейер вне AOI упал: %s", exc)
-                reason = (
-                    "расчёт по территории вне AOI недоступен: "
-                    f"{_short_reason(str(exc))}"
-                )
-                warnings.append(reason)
-                reasons.append(reason)
-                continue
-            if part is None or part.key in seen_keys:
-                continue
-            seen_keys.add(part.key)
-            parts.append(part)
-            warnings.extend(part.warnings)
+    if pieces:
+        # Очистка старого кэша — один раз на расчёт, а не на каждую часть.
+        try:
+            removed = remote_part._cleanup_stale_requests()
+            if removed:
+                logger.info("очищено устаревших каталогов запросов: %s", len(removed))
+        except Exception:
+            logger.warning("не удалось очистить устаревшие каталоги запросов")
+    for piece in pieces:
+        try:
+            part = remote_part.prepare_remote_part(
+                piece,
+                request,
+                params,
+                session=session,
+                max_area_ha=max_area_ha,
+                max_tiles=max_tiles,
+            )
+        except remote_part.RemotePartUncovered as exc:
+            # Остаток был, но покрытия источников для него нет: не теряем
+            # его молча — стабильное предупреждение + причина статуса.
+            _restore_session(session)
+            logger.warning("%s", exc.reason)
+            warnings.append(exc.reason)
+            warnings.extend(_dedupe(exc.warnings))
+            reasons.append(exc.reason)
+            continue
+        except remote_part.RemotePartError as exc:
+            _restore_session(session)
+            reason = f"расчёт по территории вне AOI недоступен: {exc.reason}"
+            logger.warning("%s", reason)
+            warnings.append(reason)
+            reasons.append(reason)
+            continue
+        except Exception as exc:  # непредвиденный сбой конвейера — fallback
+            # Конвейер мог уронить внешнюю сессию: без отката save_calc упадёт.
+            _restore_session(session)
+            logger.warning("сетевой конвейер вне AOI упал: %s", exc)
+            reason = (
+                "расчёт по территории вне AOI недоступен: "
+                f"{_short_reason(str(exc))}"
+            )
+            warnings.append(reason)
+            reasons.append(reason)
+            continue
+        if part is None or part.key in seen_keys:
+            continue
+        seen_keys.add(part.key)
+        parts.append(part)
+        warnings.extend(part.warnings)
 
     # Любая ошибка части могла оставить сессию неактивной: save_calc должен
     # получить рабочую сессию даже ценой потери провенанса фрагментов.

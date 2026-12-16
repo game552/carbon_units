@@ -7,15 +7,15 @@ side effect'ов на импорте нет — всё выполняется п
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import math
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Iterable
-
-import pandas as pd
 
 # Имя файла каталога внутри каталога данных.
 CATALOG_FILENAME = "file_catalog.csv"
@@ -97,39 +97,45 @@ def _resolve_data_dir(data_dir: str | Path | None) -> Path:
     return Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
 
 
-def load_catalog(catalog_path: str | Path | None = None) -> pd.DataFrame:
+def _is_missing(value: Any) -> bool:
+    """Пустое значение ячейки CSV/БД: None, NaN или пустая строка."""
+    if value is None:
+        return True
+    if isinstance(value, float) and math.isnan(value):
+        return True
+    return isinstance(value, str) and not value.strip()
+
+
+def load_catalog(catalog_path: str | Path | None = None) -> list[dict[str, str]]:
     """Загружает каталог файлов из CSV (``utf-8-sig``) и проверяет колонки."""
     path = (
         Path(catalog_path)
         if catalog_path is not None
         else DEFAULT_DATA_DIR / CATALOG_FILENAME
     )
-    catalog = pd.read_csv(path, encoding="utf-8-sig")
-
-    missing = [column for column in REQUIRED_COLUMNS if column not in catalog.columns]
-    if missing:
-        raise ValueError(f"в каталоге {path} нет обязательных колонок: {missing}")
-
-    return catalog
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        columns = set(reader.fieldnames or [])
+        missing = [column for column in REQUIRED_COLUMNS if column not in columns]
+        if missing:
+            raise ValueError(f"в каталоге {path} нет обязательных колонок: {missing}")
+        return [dict(row) for row in reader]
 
 
 def catalog_index(catalog: Any) -> dict[str, dict[str, Any]]:
     """Каталог в виде ``{relative_path: запись}`` для быстрого поиска.
 
-    Принимает ``pandas.DataFrame`` (CSV-режим) или список словарей (БД-режим).
-    Записи без ``relative_path`` (``None``/``NaN``/пустая строка) пропускаются:
-    по ним нечего искать. Прочие типы (например, ``pandas.Series``) отвергаются
-    ``TypeError`` с понятным текстом, а не падают на внутреннем API pandas.
+    Принимает список словарей (CSV- и БД-режим). Записи без
+    ``relative_path`` (``None``/``NaN``/пустая строка) пропускаются: по ним
+    нечего искать. Прочие типы отвергаются ``TypeError``.
     """
     if catalog is None:
         return {}
-    if isinstance(catalog, pd.DataFrame):
-        records = catalog.to_dict("records")
-    elif isinstance(catalog, (list, tuple)):
+    if isinstance(catalog, (list, tuple)):
         records = list(catalog)
     else:
         raise TypeError(
-            "catalog_index ожидает DataFrame или список словарей, "
+            "catalog_index ожидает список словарей, "
             f"получено {type(catalog)!r}"
         )
 
@@ -138,7 +144,7 @@ def catalog_index(catalog: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(row, dict):
             continue
         relative_path = row.get("relative_path")
-        if relative_path is None or pd.isna(relative_path):
+        if _is_missing(relative_path):
             continue
         key = str(relative_path).strip()
         if not key:
@@ -147,13 +153,15 @@ def catalog_index(catalog: Any) -> dict[str, dict[str, Any]]:
     return index
 
 
-def select_aoi(catalog: pd.DataFrame, aoi_id: str) -> pd.DataFrame:
+def select_aoi(catalog: list[dict[str, Any]], aoi_id: str) -> list[dict[str, Any]]:
     """Оставляет в каталоге записи выбранного AOI.
 
     Бросает ``ValueError``, если такого AOI в каталоге нет.
     """
-    selected = catalog[catalog["aoi_id"] == aoi_id]
-    if selected.empty:
+    selected = [
+        row for row in catalog if not _is_missing(row.get("aoi_id")) and str(row.get("aoi_id")) == aoi_id
+    ]
+    if not selected:
         raise ValueError(f"AOI {aoi_id!r} отсутствует в каталоге файлов")
     return selected
 
@@ -282,7 +290,7 @@ def _iter_record_checks(
             expected_size=record["size_bytes"],
             expected_sha256=str(record["sha256"]),
             data_dir=data_dir,
-            aoi_id=None if pd.isna(aoi_raw) else str(aoi_raw),
+            aoi_id=None if _is_missing(aoi_raw) else str(aoi_raw),
             chunk_size=chunk_size,
         )
         checks.append(check)
@@ -292,7 +300,7 @@ def _iter_record_checks(
 def verify_catalog(
     aoi_id: str | None = None,
     *,
-    catalog: pd.DataFrame | None = None,
+    catalog: list[dict[str, Any]] | None = None,
     catalog_path: str | Path | None = None,
     data_dir: str | Path | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
@@ -307,5 +315,5 @@ def verify_catalog(
     selected = table if aoi_id is None else select_aoi(table, aoi_id)
     base = _resolve_data_dir(data_dir)
 
-    checks = _iter_record_checks(selected.to_dict("records"), base, chunk_size)
+    checks = _iter_record_checks(selected, base, chunk_size)
     return CatalogReport(aoi_id=aoi_id, checks=checks)

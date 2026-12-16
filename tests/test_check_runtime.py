@@ -11,9 +11,15 @@ from scripts import check_runtime
 def _make_job_db(path: Path, failed: int = 0) -> None:
     conn = sqlite3.connect(path)
     try:
-        conn.execute("CREATE TABLE job (job_id TEXT, status TEXT)")
+        conn.execute(
+            "CREATE TABLE job "
+            "(job_id TEXT, status TEXT, created_at TEXT, finished_at TEXT)"
+        )
         for index in range(failed):
-            conn.execute("INSERT INTO job VALUES (?, 'failed')", (f"j{index}",))
+            conn.execute(
+                "INSERT INTO job VALUES (?, 'failed', datetime('now'), datetime('now'))",
+                (f"j{index}",),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -51,6 +57,38 @@ def test_check_runtime_reports_failed_jobs(tmp_path: Path) -> None:
         ]
     )
     assert good == 0
+
+
+def test_check_runtime_ignores_old_failed_jobs(tmp_path: Path) -> None:
+    """Старые failed-задания вне окна не дают ложной тревоги."""
+    db_path = tmp_path / "app.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "CREATE TABLE job "
+            "(job_id TEXT, status TEXT, created_at TEXT, finished_at TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO job VALUES ('old', 'failed', "
+            "'2020-01-01 00:00:00', '2020-01-01 00:00:00')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    url = f"sqlite:///{db_path.as_posix()}"
+    code = check_runtime.main(
+        [
+            "--var-dir",
+            str(tmp_path),
+            "--database-url",
+            url,
+            "--min-free-mb",
+            "0",
+            "--max-failed-jobs",
+            "0",
+        ]
+    )
+    assert code == 0
 
 
 def test_check_runtime_missing_db_returns_error(tmp_path: Path) -> None:

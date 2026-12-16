@@ -320,35 +320,22 @@ docker compose exec -T api python scripts/backup_db.py \
 Копии в `./var/backups` лежат на том же диске и не защищают от потери
 сервера — периодически забирайте их во внешнее хранилище.
 
-Ручной вариант через SQLite Backup API (как раньше):
+Храните копии вне сервера (например, периодически забирайте `var/backups`
+во внешнее хранилище): на том же диске они не защищают от потери сервера.
+
+Восстановление (останавливайте и `api`, и `backup`, иначе фоновый цикл может
+писать в БД во время замены):
 
 ```bash
-mkdir -p backups
-docker compose exec -T api python - <<'PY'
-import sqlite3
-
-src = sqlite3.connect("/app/var/app.db")
-dst = sqlite3.connect("/app/var/app.db.backup")
-src.backup(dst)
-dst.close()
-src.close()
-PY
-docker compose cp api:/app/var/app.db.backup "./backups/app-$(date +%F).db"
-docker compose exec -T api rm -f /app/var/app.db.backup
+docker compose stop api backup
+docker compose run --rm --no-deps api python scripts/restore_db.py \
+  --backup /app/var/backups/app-YYYYMMDD-HHMMSS.db
+docker compose start api backup
 ```
 
-Храните бэкапы вне сервера и настройте ротацию (например, cron + удаление
-копий старше 30 дней).
-
-Восстановление:
-
-```bash
-docker compose stop api
-docker compose cp ./backups/app-YYYY-MM-DD.db api:/app/var/app.db
-docker compose start api
-```
-
-После восстановления проверьте копию и API:
+`restore_db.py` проверяет копию, атомарно заменяет `/app/var/app.db`,
+удаляет старые `app.db-wal`/`app.db-shm` и повторно проверяет результат.
+После восстановления проверьте API:
 
 ```bash
 docker compose exec -T api python scripts/backup_db.py --verify-backup /app/var/app.db

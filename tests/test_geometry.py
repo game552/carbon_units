@@ -201,6 +201,24 @@ def test_pixel_area_cache_respects_byte_budget(monkeypatch) -> None:
     assert (first == second).all()
 
 
+def test_pixel_area_cache_key_uses_geometry_digest(monkeypatch) -> None:
+    """Ключ кэша площадей хранит SHA-256 геометрии, а не её WKB."""
+    from app.core import geometry
+    from app.core.geometry import pixel_areas_ha_cached
+
+    geometry.pixel_areas_ha_cached.cache_clear()
+    transform = rasterio.transform.from_origin(10.0, 60.0, 0.01, 0.01)
+    polygon = Polygon([(10.0, 59.99), (10.03, 59.99), (10.03, 59.97), (10.0, 59.97)])
+    monkeypatch.setattr(geometry, "_PIXEL_AREA_CACHE_MAX_BYTES", 10**9)
+    try:
+        pixel_areas_ha_cached(transform, (4, 4), polygon)
+        keys = list(geometry._PIXEL_AREA_CACHE)
+        assert len(keys) == 1
+        assert len(keys[0][2]) == 64
+    finally:
+        geometry.pixel_areas_ha_cached.cache_clear()
+
+
 def test_pixel_areas_chunked_matches_full(monkeypatch) -> None:
     """Разбиение окна на чанки не меняет результат по пикселям."""
     from app.core import geometry

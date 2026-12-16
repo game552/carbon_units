@@ -38,9 +38,13 @@ from pyproj import CRS, Transformer
 from rasterio.windows import Window, from_bounds
 from shapely.geometry import box
 from shapely.geometry.base import BaseGeometry
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
 from app.core import catalog, coverage, download, mosaic, settings
 from app.core.geometry import load_polygon, validate_aoi_id
+from app.core.raster_utils import band_source_urls, unique_values
 from app.core.tiles import crosses_antimeridian
 from app.db import repository
 
@@ -146,35 +150,9 @@ def _resolve_tile_keys(
     return keys or [fallback]
 
 
-def _unique(values: Sequence[str]) -> list[str]:
-    """Убирает повторы URL, сохраняя порядок."""
-    seen: set[str] = set()
-    result: list[str] = []
-    for value in values:
-        if value in seen:
-            continue
-        seen.add(value)
-        result.append(value)
-    return result
-
-
-def _source_urls(path: Path, band: int) -> list[str]:
-    """URL-ы канала из тега ``source_urls`` (JSON) либо ``source_url``."""
-    try:
-        with rasterio.open(path) as src:
-            tags = src.tags(int(band))
-    except rasterio.errors.RasterioIOError:
-        return []
-    raw = tags.get("source_urls")
-    if raw:
-        try:
-            values = json.loads(raw)
-        except (TypeError, ValueError):
-            values = None
-        if isinstance(values, list):
-            return [str(value) for value in values if value]
-    url = tags.get("source_url")
-    return [str(url)] if url else []
+# Общие URL-хелперы вынесены в raster_utils.
+_unique = unique_values
+_source_urls = band_source_urls
 
 
 def _tile_keys_tag(path: Path) -> list[str]:
@@ -346,6 +324,93 @@ def _request_hash(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _provenance_engine(session: Any) -> Engine | None:
+    """Движок для отдельной короткой сессии провенанса (или ``None``).
+
+    Для файловой БД провенанс пишется отдельной сессией с немедленным
+    коммитом, чтобы не держать write-lock SQLite во время сетевых загрузок.
+    In-memory SQLite (StaticPool/одно соединение) остаётся на сессии
+    вызывающего кода, иначе тесты и одна общая in-memory БД конфликтуют.
+    """
+    get_bind = getattr(session, "get_bind", None)
+    if not callable(get_bind):
+        return None
+    bind = get_bind()
+    if not isinstance(bind, Engine):
+        return None
+    url = getattr(bind, "url", None)
+    if (
+        url is not None
+        and url.get_backend_name() == "sqlite"
+        and url.database in (None, "", ":memory:")
+    ):
+        return None
+    if isinstance(getattr(bind, "pool", None), StaticPool):
+        return None
+    return bind
+
+
+def _write_fragment(
+    session: Any,
+    *,
+    source_id: str,
+    product: str,
+    role: str,
+    url: str,
+    tile_key: str,
+    bbox: BBox,
+    crs: str,
+    resolution_m: float,
+    path: Path,
+    license_accepted: bool,
+    request_hash: str,
+) -> None:
+    """Запись одной строки провенанса в переданной сессии (SAVEPOINT)."""
+    if not session.is_active:
+        try:
+            session.rollback()
+        except Exception as exc:
+            logger.warning(
+                "не удалось восстановить сессию перед записью провенанса: %s", exc
+            )
+            return
+    with session.begin_nested():
+        # FK ``data_fragment.source_id → sources.source_id``: без источника
+        # вставка невозможна. Источник не создаём — пропускаем провенанс.
+        if not repository.source_exists(source_id, session=session):
+            logger.warning(
+                "источник %s отсутствует в sources: провенанс фрагмента "
+                "%s/%s пропущен",
+                source_id,
+                tile_key,
+                role,
+            )
+            return
+        sha256, size_bytes = _sha256_file(path)
+        repository.upsert_data_fragment(
+            {
+                "source_id": source_id,
+                "product": product,
+                "role": role,
+                "url": url,
+                "tile_key": tile_key,
+                "bbox_west": bbox[0],
+                "bbox_south": bbox[1],
+                "bbox_east": bbox[2],
+                "bbox_north": bbox[3],
+                "crs": crs,
+                "resolution_m": resolution_m,
+                "sha256": sha256,
+                "size_bytes": size_bytes,
+                "local_path": str(path),
+                "status": "ok",
+                "license_accepted": license_accepted,
+                "request_hash": request_hash,
+            },
+            session=session,
+        )
+
+
 def _record(
     session: Any,
     *,
@@ -364,9 +429,10 @@ def _record(
     """Пишет провенанс фрагмента, если передана сессия.
 
     Провенанс — вспомогательный слой: его ошибка (в том числе FK на
-    отсутствующий ``sources.source_id``) не должна ронять расчёт. Запись идёт
-    в **SAVEPOINT**, а сбой превращается в предупреждение в лог, поэтому
-    внешняя сессия остаётся рабочей и отчёт можно сохранить.
+    отсутствующий ``sources.source_id``) не должна ронять расчёт. Для файловой
+    БД запись идёт отдельной короткой сессией с коммитом, чтобы не держать
+    write-lock SQLite во время сетевых загрузок; для in-memory — в сессии
+    вызывающего кода через SAVEPOINT.
     """
     if session is None:
         return
@@ -376,51 +442,52 @@ def _record(
             bbox = tuple(float(value) for value in src.bounds)
     except rasterio.errors.RasterioIOError:
         pass
-    # Сессия могла быть «отравлена» прошлой ошибкой — сначала восстановить.
-    if not session.is_active:
+    engine = _provenance_engine(session)
+    if engine is not None:
+        prov_session = Session(bind=engine, expire_on_commit=False)
         try:
-            session.rollback()
+            _write_fragment(
+                prov_session,
+                source_id=source_id,
+                product=product,
+                role=role,
+                url=url,
+                tile_key=tile_key,
+                bbox=bbox,
+                crs=crs,
+                resolution_m=resolution_m,
+                path=path,
+                license_accepted=license_accepted,
+                request_hash=request_hash,
+            )
+            prov_session.commit()
         except Exception as exc:
+            prov_session.rollback()
             logger.warning(
-                "не удалось восстановить сессию перед записью провенанса: %s", exc
+                "провенанс фрагмента %s/%s (%s) пропущен: %s",
+                source_id,
+                role,
+                tile_key,
+                exc,
             )
-            return
+        finally:
+            prov_session.close()
+        return
     try:
-        with session.begin_nested():
-            # FK ``data_fragment.source_id → sources.source_id``: без источника
-            # вставка невозможна. Источник не создаём — пропускаем провенанс.
-            if not repository.source_exists(source_id, session=session):
-                logger.warning(
-                    "источник %s отсутствует в sources: провенанс фрагмента "
-                    "%s/%s пропущен",
-                    source_id,
-                    tile_key,
-                    role,
-                )
-                return
-            sha256, size_bytes = _sha256_file(path)
-            repository.upsert_data_fragment(
-                {
-                    "source_id": source_id,
-                    "product": product,
-                    "role": role,
-                    "url": url,
-                    "tile_key": tile_key,
-                    "bbox_west": bbox[0],
-                    "bbox_south": bbox[1],
-                    "bbox_east": bbox[2],
-                    "bbox_north": bbox[3],
-                    "crs": crs,
-                    "resolution_m": resolution_m,
-                    "sha256": sha256,
-                    "size_bytes": size_bytes,
-                    "local_path": str(path),
-                    "status": "ok",
-                    "license_accepted": license_accepted,
-                    "request_hash": request_hash,
-                },
-                session=session,
-            )
+        _write_fragment(
+            session,
+            source_id=source_id,
+            product=product,
+            role=role,
+            url=url,
+            tile_key=tile_key,
+            bbox=bbox,
+            crs=crs,
+            resolution_m=resolution_m,
+            path=path,
+            license_accepted=license_accepted,
+            request_hash=request_hash,
+        )
     except Exception as exc:
         # Откат SAVEPOINT уже выполнен: внешняя сессия/расчёт продолжаются.
         logger.warning(
