@@ -239,10 +239,11 @@ def test_catalog_index_skips_empty_relative_path() -> None:
     assert set(catalog_index(records)) == {"a.tif"}
 
 
-def test_catalog_index_rejects_non_list(catalog_row: dict[str, object]) -> None:
+def test_catalog_index_rejects_non_list() -> None:
     """Словарь не список записей: понятный TypeError."""
+    row = {"relative_path": "RU_TVER_01/CCI_Biomass_2015.tif", "sha256": "x"}
     with pytest.raises(TypeError):
-        catalog_index(catalog_row)
+        catalog_index(row)
 
 
 def test_path_traversal_rejected(tmp_path: Path) -> None:

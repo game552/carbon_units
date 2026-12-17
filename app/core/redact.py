@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from typing import Sequence
 
 # Абсолютные пути в текстах исключений: в отчёт попадает только имя файла.
@@ -18,12 +17,14 @@ _URL_QUERY_RE = re.compile(r"(?P<base>https?://[^\s\"'<>?]+)\?[^\s\"'<>]*")
 
 
 def _basename(match: re.Match[str]) -> str:
-    """Оставляет от абсолютного пути только имя файла."""
+    """Оставляет от абсолютного пути только имя файла.
+
+    Путь разбирается вручную по обоим разделителям (``/`` и ``\\``),
+    чтобы результат не зависел от ОС: на Linux ``Path`` не считает
+    обратный слэш разделителем.
+    """
     value = match.group(0).rstrip(".,:;")
-    try:
-        name = Path(value).name
-    except (OSError, ValueError):
-        return value
+    name = re.split(r"[\\/]", value)[-1]
     return name or value
 
 

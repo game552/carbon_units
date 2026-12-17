@@ -559,6 +559,7 @@ def test_remote_parts_limit_returns_reason_without_pipeline(monkeypatch):
     assert any("REMOTE_MAX_PARTS" in text for text in reasons)
 
 
+@requires_data
 def test_baseline_missing_blocks_remote_materialization(
     tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ):

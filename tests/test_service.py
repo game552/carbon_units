@@ -206,6 +206,7 @@ def test_cached_changes_key_uses_geometry_digest(clear_service_caches, monkeypat
     assert keys[0][1] != polygon.wkb_hex
 
 
+@requires_data
 def test_data_directory_is_not_modified(data_dir: Path):
     """Расчёт не создаёт БД и файлов внутри ``app/data``."""
     before = sorted(path.name for path in data_dir.iterdir())
