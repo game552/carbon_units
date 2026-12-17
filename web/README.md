@@ -126,7 +126,7 @@ docker compose up -d web
 
 - `http://127.0.0.1:8080/` — статика SPA (SPA fallback на `index.html`);
 - `http://127.0.0.1:8080/api/health` → `api:8000/health` (префикс `/api`
-  срезается, тело запроса до 8 МБ, таймаут прокси 120 с);
+  срезается, тело запроса до 8 МБ, таймаут прокси 900 с);
 - `http://127.0.0.1:8080/healthz` — healthcheck контейнера (200 без API).
 
 Контейнер `web` ждёт `api` в статусе `healthy` (`depends_on.condition`).

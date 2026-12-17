@@ -7,8 +7,10 @@
 ## Архитектура
 
 - **`app/api`** — FastAPI-приложение: `GET /health`, `POST /calculate`,
-  `GET /calc/{calc_id}`, `GET /aoi`, `GET /calcs`, `GET /analytics/*`;
-  Pydantic-модели отчёта, запроса, списков и аналитики.
+  `POST /calculate/async`, `GET /jobs`, `GET /jobs/{job_id}`,
+  `GET /calc/{calc_id}`, `GET /aoi`, `GET /calcs`, `GET /coverage`,
+  `POST /coverage`, `GET /analytics/*`;
+  Pydantic-модели отчёта, запроса, списков, заданий и аналитики.
 - **`app/service/calc_service.py`** — оркестратор расчёта: чистая функция
   `calculate` и обёртка `calculate_and_save`, которая пишет отчёт в БД;
   справочники приходят объектом `ReferenceData` (`app/core/reference.py`) —
@@ -136,7 +138,8 @@ SQL-аналитика по сохранённым расчётам — `GET /an
 дней; `0` — выключено). Ручной запуск:
 
 ```bash
-.venv/Scripts/python.exe scripts/prune_history.py --days 90 --dry-run
+# без --apply — только подсчёт, удаление не выполняется
+.venv/Scripts/python.exe scripts/prune_history.py --days 90
 .venv/Scripts/python.exe scripts/prune_history.py --days 90 --apply
 ```
 
@@ -144,7 +147,7 @@ SQL-аналитика по сохранённым расчётам — `GET /an
 
 Образ API основан на `python:3.14-slim`: версия совпадает с проверенным
 окружением, а `rasterio`/`pyproj`/`shapely` ставятся из wheel'ов, поэтому
-системные пакеты не нужны (добавлен только `libgomp1`). Контейнер работает
+системные пакеты не нужны (добавлены только `libgomp1` и `libexpat1`). Контейнер работает
 от непривилегированного пользователя; миграции выполняются при старте.
 
 `docker-compose.yml` поднимает три сервиса:

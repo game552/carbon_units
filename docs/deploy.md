@@ -22,7 +22,7 @@
 ```bash
 sudo mkdir -p /opt/carbon-units
 sudo chown "$USER":"$USER" /opt/carbon-units
-git clone <URL-репозитория> /opt/carbon-units
+git clone https://github.com/game552/carbon_units.git /opt/carbon-units
 cd /opt/carbon-units
 ```
 
@@ -95,13 +95,18 @@ cp .env.example .env
 | `MAX_QUEUED_JOBS_PER_SESSION` | `5` | Лимит активных async-заданий на сессию |
 | `BACKUP_INTERVAL_SECONDS` | `86400` | Интервал фонового бэкапа в сервисе `backup` |
 | `BACKUP_KEEP_DAYS` | `14` | Сколько дней хранить копии `var/backups/app-*.db` |
+| `DOWNLOAD_TIMEOUT` | `60` | Таймаут HTTP/TIFF-запросов, секунды |
 | `DOWNLOAD_MAX_ATTEMPTS` | `3` | Число попыток открыть/прочитать удалённый растр при 5xx/сетевых сбоях |
 | `DOWNLOAD_RETRY_DELAY` | `1` | Базовая пауза перед повтором загрузки, секунды (backoff экспоненциальный) |
 | `DOWNLOAD_PARALLELISM` | `3` | Число потоков параллельной загрузки лет CCI (`1` — последовательно) |
+| `REQUESTS_DIR` | `/app/var/requests` | Каталог материализованных окон сетевых запросов внутри контейнера |
+| `REMOTE_CACHE_TTL_DAYS` | `14` | Срок хранения кэша окон запросов, дни |
+| `REMOTE_MAX_AREA_HA` | `20000` | Лимит площади одной части «остатка» для sync, га |
+| `REMOTE_MAX_PARTS` | `4` | Лимит числа частей «остатка» для sync |
+| `REMOTE_MAX_TILES` | `64` | Лимит тайлов на продукт для sync |
 | `REMOTE_MAX_AREA_HA_ASYNC` | `200000` | Лимит площади части для async |
 | `REMOTE_MAX_PARTS_ASYNC` | `16` | Лимит числа частей для async |
 | `REMOTE_MAX_TILES_ASYNC` | `256` | Лимит тайлов на продукт для async |
-| `REMOTE_MAX_TILES` | `64` | Лимит тайлов на продукт для sync |
 
 По умолчанию оба порта публикуются только на loopback (`127.0.0.1`): снаружи
 сервисы недоступны, пока не задан `BIND_ADDR=0.0.0.0`. Публиковать порты в
@@ -323,9 +328,6 @@ docker compose exec -T api python scripts/backup_db.py \
 Копии в `./var/backups` лежат на том же диске и не защищают от потери
 сервера — периодически забирайте их во внешнее хранилище.
 
-Храните копии вне сервера (например, периодически забирайте `var/backups`
-во внешнее хранилище): на том же диске они не защищают от потери сервера.
-
 Восстановление (останавливайте и `api`, и `backup`, иначе фоновый цикл может
 писать в БД во время замены):
 
@@ -387,8 +389,8 @@ docker compose up -d --force-recreate web
 - Мониторинг состояния (диск, размер `var/requests`, failed-задания):
   `python scripts/check_runtime.py --min-free-mb 200 --max-failed-jobs 20`
   (лимит записей при обходе кэша — `--max-requests-entries`, по умолчанию 5000;
-  его превышение считается проблемой).
-  (можно запускать по cron или из внешнего мониторинга).
+  его превышение считается проблемой); можно запускать по cron или из
+  внешнего мониторинга.
 - `web/nginx.conf` уже закрывает `/api/docs`, `/api/redoc` и
   `/api/openapi.json` (404), ограничивает методы API `GET/POST` и добавляет
   базовые заголовки безопасности. HSTS имеет смысл только при терминации TLS

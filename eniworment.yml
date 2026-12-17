@@ -1,11 +1,10 @@
-name: geo-analysis
+name: carbon-units
 
 channels:
   - conda-forge
-  - defaults
 
 dependencies:
-  - python=3.11
-  - numpy
-  - pyproj
-  - pytest
+  - python=3.14
+  - pip
+  - pip:
+      - -r requirements.txt

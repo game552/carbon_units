@@ -34,7 +34,7 @@ flowchart TD
     Browser["Браузер / React SPA"]
     Vite["Vite dev proxy или nginx"]
     API["FastAPI: app/api"]
-    Route["Маршрут POST /calculate"]
+    Route["Маршрут POST /calculate или /calculate/async"]
     Request["CalculateRequest: валидация"]
     Service["calc_service.calculate_and_save()"]
     Ref["ReferenceData.from_db(): справочники из SQLite"]
@@ -43,7 +43,7 @@ flowchart TD
     Report["Report 1.2"]
     Repo["db/repository.py + db/normalize.py"]
     SQLite[("SQLite: справочники и отчёты")]
-    ReadAPI["GET /calc/{id}, /calcs, /aoi, /health"]
+    ReadAPI["GET /calc/{id}, /calcs, /aoi, /health, /coverage, /jobs, /analytics/*"]
     UI["История / форма / карта / карточка отчёта"]
 
     Browser --> Vite --> API
@@ -82,27 +82,29 @@ flowchart TD
 | `requirements.txt` | Python-зависимости приложения и тестов. |
 | `pytest.ini` | Конфигурация pytest: каталог тестов, Python path и параметры вывода. |
 | `alembic.ini` | Настройки инструмента миграций Alembic. |
-| `eniworment.yml` | Альтернативное conda-окружение; имя файла исторически содержит опечатку. |
+| `eniworment.yml` | Альтернативное conda-окружение (Python 3.14 + `requirements.txt`); имя файла исторически содержит опечатку. |
 | `main.py` | Демонстрационный запуск формул без старта HTTP API. |
-| `opencode.json` | Конфигурация локального инструментария OpenCode; не участвует в работе API. |
-| `AGENTS.md` | Локальные инструкции по устройству и ограничениям проекта; не является частью приложения. |
 
 ## 4. Backend: API
 
 | Файл | Назначение |
 | --- | --- |
-| `app/api/main.py` | Создаёт приложение FastAPI, подключает маршруты и при старте запускает необязательную загрузку справочников. |
-| `app/api/deps.py` | Выдаёт SQLAlchemy-сессию как зависимость FastAPI, коммитит при успехе и откатывает при исключении. |
+| `app/api/main.py` | Создаёт приложение FastAPI, подключает маршруты, при старте запускает авто-сидинг справочников, retention и in-process воркер async-заданий. |
+| `app/api/deps.py` | Зависимости API: SQLAlchemy-сессия (коммит/откат), анонимная cookie-сессия и опциональная HTTP Basic аутентификация (кроме `/health`). |
 | `app/api/routes/health.py` | `GET /health`: проверка доступности процесса API. |
-| `app/api/routes/calculate.py` | `POST /calculate` запускает и сохраняет расчёт; `GET /calc/{calc_id}` читает отчёт. |
+| `app/api/routes/calculate.py` | `POST /calculate` — синхронный расчёт с ограничением параллелизма, `POST /calculate/async` — постановка в очередь, `GET /calc/{calc_id}` читает отчёт. |
 | `app/api/routes/history.py` | `GET /calcs` возвращает историю, `GET /aoi` — список участков и их геометрии. |
 | `app/api/routes/coverage.py` | `GET /coverage` (покрытие по bbox) и `POST /coverage` (по реальной GeoJSON-геометрии; все пересекающиеся тайлы). |
+| `app/api/routes/jobs.py` | `GET /jobs` и `GET /jobs/{job_id}`: список и статус асинхронных заданий расчёта. |
+| `app/api/routes/analytics.py` | SQL-аналитика: `GET /analytics/summary`, `/analytics/aoi`, `/analytics/yearly`, `/analytics/changes`. |
 | `app/api/schemas/__init__.py` | Публичный экспорт схем и типов API. |
 | `app/api/schemas/request.py` | Pydantic-модель и валидация запроса на расчёт. |
 | `app/api/schemas/report.py` | Источник истины для отчёта версии 1.2: статусы, поля, ограничения и генерация JSON Schema. |
 | `app/api/schemas/report.schema.json` | JSON Schema для внешних клиентов; должна соответствовать Pydantic-моделям. |
 | `app/api/schemas/lists.py` | Схемы ответов списка AOI и истории расчётов. |
 | `app/api/schemas/coverage.py` | Схемы покрытия: `CoverageRequest` (GeoJSON-геометрия) и `CoverageResponse`. |
+| `app/api/schemas/jobs.py` | Схемы метаданных асинхронных заданий (контракт `Report` 1.2 не меняют). |
+| `app/api/schemas/analytics.py` | Строгие схемы ответов SQL-аналитики (`extra="forbid"`). |
 
 Основные маршруты:
 
@@ -115,6 +117,13 @@ flowchart TD
 | `GET /aoi` | Справочник участков для формы и карты. |
 | `GET /coverage` | Покрытие источников для bbox по реестру тайлов. |
 | `POST /coverage` | Покрытие источников для реальной GeoJSON-геометрии; все пересекающиеся тайлы. |
+| `POST /calculate/async` | Постановка расчёта в очередь async-заданий (`202` + `job_id`). |
+| `GET /jobs` | Список асинхронных заданий (`limit`, `offset`). |
+| `GET /jobs/{job_id}` | Статус задания: `queued`/`running`/`ok`/`failed`. |
+| `GET /analytics/summary` | Сводка по сохранённым расчётам. |
+| `GET /analytics/aoi` | Статистика по AOI (`limit`, `offset`). |
+| `GET /analytics/yearly` | Годовой ряд по всем расчётам. |
+| `GET /analytics/changes` | Статистика изменений по причинам. |
 
 ## 5. Backend: сервисы и расчётное ядро
 
@@ -145,6 +154,11 @@ flowchart TD
 | `app/core/settings.py` | Настройки сетевого слоя из env: флаги загрузки, `REQUESTS_DIR`, лимиты remote/async, провайдеры и зеркала. |
 | `app/core/download.py` | Сетевой фундамент E2a: шаблоны URL CCI/GFC/MODIS, подпись PC `/sign` с кэшем по `msft:expiry`, HTTP HEAD и открытие COG через `/vsicurl/`. |
 | `app/core/clip.py` | Материализация окон растров (CCI/GFC/MODIS) в layout `stock`/`changes`; провенанс в `data_fragment`, безопасная валидация `aoi_key`. |
+| `app/core/tiles.py` | Глобальный офлайн-реестр тайлов (сетка 10°×10°) и footprint продуктов CCI/GFC/MODIS; разбиение по антимеридиану. |
+| `app/core/mosaic.py` | Мозаика нескольких растровых окон тайлов в один GeoTIFF (`rasterio.merge`) для сетевого конвейера «остатка». |
+| `app/core/providers.py` | Провайдеры-агрегаторы источников: порядок из `*_PROVIDER_ORDER`, fallback на следующего, доменная ошибка при отказе всех. |
+| `app/core/redact.py` | Очистка текстов причин: маскирование путей и подписанных URL, дедупликация. |
+| `app/core/raster_utils.py` | Общие хелперы чтения растровых каналов и работы со списками URL для `stock`/`uncertainty`/`changes`/`clip`/`remote_part`. |
 
 ### Базовая линия «на лету» (E2b-1)
 
@@ -243,6 +257,11 @@ CCI/GFC/MODIS-файлы тоже переиспользуются (флаг г�
 | `scripts/carbon_units.py` | Формульное ядро и CLI: загрузка baseline, тренд, базовые выбросы, расчёт потенциальных единиц и проверка таблицы. |
 | `scripts/provision_data.py` | Проверка провенанса локального набора файлов по размеру и SHA-256; не скачивает данные. |
 | `scripts/load_reference_data.py` | Импорт AOI, источников, параметров, baseline и каталога в БД; поддерживает проверку, принудительный повторный импорт и prune. |
+| `scripts/backup_db.py` | Резервная копия SQLite через backup API, `PRAGMA integrity_check` и ротация копий; `--verify-backup` проверяет существующую копию. |
+| `scripts/restore_db.py` | Восстановление SQLite из проверенной копии (требует остановленных `api`/`backup`, `--force --stop-services-confirmed`). |
+| `scripts/prune_history.py` | Retention: удаление старых расчётов, заданий и `data_fragment` (`--days`; без `--apply` — только подсчёт). |
+| `scripts/check_providers.py` | Проверка доступности агрегаторов CCI/GFC/MODIS с целевого хоста. |
+| `scripts/check_runtime.py` | Проверка эксплуатационного состояния сервиса: диск, кэш запросов, failed-задания. |
 
 ## 6. База данных и миграции
 
@@ -255,6 +274,7 @@ CCI/GFC/MODIS-файлы тоже переиспользуются (флаг г�
 | `app/db/session.py` | Создание движка/сессий, выбор `DATABASE_URL`, подготовка каталога SQLite и включение внешних ключей. |
 | `app/db/repository.py` | Чтение и запись справочников и расчётов, импорт CSV, upsert, история и дедупликация по отпечатку входа. |
 | `app/db/normalize.py` | Преобразование отчёта в строки таблиц `calc_*`, обратная сборка и проверка полноты нормализованной записи. |
+| `app/db/analytics.py` | SQL-агрегаты по `calc`/`calc_*` для `/analytics/*` без загрузки строк в Python. |
 
 Ключевые таблицы справочников: `aoi`, `sources`, `parameters`, `baseline`,
 `catalog`, `reference_import`. Результат расчёта хранится
@@ -396,38 +416,53 @@ CCI/GFC/MODIS-файлы тоже переиспользуются (флаг г�
 | `tests/test_smoke_env.py` | Smoke-проверки импортов и базовой работоспособности окружения. |
 | `tests/test_stock.py` | Чтение CCI Biomass, годовые запасы и изменение запасов. |
 | `tests/test_uncertainty.py` | Сценарный диапазон неопределённости выбросов. |
+| `tests/test_analytics.py` | SQL-аналитика по нормализованным таблицам на in-memory SQLite. |
+| `tests/test_auth.py` | Необязательная HTTP Basic аутентификация API (кроме `/health`). |
+| `tests/test_backup.py` | Резервное копирование, проверка и ротация SQLite. |
+| `tests/test_calc_save_missing_source.py` | Регрессия: сохранение отчёта при сбое провенанса (отсутствующий `source_id`). |
+| `tests/test_check_runtime.py` | Проверка эксплуатационного состояния `scripts/check_runtime.py`. |
+| `tests/test_jobs.py` | Очередь async-заданий: жизненный цикл, `run_once`, статусы. |
+| `tests/test_mosaic.py` | Мозаика тайлов (E3) на синтетических GeoTIFF. |
+| `tests/test_migration_0004.py` | Миграция `0004` (таблица `job`): upgrade/downgrade. |
+| `tests/test_migration_0005.py` | Миграция `0005` (удаление `cache_manifest`): upgrade/downgrade. |
+| `tests/test_providers.py` | Порядок провайдеров, fallback, запрет сети при `DOWNLOAD_ENABLED=0`. |
+| `tests/test_providers_rf.py` | Живая проверка провайдеров из РФ (`RUN_NETWORK_TESTS=1`). |
+| `tests/test_remote_part.py` | Сетевой конвейер «остатка» вне AOI без реальной сети. |
+| `tests/test_sessions.py` | Анонимные сессии и изоляция расчётов. |
+| `tests/test_tiles.py` | Реестр тайлов `app.core.tiles`: сетка, границы, имена. |
 
 ## 10. CI, запуск и развёртывание
 
 | Файл | Назначение |
 | --- | --- |
-| `.github/workflows/ci.yml` | CI: установка Python-зависимостей и запуск pytest. |
+| `.github/workflows/ci.yml` | CI: джоба `test` — `ruff check` и `pytest` на Python 3.14; джоба `web` — `npm ci` и `npm run build` (typecheck + бандл). |
 | `docs/api_contract.md` | Подробный контракт отчёта и списковых API; синхронизируется с Pydantic-моделями. |
 | `docs/deploy.md` | Развёртывание Docker Compose на VDS, переменные, healthcheck и резервное копирование SQLite. |
 | `docs/project_structure.md` | Эта схема проекта и каталог файлов. |
+| `docs/licenses.md` | Лицензии источников данных и сторонних библиотек, атрибуции и ограничения. |
+| `docs/adr/0001-db-source-of-truth-and-normalized-report.md` | ADR: БД — источник истины справочников, нормализация отчёта в `calc_*`. |
+| `docs/adr/0002-global-coverage.md` | ADR: глобальная сетка покрытия, footprint продуктов и `TileNotFound`. |
+| `docs/adr/0003-retention-and-shutdown.md` | ADR: retention истории, остановка воркера и удаление `cache_manifest`. |
 | `web/README.md` | Локальная разработка и сборка frontend. |
 
 Для локальной разработки API запускается через Uvicorn, frontend — через Vite.
-Для контейнерного запуска Compose поднимает API и nginx с собранной SPA;
-nginx проксирует `/api` в FastAPI. Внешняя подложка карты требует интернет,
-но сама расчётная логика работает с локальными данными.
+Для контейнерного запуска Compose поднимает API, nginx с собранной SPA и
+сервис `backup`; nginx проксирует `/api` в FastAPI. Внешняя подложка карты
+требует интернет, но сама расчётная логика работает с локальными данными.
 
 ## 11. Артефакты и файлы вне основной схемы
 
 Следующие файлы/каталоги присутствуют в рабочем окружении, но не являются
 исходниками приложения:
 
-- `var/app.db` и резервные копии — локальное runtime-состояние SQLite;
+- `var/app.db`, `var/requests`, `var/backups` — локальное runtime-состояние
+  SQLite, кэш сетевых запросов и резервные копии БД;
 - `graphify-out/` — генерируемый граф и wiki Graphify; полезен для навигации,
   но может быть устаревшим и не является источником истины;
-- `.idea/`, `.venv/`, `web/node_modules/`, `__pycache__/` — настройки IDE,
-  Python/Node окружения и кэши;
-- `.opencode/` — локальные определения агентов и команд разработки;
-- `agent_env_project-master/` — вендоренный проект конфигураций агента,
-  не часть приложения Carbon Units.
-
-`AGENTS.md`, `.env` и часть конфигураций инструментов относятся к локальной
-рабочей копии; их наличие не гарантируется в чистом клоне.
+- `.idea/`, `.venv/`, `web/node_modules/`, `__pycache__/`, `.pytest_cache/`,
+  `.ruff_cache/` — настройки IDE, Python/Node окружения и кэши;
+- `.env` — локальные значения переменных окружения; в git не входит,
+  шаблон — `.env.example`.
 
 ## 12. Важные ограничения
 

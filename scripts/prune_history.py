@@ -1,7 +1,7 @@
 """Удаление старых расчётов и заданий из БД (retention).
 
 Пример:
-    .venv/Scripts/python.exe scripts/prune_history.py --days 90 --dry-run
+    .venv/Scripts/python.exe scripts/prune_history.py --days 90
     .venv/Scripts/python.exe scripts/prune_history.py --days 90 --apply
 
 Удаляет завершённые задания (``ok``/``failed``), ``calc`` и провенанс
