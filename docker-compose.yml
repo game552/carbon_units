@@ -97,12 +97,15 @@ services:
     command:
       - sh
       - -c
-      - >
+      - |
         while true; do
-          python scripts/backup_db.py --db /app/var/app.db
-          --out-dir /app/var/backups --keep-days "$$BACKUP_KEEP_DAYS" || true;
+          python scripts/backup_db.py --db /app/var/app.db --out-dir /app/var/backups --keep-days "$$BACKUP_KEEP_DAYS" || true;
           sleep "$$BACKUP_INTERVAL_SECONDS";
         done
+    # Своего HTTP-порта у сервиса нет: healthcheck из образа API (порт 8000)
+    # к нему неприменим.
+    healthcheck:
+      disable: true
     restart: unless-stopped
     logging:
       driver: json-file
