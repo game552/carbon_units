@@ -29,6 +29,7 @@ import os
 import re
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -594,6 +595,84 @@ def _read_cci_pair(
 # ------------------------------- CCI -------------------------------
 
 
+def _write_cci_clip(
+    path: Path,
+    *,
+    aoi_key: str,
+    bbox: BBox,
+    year: int,
+    array: np.ndarray,
+    crs: Any,
+    transform: Any,
+    dtype: str,
+    href_agb: str,
+    href_sd: str,
+) -> None:
+    """Записывает двухканальный GeoTIFF CCI с тегами провенанса."""
+    _write_raster(
+        path,
+        array,
+        crs=crs,
+        transform=transform,
+        dtype=dtype,
+        nodata=None,
+        descriptions=("AGB", "AGB_SD"),
+        dataset_tags={
+            "aoi_id": aoi_key,
+            "processing": (
+                "native-grid rectangular crop; two original variables stacked; "
+                "no resampling"
+            ),
+            "product": "ESA CCI Biomass",
+            "product_version": "7.0",
+            "source_doi": "10.5285/6429d1aafe1e43b9b414e4a5a7f8b903",
+            "temporal_meaning": "annual average estimate, not exact acquisition date",
+            "year": str(year),
+            "bbox": json.dumps([float(value) for value in bbox]),
+            "AREA_OR_POINT": "Area",
+        },
+        band_tags={
+            1: {
+                "units": "Mg dry matter ha-1",
+                "scale_factor": "1",
+                "add_offset": "0",
+                "source_url": href_agb,
+            },
+            2: {
+                "units": "Mg dry matter ha-1",
+                "scale_factor": "1",
+                "add_offset": "0",
+                "source_url": href_sd,
+            },
+        },
+        scales=(1.0, 1.0),
+        offsets=(0.0, 0.0),
+    )
+
+
+def _download_cci_year(entry: dict[str, Any]) -> tuple[str, str]:
+    """Скачивает и записывает один год CCI (для параллельного пула)."""
+    agb, sd, transform, crs, dtype, href_agb, href_sd = _read_cci_pair(
+        entry["agb_candidates"],
+        entry["sd_candidates"],
+        entry["bbox"],
+        entry["year"],
+    )
+    _write_cci_clip(
+        entry["path"],
+        aoi_key=entry["aoi_key"],
+        bbox=entry["bbox"],
+        year=entry["year"],
+        array=np.stack([agb, sd]),
+        crs=crs,
+        transform=transform,
+        dtype=dtype,
+        href_agb=href_agb,
+        href_sd=href_sd,
+    )
+    return href_agb, href_sd
+
+
 def _materialize_cci_one(
     base: Path,
     aoi_key: str,
@@ -603,12 +682,16 @@ def _materialize_cci_one(
     session: Any,
     tile_key: str,
 ) -> list[Path]:
-    """Материализует клипы CCI одного тайла (без диспетчеризации тайлов)."""
+    """Материализует клипы CCI одного тайла (без диспетчеризации тайлов).
+
+    Несколько отсутствующих лет скачиваются параллельно (``DOWNLOAD_PARALLELISM``);
+    провенанс пишется в основную сессию последовательно после загрузки.
+    """
     target_dir = _aoi_dir(base, aoi_key)
-    paths: list[Path] = []
     used_roles = ("AGB", "AGB_SD")
-    for year in years:
-        year = int(year)
+    entries: list[dict[str, Any]] = []
+    for raw_year in years:
+        year = int(raw_year)
         path = target_dir / f"CCI_Biomass_{year}.tif"
         agb_candidates = download.href_candidates(
             download.CCI_SOURCE_ID, "AGB", tile_key, years=[year]
@@ -616,82 +699,59 @@ def _materialize_cci_one(
         sd_candidates = download.href_candidates(
             download.CCI_SOURCE_ID, "AGB_SD", tile_key, years=[year]
         )[0]
-        href_agb = agb_candidates[0]
-        href_sd = sd_candidates[0]
+        entries.append(
+            {
+                "year": year,
+                "path": path,
+                "aoi_key": aoi_key,
+                "bbox": bbox,
+                "agb_candidates": agb_candidates,
+                "sd_candidates": sd_candidates,
+                "existing": _valid_existing(path) and _bbox_matches(path, bbox),
+                "href_agb": agb_candidates[0] if agb_candidates else None,
+                "href_sd": sd_candidates[0] if sd_candidates else None,
+            }
+        )
 
-        if _valid_existing(path) and _bbox_matches(path, bbox):
-            for role, url in zip(used_roles, (href_agb, href_sd)):
-                _record(
-                    session,
-                    source_id=download.CCI_SOURCE_ID,
-                    product=CCI_PRODUCT,
-                    role=role,
-                    url=url,
-                    tile_key=tile_key,
-                    bbox=bbox,
-                    crs="EPSG:4326",
-                    resolution_m=CCI_RESOLUTION_M,
-                    path=path,
-                    license_accepted=settings.cci_license_accepted(),
-                    request_hash=_request_hash(
-                        download.CCI_SOURCE_ID, tile_key, role, bbox,
-                        {"years": [year], "version": CCI_VERSION},
-                    ),
-                )
-            paths.append(path)
-            continue
-
+    missing = [entry for entry in entries if not entry["existing"]]
+    if missing:
         if not settings.cci_license_accepted():
             raise download.LicenseNotAccepted(
                 "лицензия CCI не принята (CCI_LICENSE_ACCEPTED=0)"
             )
         download.ensure_network_enabled()
+        workers = max(1, settings.download_parallelism())
+        unique_years = len({entry["year"] for entry in missing}) == len(missing)
+        if workers > 1 and len(missing) > 1 and unique_years:
+            with ThreadPoolExecutor(
+                max_workers=min(workers, len(missing)),
+                thread_name_prefix="cci-dl",
+            ) as pool:
+                futures = [
+                    pool.submit(_download_cci_year, entry) for entry in missing
+                ]
+                try:
+                    for entry, future in zip(missing, futures):
+                        href_agb, href_sd = future.result()
+                        entry["href_agb"] = href_agb
+                        entry["href_sd"] = href_sd
+                except Exception:
+                    for future in futures:
+                        future.cancel()
+                    raise
+        else:
+            for entry in missing:
+                href_agb, href_sd = _download_cci_year(entry)
+                entry["href_agb"] = href_agb
+                entry["href_sd"] = href_sd
 
-        agb, sd, transform, crs, dtype, href_agb, href_sd = _read_cci_pair(
-            agb_candidates, sd_candidates, bbox, year
-        )
-        array = np.stack([agb, sd])
-        _write_raster(
-            path,
-            array,
-            crs=crs,
-            transform=transform,
-            dtype=dtype,
-            nodata=None,
-            descriptions=("AGB", "AGB_SD"),
-            dataset_tags={
-                "aoi_id": aoi_key,
-                "processing": (
-                    "native-grid rectangular crop; two original variables stacked; "
-                    "no resampling"
-                ),
-                "product": "ESA CCI Biomass",
-                "product_version": "7.0",
-                "source_doi": "10.5285/6429d1aafe1e43b9b414e4a5a7f8b903",
-                "temporal_meaning": "annual average estimate, not exact acquisition date",
-                "year": str(year),
-                "bbox": json.dumps([float(value) for value in bbox]),
-                "AREA_OR_POINT": "Area",
-            },
-            band_tags={
-                1: {
-                    "units": "Mg dry matter ha-1",
-                    "scale_factor": "1",
-                    "add_offset": "0",
-                    "source_url": href_agb,
-                },
-                2: {
-                    "units": "Mg dry matter ha-1",
-                    "scale_factor": "1",
-                    "add_offset": "0",
-                    "source_url": href_sd,
-                },
-            },
-            scales=(1.0, 1.0),
-            offsets=(0.0, 0.0),
-        )
-
-        for role, url in zip(used_roles, (href_agb, href_sd)):
+    paths: list[Path] = []
+    for entry in entries:
+        year = entry["year"]
+        path = entry["path"]
+        for role, url in zip(
+            used_roles, (entry["href_agb"], entry["href_sd"])
+        ):
             _record(
                 session,
                 source_id=download.CCI_SOURCE_ID,
@@ -705,7 +765,10 @@ def _materialize_cci_one(
                 path=path,
                 license_accepted=settings.cci_license_accepted(),
                 request_hash=_request_hash(
-                    download.CCI_SOURCE_ID, tile_key, role, bbox,
+                    download.CCI_SOURCE_ID,
+                    tile_key,
+                    role,
+                    bbox,
                     {"years": [year], "version": CCI_VERSION},
                 ),
             )
@@ -799,6 +862,34 @@ def _merge_cci(
     )
 
 
+def _materialize_cci_multi_year(
+    base: Path,
+    aoi_key: str,
+    bbox: BBox,
+    year: int,
+    tile_keys: Sequence[str],
+) -> Path:
+    """Материализует CCI одного года по всем тайлам и склеивает мозаику."""
+    target_dir = _aoi_dir(base, aoi_key)
+    final = target_dir / f"CCI_Biomass_{year}.tif"
+    existing_keys = _tile_keys_tag(final) if _valid_existing(final) else None
+    if (
+        existing_keys
+        and set(existing_keys) == set(tile_keys)
+        and _bbox_matches(final, bbox)
+    ):
+        return final
+    tiles_base = base / "_tiles"
+    tile_paths = [
+        _materialize_cci_one(
+            tiles_base, key, bbox, [year], session=None, tile_key=key
+        )[0]
+        for key in tile_keys
+    ]
+    _merge_cci(tile_paths, final, year, aoi_key, tile_keys, bbox)
+    return final
+
+
 def _materialize_cci_multi(
     base: Path,
     aoi_key: str,
@@ -810,32 +901,47 @@ def _materialize_cci_multi(
 ) -> list[Path]:
     """Материализует CCI по всем тайлам и склеивает окна по годам.
 
-    CCI обязателен: сбой любого тайла пробрасывается (``DownloadError``),
-    чтобы вызывающий код не считал территорию покрытой частично.
+    Годы с отсутствующими файлами скачиваются параллельно
+    (``DOWNLOAD_PARALLELISM``); провенанс пишется в основную сессию
+    последовательно после слияния мозаик. CCI обязателен: сбой любого тайла
+    пробрасывается, чтобы не считать территорию покрытой частично.
     """
-    target_dir = _aoi_dir(base, aoi_key)
-    tiles_base = base / "_tiles"
+    year_list = [int(year) for year in years]
+    workers = max(1, settings.download_parallelism())
+    unique_years = len(set(year_list)) == len(year_list)
     results: list[Path] = []
-    for year in years:
-        year = int(year)
-        final = target_dir / f"CCI_Biomass_{year}.tif"
-        existing_keys = _tile_keys_tag(final) if _valid_existing(final) else None
-        if (
-            existing_keys
-            and set(existing_keys) == set(tile_keys)
-            and _bbox_matches(final, bbox)
-        ):
-            _record_existing_cci(final, year, bbox, tile_keys, session)
-            results.append(final)
-            continue
-        tile_paths = [
-            _materialize_cci_one(
-                tiles_base, key, bbox, [year], session=session, tile_key=key
-            )[0]
-            for key in tile_keys
-        ]
-        _merge_cci(tile_paths, final, year, aoi_key, tile_keys, bbox)
-        results.append(final)
+    if workers > 1 and len(year_list) > 1 and unique_years:
+        with ThreadPoolExecutor(
+            max_workers=min(workers, len(year_list)),
+            thread_name_prefix="cci-dl",
+        ) as pool:
+            futures = [
+                pool.submit(
+                    _materialize_cci_multi_year,
+                    base,
+                    aoi_key,
+                    bbox,
+                    year,
+                    tile_keys,
+                )
+                for year in year_list
+            ]
+            try:
+                for future in futures:
+                    results.append(future.result())
+            except Exception:
+                for future in futures:
+                    future.cancel()
+                raise
+    else:
+        for year in year_list:
+            results.append(
+                _materialize_cci_multi_year(
+                    base, aoi_key, bbox, year, tile_keys
+                )
+            )
+    for year, final in zip(year_list, results):
+        _record_existing_cci(final, year, bbox, tile_keys, session)
     return results
 
 

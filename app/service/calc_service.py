@@ -1067,6 +1067,7 @@ def _prepare_remote_parts(
     max_area_ha: float | None = None,
     max_parts: int | None = None,
     max_tiles: int | None = None,
+    leftovers: Sequence[BaseGeometry] | None = None,
 ) -> tuple[list[remote_part.RemotePart], list[str], list[str]]:
     """Готовит синтетические части «остатка» запроса вне AOI.
 
@@ -1079,16 +1080,19 @@ def _prepare_remote_parts(
     reasons: list[str] = []
     seen_keys: set[str] = set()
 
-    try:
-        # Порог читается из remote_part в момент вызова: подмена значения в
-        # тестах/диагностике не требует перезагрузки модуля сервиса.
-        leftovers = leftover_geometries(
-            query, aoi_geometries, min_area_ha=remote_part.MIN_REMOTE_AREA_HA
-        )
-    except Exception as exc:  # разность геометрий не должна давать 500
-        logger.warning("не удалось выделить остаток вне AOI: %s", exc)
-        reason = f"не удалось выделить территорию вне AOI: {_short_reason(str(exc))}"
-        return [], [reason], [reason]
+    if leftovers is None:
+        try:
+            # Порог читается из remote_part в момент вызова: подмена значения в
+            # тестах/диагностике не требует перезагрузки модуля сервиса.
+            leftovers = leftover_geometries(
+                query, aoi_geometries, min_area_ha=remote_part.MIN_REMOTE_AREA_HA
+            )
+        except Exception as exc:  # разность геометрий не должна давать 500
+            logger.warning("не удалось выделить остаток вне AOI: %s", exc)
+            reason = f"не удалось выделить территорию вне AOI: {_short_reason(str(exc))}"
+            return [], [reason], [reason]
+    else:
+        leftovers = list(leftovers)
 
     # Часть за дата-линией считаем отдельно: bbox 340° не должен попадать
     # в мозаику (иначе merge аллоцирует полосу на весь мир). Лимит частей
@@ -1338,6 +1342,8 @@ def calculate(
     max_area_ha: float | None = None,
     max_parts: int | None = None,
     max_tiles: int | None = None,
+    query_geometry: BaseGeometry | None = None,
+    precomputed_leftovers: Sequence[BaseGeometry] | None = None,
 ) -> Report:
     """Считает отчёт по валидированному запросу.
 
@@ -1400,7 +1406,11 @@ def calculate(
         )
 
     try:
-        query = load_polygon(request.geometry.model_dump())
+        query = (
+            query_geometry
+            if query_geometry is not None
+            else load_polygon(request.geometry.model_dump())
+        )
         query_area = polygon_area_ha(query)
     except Exception as exc:  # некорректная геометрия не должна ломать API
         logger.warning("некорректная геометрия запроса: %s", exc)
@@ -1485,6 +1495,7 @@ def calculate(
             max_area_ha=max_area_ha,
             max_parts=max_parts,
             max_tiles=max_tiles,
+            leftovers=precomputed_leftovers,
         )
         if remote_parts:
             sources = dedupe_sources(

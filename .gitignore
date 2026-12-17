@@ -49,6 +49,7 @@ tmp/
 temp/
 
 # ===== Сборка и артефакты =====
+*.tar.gz
 build/
 dist/
 out/

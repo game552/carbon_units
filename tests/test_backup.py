@@ -113,8 +113,16 @@ def test_restore_backup_replaces_db_and_removes_wal(tmp_path: Path) -> None:
 
     # Без --force существующая БД не перезаписывается.
     assert restore_db.main(["--backup", str(target), "--db", str(source)]) == 2
+    assert (
+        restore_db.main(
+            ["--backup", str(target), "--db", str(source), "--force"]
+        )
+        == 2
+    )
 
-    restored = restore_db.restore_backup(target, source, force=True)
+    restored = restore_db.restore_backup(
+        target, source, force=True, stop_services_confirmed=True
+    )
 
     assert restored == source
     assert not wal.exists() and not shm.exists()
@@ -123,7 +131,14 @@ def test_restore_backup_replaces_db_and_removes_wal(tmp_path: Path) -> None:
         assert ids == [1]
     assert (
         restore_db.main(
-            ["--backup", str(target), "--db", str(source), "--force"]
+            [
+                "--backup",
+                str(target),
+                "--db",
+                str(source),
+                "--force",
+                "--stop-services-confirmed",
+            ]
         )
         == 0
     )
@@ -140,7 +155,9 @@ def test_restore_backup_refuses_locked_db(tmp_path: Path) -> None:
     try:
         conn.execute("BEGIN IMMEDIATE")
         with pytest.raises(RuntimeError, match="занята"):
-            restore_db.restore_backup(target, source, force=True)
+            restore_db.restore_backup(
+                target, source, force=True, stop_services_confirmed=True
+            )
     finally:
         conn.rollback()
         conn.close()

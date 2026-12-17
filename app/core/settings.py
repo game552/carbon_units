@@ -19,6 +19,8 @@
   растр при 5xx/сетевых сбоях (по умолчанию ``3``).
 * ``DOWNLOAD_RETRY_DELAY`` — базовая пауза перед повтором, секунды
   (по умолчанию ``1``; растёт экспоненциально).
+* ``DOWNLOAD_PARALLELISM`` — число потоков для параллельной загрузки лет
+  CCI (по умолчанию ``3``; ``1`` — последовательно).
 * ``REQUESTS_DIR`` — корень материализованных окон под запросы
   (по умолчанию ``var/requests``).
 * ``REMOTE_MAX_AREA_HA`` — максимальная площадь одной синтетической части
@@ -72,6 +74,7 @@ CCI_LICENSE_ACCEPTED_ENV = "CCI_LICENSE_ACCEPTED"
 DOWNLOAD_TIMEOUT_ENV = "DOWNLOAD_TIMEOUT"
 DOWNLOAD_MAX_ATTEMPTS_ENV = "DOWNLOAD_MAX_ATTEMPTS"
 DOWNLOAD_RETRY_DELAY_ENV = "DOWNLOAD_RETRY_DELAY"
+DOWNLOAD_PARALLELISM_ENV = "DOWNLOAD_PARALLELISM"
 REQUESTS_DIR_ENV = "REQUESTS_DIR"
 REMOTE_MAX_AREA_HA_ENV = "REMOTE_MAX_AREA_HA"
 REMOTE_MAX_PARTS_ENV = "REMOTE_MAX_PARTS"
@@ -117,6 +120,7 @@ DEFAULT_MODIS_PROVIDER_ORDER = ("planetary_computer", "custom", "constructed")
 DEFAULT_DOWNLOAD_TIMEOUT = 60.0
 DEFAULT_DOWNLOAD_MAX_ATTEMPTS = 3
 DEFAULT_DOWNLOAD_RETRY_DELAY = 1.0
+DEFAULT_DOWNLOAD_PARALLELISM = 3
 DEFAULT_REQUESTS_DIR = _REPO_ROOT / "var" / "requests"
 DEFAULT_REMOTE_MAX_AREA_HA = 20000.0
 DEFAULT_REMOTE_MAX_PARTS = 4
@@ -184,6 +188,13 @@ def download_retry_delay() -> float:
     """Базовая пауза перед повтором загрузки, секунды (``DOWNLOAD_RETRY_DELAY``)."""
     return _env_positive_float(
         DOWNLOAD_RETRY_DELAY_ENV, DEFAULT_DOWNLOAD_RETRY_DELAY
+    )
+
+
+def download_parallelism() -> int:
+    """Число потоков загрузки лет CCI (``DOWNLOAD_PARALLELISM``)."""
+    return _env_positive_int(
+        DOWNLOAD_PARALLELISM_ENV, DEFAULT_DOWNLOAD_PARALLELISM
     )
 
 
@@ -400,6 +411,7 @@ __all__ = [
     "CCI_URL_MIRRORS_ENV",
     "DEFAULT_CCI_PROVIDER_ORDER",
     "DEFAULT_DOWNLOAD_MAX_ATTEMPTS",
+    "DEFAULT_DOWNLOAD_PARALLELISM",
     "DEFAULT_DOWNLOAD_RETRY_DELAY",
     "DEFAULT_DOWNLOAD_TIMEOUT",
     "DEFAULT_GFC_PROVIDER_ORDER",
@@ -422,6 +434,7 @@ __all__ = [
     "SESSION_SECRET_ENV",
     "SESSION_TTL_SECONDS_ENV",
     "DOWNLOAD_MAX_ATTEMPTS_ENV",
+    "DOWNLOAD_PARALLELISM_ENV",
     "DOWNLOAD_RETRY_DELAY_ENV",
     "DOWNLOAD_TIMEOUT_ENV",
     "GFC_PROVIDER_ORDER_ENV",
@@ -446,6 +459,7 @@ __all__ = [
     "cci_url_mirrors",
     "download_enabled",
     "download_max_attempts",
+    "download_parallelism",
     "download_retry_delay",
     "download_timeout",
     "env_list",

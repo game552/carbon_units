@@ -74,7 +74,9 @@ def test_sync_remote_calculation_requires_async_when_network_enabled(
 
     monkeypatch.setenv("DOWNLOAD_ENABLED", "1")
     monkeypatch.setattr(
-        calculate_route, "_needs_remote_network", lambda payload, session: True
+        calculate_route,
+        "_remote_network_check",
+        lambda payload, session: (True, None, None, None),
     )
     payload = {key: value for key, value in valid_payload.items() if key != "aoi_ids"}
     response = client.post("/calculate", json=payload)
@@ -125,6 +127,13 @@ def test_needs_remote_network_checks_leftover(
         )
         is False
     )
+    needs, ref, query, leftovers = calculate_route._remote_network_check(
+        make_payload(outside), None
+    )
+    assert needs is True
+    assert ref is reference
+    assert query is not None
+    assert leftovers
     monkeypatch.setenv("DOWNLOAD_ENABLED", "0")
     assert calculate_route._needs_remote_network(make_payload(outside), None) is False
 

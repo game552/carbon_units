@@ -214,6 +214,93 @@ def test_cci_pair_does_not_retry_all_404(monkeypatch):
     assert calls == ["https://agb.example/2015.tif"]
 
 
+def test_materialize_cci_downloads_missing_years_in_parallel(
+    tmp_path, monkeypatch
+):
+    """Несколько отсутствующих лет CCI скачиваются параллельно, порядок сохранён."""
+    import threading
+
+    monkeypatch.setenv("DOWNLOAD_ENABLED", "1")
+    monkeypatch.setenv("CCI_LICENSE_ACCEPTED", "1")
+    monkeypatch.setenv("DOWNLOAD_PARALLELISM", "2")
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=5)
+    transform = Affine(0.001, 0.0, 32.9, 0.0, -0.001, 56.7)
+
+    def fake_pair(agb_candidates, sd_candidates, bbox, year):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            barrier.wait()
+        finally:
+            with lock:
+                active -= 1
+        return (
+            np.full((10, 10), 100, dtype=np.uint16),
+            np.full((10, 10), 10, dtype=np.uint16),
+            transform,
+            CRS.from_epsg(4326),
+            "uint16",
+            agb_candidates[0],
+            sd_candidates[0],
+        )
+
+    monkeypatch.setattr(clip, "_read_cci_pair", fake_pair)
+    base = tmp_path / "requests"
+    paths = clip.materialize_cci(base, "RU_TVER_01", POLYGON, [2020, 2019])
+
+    assert paths == [
+        base / "RU_TVER_01" / "CCI_Biomass_2020.tif",
+        base / "RU_TVER_01" / "CCI_Biomass_2019.tif",
+    ]
+    assert max_active == 2
+    assert all(path.is_file() for path in paths)
+
+
+def test_materialize_cci_multitile_years_parallel(tmp_path, monkeypatch):
+    """Многоплиточная мозаика тоже скачивает годы параллельно."""
+    import threading
+
+    monkeypatch.setenv("DOWNLOAD_PARALLELISM", "2")
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=5)
+
+    def fake_year(base, aoi_key, bbox, year, tile_keys):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            barrier.wait()
+        finally:
+            with lock:
+                active -= 1
+        path = base / aoi_key / f"CCI_Biomass_{year}.tif"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+        return path
+
+    monkeypatch.setattr(clip, "_materialize_cci_multi_year", fake_year)
+    monkeypatch.setattr(clip, "_record_existing_cci", lambda *a, **k: None)
+    base = tmp_path / "requests"
+    paths = clip._materialize_cci_multi(
+        base, "RECT_TEST", (30.0, 50.0, 40.0, 60.0), [2019, 2020],
+        session=None, tile_keys=["N60E030", "N60E040"],
+    )
+
+    assert [path.name for path in paths] == [
+        "CCI_Biomass_2019.tif",
+        "CCI_Biomass_2020.tif",
+    ]
+    assert max_active == 2
+
+
 def test_materialize_cci_schema_and_stock_compat(tmp_path, session, monkeypatch):
     """CCI: 2 канала AGB/AGB_SD в EPSG:4326 и чтение через ``stock``."""
     transform = Affine(0.0008888888888888889, 0.0, 32.9, 0.0, -0.0008888888888888889, 56.65)

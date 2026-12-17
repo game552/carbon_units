@@ -10,8 +10,9 @@
 
 Скрипт проверяет копию, атомарно заменяет файл БД и удаляет старые
 ``app.db-wal``/``app.db-shm``, затем проверяет восстановленный файл.
-Существующую БД перезаписывает только с явным ``--force`` и отказывается
-работать, если БД заблокирована другим процессом.
+Существующую БД перезаписывает только с явным ``--force`` и отдельным
+подтверждением ``--stop-services-confirmed`` (сервисы должны быть остановлены);
+также отказывается работать, если БД заблокирована другим процессом.
 """
 
 from __future__ import annotations
@@ -55,6 +56,7 @@ def restore_backup(
     db_path: str | Path,
     *,
     force: bool = False,
+    stop_services_confirmed: bool = False,
 ) -> Path:
     """Проверяет копию и атомарно восстанавливает её в ``db_path``."""
     backup = Path(backup_path)
@@ -65,6 +67,12 @@ def restore_backup(
             raise RuntimeError(
                 f"БД {target} уже существует; остановите api и backup "
                 "и повторите с --force"
+            )
+        if not stop_services_confirmed:
+            raise RuntimeError(
+                "замена существующей БД требует подтверждения остановки "
+                "сервисов: остановите api и backup и передайте "
+                "--stop-services-confirmed"
             )
         _ensure_db_idle(target)
         for suffix in ("-wal", "-shm"):
@@ -107,6 +115,11 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         action="store_true",
         help="перезаписать существующую БД (сервисы api и backup должны быть остановлены)",
     )
+    parser.add_argument(
+        "--stop-services-confirmed",
+        action="store_true",
+        help="подтверждает, что api и backup остановлены перед заменой БД",
+    )
     return parser.parse_args(argv)
 
 
@@ -118,7 +131,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.db
             else backup_db._sqlite_path(get_database_url())
         )
-        target = restore_backup(args.backup, db_path, force=args.force)
+        target = restore_backup(
+            args.backup,
+            db_path,
+            force=args.force,
+            stop_services_confirmed=args.stop_services_confirmed,
+        )
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         print(f"ошибка восстановления: {exc}", file=sys.stderr)
         return 2

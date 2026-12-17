@@ -97,6 +97,7 @@ cp .env.example .env
 | `BACKUP_KEEP_DAYS` | `14` | Сколько дней хранить копии `var/backups/app-*.db` |
 | `DOWNLOAD_MAX_ATTEMPTS` | `3` | Число попыток открыть/прочитать удалённый растр при 5xx/сетевых сбоях |
 | `DOWNLOAD_RETRY_DELAY` | `1` | Базовая пауза перед повтором загрузки, секунды (backoff экспоненциальный) |
+| `DOWNLOAD_PARALLELISM` | `3` | Число потоков параллельной загрузки лет CCI (`1` — последовательно) |
 | `REMOTE_MAX_AREA_HA_ASYNC` | `200000` | Лимит площади части для async |
 | `REMOTE_MAX_PARTS_ASYNC` | `16` | Лимит числа частей для async |
 | `REMOTE_MAX_TILES_ASYNC` | `256` | Лимит тайлов на продукт для async |
@@ -337,6 +338,8 @@ docker compose start api backup
 
 `restore_db.py` проверяет копию, атомарно заменяет `/app/var/app.db`,
 удаляет старые `app.db-wal`/`app.db-shm` и повторно проверяет результат.
+Для замены существующей БД обязательно остановите `api` и `backup` и передайте
+`--force --stop-services-confirmed`; при занятой БД скрипт откажется работать.
 После восстановления проверьте API:
 
 ```bash

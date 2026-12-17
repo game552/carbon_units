@@ -26,6 +26,7 @@ from app.api.schemas.request import CalculateRequest
 from app.core import settings
 from app.core.geometry import leftover_geometries, load_polygon
 from app.core.reference import ReferenceData, ReferenceDataUnavailable
+from shapely.geometry.base import BaseGeometry
 from app.db import repository
 from app.service import remote_part
 from app.service.calc_service import calculate_and_save
@@ -67,10 +68,16 @@ def _release_sync_slot() -> None:
             _SYNC_ACTIVE -= 1
 
 
-def _needs_remote_network(payload: CalculateRequest, session: Session) -> bool:
-    """Нужен ли sync-запросу сетевой расчёт остатка вне локальных AOI."""
+def _remote_network_check(
+    payload: CalculateRequest, session: Session
+) -> tuple[bool, ReferenceData | None, BaseGeometry | None, list[BaseGeometry] | None]:
+    """Проверяет остаток вне AOI и возвращает разобранную геометрию/справочник.
+
+    Результат переиспользуется в ``calculate_and_save``, чтобы не разбирать
+    геометрию и не считать разность с AOI повторно.
+    """
     if payload.aoi_ids or not settings.download_enabled():
-        return False
+        return False, None, None, None
     try:
         query = load_polygon(payload.geometry.model_dump())
         reference = ReferenceData.from_db(session)
@@ -79,13 +86,18 @@ def _needs_remote_network(payload: CalculateRequest, session: Session) -> bool:
             reference.aoi_geometries,
             min_area_ha=remote_part.MIN_REMOTE_AREA_HA,
         )
-        return bool(leftovers)
+        return bool(leftovers), reference, query, leftovers
     except ReferenceDataUnavailable:
-        return False
+        return False, None, None, None
     except Exception as exc:
         # Не смогли определить остаток — безопаснее отправить в очередь.
         logger.warning("не удалось проверить остаток вне AOI: %s", exc)
-        return True
+        return True, None, None, None
+
+
+def _needs_remote_network(payload: CalculateRequest, session: Session) -> bool:
+    """Нужен ли sync-запросу сетевой расчёт остатка вне локальных AOI."""
+    return _remote_network_check(payload, session)[0]
 
 
 @router.post(
@@ -103,7 +115,10 @@ def start_calculation(
     session_hash: str = Depends(get_session_hash),
 ) -> Report:
     """Считает отчёт по запросу и сохраняет его через репозиторий."""
-    if _needs_remote_network(payload, session):
+    needs_remote, reference, query, leftovers = _remote_network_check(
+        payload, session
+    )
+    if needs_remote:
         # Сетевой расчёт вне AOI может идти минутами: только очередь.
         raise HTTPException(
             status_code=422,
@@ -112,6 +127,13 @@ def start_calculation(
                 "только через POST /calculate/async (включите «В фоне»)"
             ),
         )
+    calc_options: dict[str, object] = {}
+    if reference is not None:
+        calc_options["reference"] = reference
+    if query is not None:
+        calc_options["query_geometry"] = query
+    if leftovers is not None:
+        calc_options["precomputed_leftovers"] = leftovers
     if not _try_acquire_sync_slot():
         raise HTTPException(
             status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
@@ -123,7 +145,9 @@ def start_calculation(
         )
     try:
         try:
-            report = calculate_and_save(payload, session, session_hash=session_hash)
+            report = calculate_and_save(
+                payload, session, session_hash=session_hash, **calc_options
+            )
             # Коммит до ответа: клиент получает отчёт только после записи в БД.
             session.commit()
             return report
