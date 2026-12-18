@@ -1,47 +1,140 @@
 # Потенциальные углеродные единицы
 
-Сервис расчёта базовой линии и потенциальных углеродных единиц по методике
-проекта: ESA CCI Biomass и Sentinel-2, эталонные годы 2015/2019, горизонт
-2019–2029. Расчёт оформлен как HTTP API и сохраняет отчёты в SQLite.
+Веб-сервис и HTTP API для оценки потенциальных углеродных единиц на участках
+интереса (AOI). Сервис строит базовую линию по ESA CCI Biomass и Sentinel-2
+(эталонные годы 2015/2019, горизонт 2019–2029), учитывает изменения покрова
+и неопределённость, а готовые отчёты сохраняет в базе данных SQLite.
 
-## Архитектура
+Проект состоит из трёх частей:
 
-- **`app/api`** — FastAPI-приложение: `GET /health`, `POST /calculate`,
-  `POST /calculate/async`, `GET /jobs`, `GET /jobs/{job_id}`,
-  `GET /calc/{calc_id}`, `GET /aoi`, `GET /calcs`, `GET /coverage`,
-  `POST /coverage`, `GET /analytics/*`;
-  Pydantic-модели отчёта, запроса, списков, заданий и аналитики.
-- **`app/service/calc_service.py`** — оркестратор расчёта: чистая функция
-  `calculate` и обёртка `calculate_and_save`, которая пишет отчёт в БД;
-  справочники приходят объектом `ReferenceData` (`app/core/reference.py`) —
-  из БД (`from_db`) или из CSV (`from_csv`).
-- **`app/core`** — расчётные «кирпичи»: геометрия, запасы, базовая линия,
-  изменения, неопределённость, каталог данных, параметры и отчёт; тексты
-  методики, допущений и дисклеймера — `app/core/methodology.py`.
-  Формулы методики — в `scripts/carbon_units.py`.
-- **`app/db`** — SQLAlchemy-модели, репозиторий, нормализация отчёта и
-  SQL-аналитика; миграции Alembic. URL БД берётся из `DATABASE_URL`, по
-  умолчанию — `var/app.db`.
-- **`web`** — SPA на React + TypeScript + Vite: история расчётов, форма нового
-  расчёта и отчёт с картой изменений. В dev-режиме Vite проксирует `/api` на
-  `127.0.0.1:8000`; в контейнере статику отдаёт nginx (см. `web/Dockerfile`).
+- **API** (`app/`) — расчёты и хранение данных (Python 3.14, FastAPI);
+- **веб-интерфейс** (`web/`) — карта, история расчётов и отчёт (React + Vite);
+- **база данных** — файл SQLite `var/app.db`, создаётся автоматически.
 
-## Локальный запуск
+## Что нужно для запуска
 
-Нужен Python 3.14. В репозитории используется `.venv` (Windows):
+1. **Docker Desktop** (рекомендуется) — чтобы запустить всё одной командой.
+   Без Docker понадобятся Python 3.14 и Node.js (LTS).
+2. **Каталог с исходными данными `app/data`.** В репозиторий он не входит:
+   файлы данных большие и распространяются отдельно. Без них сервис
+   запустится, но список AOI будет пуст, а расчёты вернут статус `failed`.
+
+Что должно лежать в `app/data`:
+
+| Файлы | Зачем нужны |
+| --- | --- |
+| `areas.csv`, `areas.geojson` | Список AOI и их границы (без них AOI не появятся в интерфейсе) |
+| `sources.csv`, `file_catalog.csv` | Реестр источников и файлов данных |
+| `methodology/parameters.csv`, `methodology/baseline.csv` | Параметры методики и базовая линия |
+| `scenes.csv`, `events.csv` | Данные для анализа изменений покрова |
+| Каталоги `RU_TVER_01/`, `RU_VOLOGDA_02/`, ... | Растры CCI, Sentinel-2, GFC/MODIS по участкам |
+
+Скопируйте каталог данных в `app/data/` в корне проекта. Проверить его
+полноту и целостность можно скриптом `scripts/provision_data.py` (см. раздел
+«Данные и служебные скрипты»).
+
+## Быстрый старт в Docker
 
 ```bash
-.venv/Scripts/python.exe -m pip install -r requirements.txt
-mkdir -p var
-.venv/Scripts/python.exe -m alembic upgrade head
-.venv/Scripts/python.exe -m uvicorn app.api.main:app --host 127.0.0.1 --port 8000
+# 1. Убедитесь, что Docker Desktop запущен
+
+# 2. Соберите образы
+docker compose build
+
+# 3. Запустите сервисы (API, веб-интерфейс и автобэкап БД)
+docker compose up -d
+
+# 4. Проверьте состояние: api и web должны стать healthy, backup — Up
+docker compose ps
 ```
 
-Схема БД создаётся миграцией в `var/app.db` (каталог `var` нужно создать
-заранее — Alembic не делает этого сам). Документация API доступна на
-`http://127.0.0.1:8000/docs`.
+Откройте в браузере:
 
-## Веб-интерфейс
+- **веб-интерфейс** — http://127.0.0.1:8080
+- **документация API (Swagger)** — http://127.0.0.1:8000/docs
+- проверка API — http://127.0.0.1:8000/health (ответ `{"status":"ok"}`)
+
+Проверить, что AOI загрузились:
+
+```bash
+curl http://127.0.0.1:8000/aoi
+```
+
+Должен вернуться список участков. Если ответ `{"items":[]}` — смотрите
+раздел «Если AOI не загружаются».
+
+Что делает каждый контейнер:
+
+- `api` — сервер приложения (порт 8000);
+- `web` — веб-интерфейс и прокси `/api` (порт 8080);
+- `backup` — раз в сутки сохраняет резервную копию БД в `var/backups/`.
+
+Остановить: `docker compose down`. Посмотреть логи:
+`docker compose logs -f api web backup`.
+
+Если вы положили или обновили данные, когда контейнеры уже запущены,
+перезапустите API — при старте он загрузит справочники:
+
+```bash
+docker compose restart api
+```
+
+## Если AOI не загружаются или расчёт возвращает `failed`
+
+Самая частая причина — нет каталога `app/data` или в нём не хватает файлов.
+Проверьте по порядку:
+
+1. Есть ли в корне проекта каталог `app/data` с файлами `areas.csv`,
+   `areas.geojson`, `sources.csv`, `file_catalog.csv`,
+   `methodology/parameters.csv`, `methodology/baseline.csv`?
+   В Docker этот каталог подключается из проекта, поэтому он должен быть
+   заполнен на вашем компьютере.
+2. Посмотрите логи API: `docker compose logs api | tail -30`. Если
+   справочники не загрузились, там будет строка
+   `не удалось автоматически загрузить справочники` и список недостающих файлов.
+3. Загрузите справочники вручную и проверьте результат:
+
+   ```bash
+   docker compose exec api python scripts/load_reference_data.py --data-dir app/data
+   docker compose exec api python scripts/load_reference_data.py --check --data-dir app/data
+   ```
+
+   Код выхода `0` у `--check` означает, что справочники полны.
+4. Проверьте ещё раз: `curl http://127.0.0.1:8000/aoi`.
+
+Другие частые случаи:
+
+- **Порт уже занят** (`8000` или `8080`): измените `API_PORT` и `WEB_PORT`
+  в файле `.env` в корне проекта (шаблон — `.env.example`).
+- **Расчёт вернул `failed`**: причина всегда описана в поле `status_reason`
+  в ответе API.
+- **Не открывается `/api/docs` через nginx**: так задумано, документация
+  доступна напрямую на http://127.0.0.1:8000/docs.
+
+## Запуск без Docker (для разработки)
+
+Понадобятся Python 3.14 и Node.js (LTS).
+
+Бэкенд:
+
+```bash
+python -m venv .venv
+
+# Windows (cmd / PowerShell):
+.venv\Scripts\activate
+# Linux / macOS:
+source .venv/bin/activate
+
+pip install -r requirements.txt
+mkdir var
+alembic upgrade head
+uvicorn app.api.main:app --host 127.0.0.1 --port 8000
+```
+
+Схема БД создаётся в `var/app.db`; каталог `var` нужно создать заранее.
+Документация API — http://127.0.0.1:8000/docs.
+
+Веб-интерфейс (во втором терминале):
 
 ```bash
 cd web
@@ -49,199 +142,139 @@ npm install
 npm run dev
 ```
 
-Открыть `http://127.0.0.1:5173` — API должен быть запущен на `:8000`.
-Без API интерфейс покажет демо-данные из `web/src/mocks`. Сборка: `npm run build`.
+Откройте http://127.0.0.1:5173. Интерфейс обращается к API на порту 8000;
+если API не запущен, показываются демо-данные из `web/src/mocks`. Сборка:
+`npm run build`.
 
 ## Тесты
 
 ```bash
-.venv/Scripts/python.exe -m pytest -q
+pytest -q
 ```
 
-Тесты с маркером `requires_data` пропускаются, если `app/data` отсутствует
-(чистый клон без данных). CI запускает тот же набор на Python 3.14.
+(в активированном виртуальном окружении; без активации на Windows:
+`.venv\Scripts\python.exe -m pytest -q`).
 
-## Данные
+Тесты, которым нужны реальные данные из `app/data`, помечены `requires_data`
+и пропускаются, если каталога данных нет. CI (GitHub Actions) запускает
+`ruff` и `pytest` на Python 3.14, а также сборку фронтенда `npm run build`.
 
-Лицензии источников данных и сторонних библиотек, обязательные атрибуции и
-ограничения: [`docs/licenses.md`](docs/licenses.md).
+## Настройки
 
-Данные лежат в `app/data`: `areas.csv`, `areas.geojson`, `sources.csv`,
-`scenes.csv`, `events.csv`, `file_catalog.csv`, таблицы методики в
-`methodology/` и растры по AOI. Для импорта справочников в БД нужны
-`areas.csv`, `areas.geojson`, `sources.csv`, `file_catalog.csv` и
-`methodology/{parameters,baseline}.csv` — без них импорт падает. Для
-анализа изменений нужны `scenes.csv` и `events.csv`.
-
-**В git данные не входят** (`*.csv`, `*.json`, `*.tif`, `*.geojson`
-исключены). Перед запуском положите каталог данных на место.
-
-Проверка доступности агрегаторов с целевого хоста (CEDA/GCS/PC/NASA):
+Все параметры задаются переменными окружения. Для Docker их удобно хранить в
+файле `.env` рядом с `docker-compose.yml` — скопируйте шаблон:
 
 ```bash
-.venv/Scripts/python.exe scripts/check_providers.py
+cp .env.example .env
 ```
 
-Проверка наличия и провенанса (размер и SHA-256 по `file_catalog.csv`,
-только чтение, без скачивания):
+Часто используемые переменные:
 
-```bash
-.venv/Scripts/python.exe scripts/provision_data.py
-```
+| Переменная | По умолчанию | Назначение |
+| --- | --- | --- |
+| `BIND_ADDR` | `127.0.0.1` | Адрес, на котором слушают порты (для внешнего доступа — `0.0.0.0`) |
+| `API_PORT`, `WEB_PORT` | `8000`, `8080` | Порты API и веб-интерфейса |
+| `DOWNLOAD_ENABLED` | `0` | Разрешить скачивание данных из интернета (по умолчанию выключено) |
+| `CCI_LICENSE_ACCEPTED` | `0` | Согласие с лицензией ESA CCI (нужно для загрузки CCI) |
+| `API_AUTH_USER`, `API_AUTH_PASSWORD` | — | Включить вход в API по логину и паролю (HTTP Basic) |
+| `SESSION_SECRET` | — | Секрет подписи cookie; для прода задайте длинную случайную строку |
+| `HISTORY_RETENTION_DAYS` | `30` | Сколько дней хранить историю расчётов (`0` — не удалять) |
+| `BACKUP_INTERVAL_SECONDS`, `BACKUP_KEEP_DAYS` | `86400`, `14` | Как часто делать бэкап БД и сколько дней его хранить |
 
-Демонстрация формул без API:
+Полный список — в `.env.example` и [`docs/deploy.md`](docs/deploy.md).
 
-```bash
-.venv/Scripts/python.exe main.py
-```
+## Данные и служебные скрипты
 
-Без `app/data` демо сообщает об отсутствии таблицы и не падает.
+Данные в git не входят: `.gitignore` исключает `*.csv`, `*.json`, `*.tif`,
+`*.geojson` (кроме нескольких явно разрешённых файлов). Лицензии источников
+данных и обязательные атрибуции — в [`docs/licenses.md`](docs/licenses.md).
 
-## Справочники в БД и аналитика
+Скрипты запускаются локально (`python scripts/...`) или в Docker
+(`docker compose exec api python scripts/...`):
 
-Справочники — источник истины в БД, файлы `app/data` — только импорт.
+- `scripts/provision_data.py` — проверить наличие файлов и их контрольные
+  суммы (SHA-256), ничего не скачивает;
+- `scripts/check_providers.py` — проверить доступность внешних источников
+  (CEDA / GCS / Planetary Computer / NASA) с вашего компьютера;
+- `scripts/load_reference_data.py` — загрузить справочники из `app/data` в БД
+  (обычно это происходит автоматически при старте API);
+- `scripts/prune_history.py --days N [--apply]` — удалить старые расчёты и
+  задания (без `--apply` — только посчитать, ничего не удаляя);
+- `scripts/backup_db.py` — сделать резервную копию БД
+  (`--verify-backup PATH` — проверить существующую копию);
+- `scripts/restore_db.py --backup PATH --force --stop-services-confirmed` —
+  восстановить БД из копии (сервисы `api` и `backup` должны быть остановлены,
+  подробности — в [`docs/deploy.md`](docs/deploy.md));
+- `scripts/check_runtime.py` — проверить состояние сервиса: свободное место,
+  размер кэша, зависшие задания.
 
-- `aoi`, `sources`, `parameters`, `baseline`, `catalog` — справочники; их
-  содержимое читает расчёт (`ReferenceData.from_db`), а `GET /aoi` отдаёт
-  участки из таблицы `aoi` вместе с геометрией.
-- `reference_import` — журнал импорта (путь, вид, SHA-256, размер, число
-  строк); повторный импорт тех же CSV идемпотентен.
-- `calc` — шапка сохранённого расчёта (статус, вход, годы, накопленные
-  величины, `report_json`-снапшот, `normalized_at`); дочерние таблицы
-  `calc_stock`, `calc_stock_by_aoi`, `calc_yearly`, `calc_units`,
-  `calc_uncertainty`, `calc_change`, `calc_source`, `calc_input_aoi`,
-  `calc_warning` — нормализованные срезы отчёта (FK на `calc.calc_id`,
-  `ON DELETE CASCADE`). `report_json` остаётся снапшотом и fallback для
-  старых записей.
+Демонстрация формул без запуска API: `python main.py` (без данных просто
+сообщит, что таблица не найдена).
 
-Импорт справочников вручную (идемпотентно; `--check` — только проверка):
+## Как устроен проект (для разработчиков)
 
-```bash
-.venv/Scripts/python.exe scripts/load_reference_data.py --data-dir app/data
-.venv/Scripts/python.exe scripts/load_reference_data.py --check --data-dir app/data
-```
+- `app/api/` — HTTP-маршруты FastAPI и Pydantic-схемы запросов и ответов.
+- `app/service/` — оркестратор расчёта (`calc_service.py`), сетевой конвейер
+  (`remote_part.py`), загрузка AOI (`aoi_service.py`).
+- `app/core/` — расчётное ядро: геометрия, запасы, базовая линия, изменения,
+  неопределённость, каталог, покрытие, работа с растрами.
+- `app/db/` — модели SQLAlchemy, репозиторий, нормализация отчёта,
+  SQL-аналитика; миграции Alembic — в `alembic/`.
+- `web/` — веб-интерфейс (React + TypeScript + Vite), исходники в `web/src/`.
+- `scripts/` — служебные скрипты и формулы методики (`scripts/carbon_units.py`).
+- `docs/` — документация: контракт API ([`docs/api_contract.md`](docs/api_contract.md)),
+  структура проекта ([`docs/project_structure.md`](docs/project_structure.md)),
+  деплой ([`docs/deploy.md`](docs/deploy.md)), архитектурные решения (`docs/adr/`).
 
-При старте API справочники догружаются автоматически, если они неполны.
-Авто-сидинг отключается переменной окружения `AUTO_SEED_REFERENCE=0`.
+Как устроены данные:
 
-Схема `0002_calc_normalization` (переименование `calc_results` → `calc`,
-нормализация отчётов, расширение справочников) применяется командой
-`alembic upgrade head` — в Docker это происходит при старте контейнера.
-На существующем каталоге `var` миграция переносит старые `report_json`
-в дочерние таблицы; перед обновлением сделайте бэкап БД.
+- справочники (`aoi`, `sources`, `parameters`, `baseline`, `catalog`) хранятся
+  в БД и импортируются из `app/data`; при старте API они догружаются
+  автоматически, если неполны (отключается переменной `AUTO_SEED_REFERENCE=0`);
+- отчёты хранятся в таблице `calc` и нормализованных таблицах `calc_*`;
+- SQL-аналитика доступна по `GET /analytics/summary`, `/analytics/aoi`,
+  `/analytics/yearly`, `/analytics/changes`;
+- миграции применяются командой `alembic upgrade head` (в Docker — сами при
+  старте контейнера `api`).
 
-SQL-аналитика по сохранённым расчётам — `GET /analytics/summary`,
-`/analytics/aoi`, `/analytics/yearly`, `/analytics/changes` (агрегаты
-считаются в БД, описание полей — `docs/api_contract.md`).
-
-История и задания чистятся по `HISTORY_RETENTION_DAYS` (по умолчанию `30`
-дней; `0` — выключено). Ручной запуск:
-
-```bash
-# без --apply — только подсчёт, удаление не выполняется
-.venv/Scripts/python.exe scripts/prune_history.py --days 90
-.venv/Scripts/python.exe scripts/prune_history.py --days 90 --apply
-```
-
-## Docker
-
-Образ API основан на `python:3.14-slim`: версия совпадает с проверенным
-окружением, а `rasterio`/`pyproj`/`shapely` ставятся из wheel'ов, поэтому
-системные пакеты не нужны (добавлены только `libgomp1` и `libexpat1`). Контейнер работает
-от непривилегированного пользователя; миграции выполняются при старте.
-
-`docker-compose.yml` поднимает три сервиса:
-
-- `api` — FastAPI на `http://127.0.0.1:8000` (напрямую и для диагностики);
-- `web` — nginx со собранным SPA на `http://127.0.0.1:8080`; запросы
-  `/api/...` проксируются на `api:8000` (префикс `/api` срезается,
-  поэтому `/api/health` → `GET /health`);
-- `backup` — периодический бэкап `var/app.db` в `var/backups`
-  (`BACKUP_INTERVAL_SECONDS`, `BACKUP_KEEP_DAYS`), скрипт `scripts/backup_db.py`
-  поддерживает `--verify-backup PATH`.
-
-Для прода можно включить HTTP Basic аутентификацию API переменными
-`API_AUTH_USER`/`API_AUTH_PASSWORD` (маршрут `/health` остаётся открытым),
-задать `SESSION_SECRET` и `SESSION_COOKIE_SECURE=1` за HTTPS. Синхронный
-`/calculate` ограничен `MAX_CONCURRENT_SYNC_CALCULATIONS`, а сетевой расчёт
-вне AOI при `DOWNLOAD_ENABLED=1` требует `/calculate/async`.
-
-```bash
-docker compose build
-docker compose up -d
-docker compose ps
-curl http://127.0.0.1:8000/health        # {"status":"ok"}
-curl http://127.0.0.1:8080/api/health    # то же через nginx-прокси
-```
-
-`app/data` монтируется в контейнер **только для чтения**
-(`./app/data:/app/app/data:ro`), а БД и кэш пишутся в `./var` рядом с
-`docker-compose.yml`.
-Без `app/data` API поднимется, но расчёты вернут статус `failed`.
-
-Подробности деплоя на VDS, переменные окружения, healthcheck и бэкап БД —
-в `docs/deploy.md`.
-
-## Эндпоинты
+## API
 
 | Метод | Путь | Назначение |
 | --- | --- | --- |
-| `GET` | `/health` | Проверка живости: `{"status": "ok"}` |
-| `POST` | `/calculate` | Синхронный расчёт отчёта и сохранение в БД |
-| `POST` | `/calculate/async` | Поставить расчёт в очередь (202 + `job_id`) |
-| `GET` | `/jobs/{job_id}` | Статус задания: `queued/running/ok/failed` |
-| `GET` | `/jobs` | Список заданий (`limit`, `offset`) |
-| `GET` | `/calc/{calc_id}` | Сохранённый отчёт по UUID |
-| `GET` | `/calcs` | История расчётов: `limit`, `offset`, `status` |
-| `GET` | `/aoi` | Доступные участки AOI и их площадь (из БД) |
-| `GET` | `/coverage` | Покрытие источников для bbox (`west/south/east/north`) |
-| `POST` | `/coverage` | Покрытие источников для GeoJSON-геометрии |
-| `GET` | `/analytics/summary` | Сводка по сохранённым расчётам |
-| `GET` | `/analytics/aoi` | Статистика по AOI (`limit`, `offset`) |
-| `GET` | `/analytics/yearly` | Годовой ряд по всем расчётам |
-| `GET` | `/analytics/changes` | Статистика изменений по причинам |
+| `GET` | `/health` | Проверка живости сервиса |
+| `POST` | `/calculate` | Синхронный расчёт и сохранение отчёта |
+| `POST` | `/calculate/async` | Поставить расчёт в очередь (ответ `202` + `job_id`) |
+| `GET` | `/jobs`, `/jobs/{job_id}` | Список заданий и статус задания |
+| `GET` | `/calc/{calc_id}` | Сохранённый отчёт по идентификатору |
+| `GET` | `/calcs` | История расчётов |
+| `GET` | `/aoi` | Список доступных участков AOI |
+| `GET`, `POST` | `/coverage` | Покрытие источников для области или геометрии |
+| `GET` | `/analytics/*` | Аналитика по сохранённым расчётам |
 
 Формат запроса — `app/api/schemas/request.py`, ответа —
-`app/api/schemas/report.py`; описание контракта — `docs/api_contract.md`.
-Период строгий: `year_end > year_start`, иначе запрос отклоняется с `422`.
-
-## Контракт отчёта 1.2
-
-Версия — `SCHEMA_VERSION = "1.2"` (аддитивное расширение). Ключевые
-дополнения:
-
-- `units`: технические величины `e_t_co2e_ha_yr`, `delta_c_tc_total`,
-  `delta_c_tc_ha`, `r_t_co2e`, `h_t_co2e`, `h_over_r`, `unc_share` и стоимости
-  `v_low_rub` / `v_base_rub` / `v_high_rub`;
-- `stock`: `suitable_area_ha` и `suitable_data_share` — покрытие пригодными
-  данными;
-- корень: `warnings[]` (например, площадь > 2000 га) и `methodology`
-  (допущения, ограничения, дисклеймер).
-
-Площадь больше 2000 га не блокирует расчёт — добавляется предупреждение.
-Ошибки данных отражаются в `status_reason`, а не трейсбеком.
-
-Асинхронный расчёт нужен для больших полигонов: `POST /calculate/async`
-создаёт задание, а in-process воркер считает его в фоне. Лимиты async
-задаются `REMOTE_MAX_AREA_HA_ASYNC`, `REMOTE_MAX_PARTS_ASYNC`,
-`REMOTE_MAX_TILES_ASYNC`; воркер отключается `JOB_WORKER_ENABLED=0`.
+`app/api/schemas/report.py`; полное описание — в
+[`docs/api_contract.md`](docs/api_contract.md). Период расчёта должен быть
+непустым: `year_end > year_start`, иначе API вернёт ошибку `422`.
 
 ## Ограничения
 
-- Поддержаны 4 именованных AOI: `RU_TVER_01`, `RU_VOLOGDA_02`, `RU_MORDOVIA_03`,
-  `RU_MORDOVIA_04`; произвольный полигон считается on-demand через
-  multi-tile конвейер (в пределах footprint источников).
-- Аутентификации по умолчанию нет — API рассчитан на доверенный контур;
-  для прода включите опциональный HTTP Basic (`API_AUTH_USER`/`API_AUTH_PASSWORD`)
-  и/или закройте прокси с TLS.
-- Внешняя загрузка (STAC/GFC/CCI) используется только для «остатка»
-  запроса вне AOI (когда `aoi_ids` не задан). По умолчанию она **выключена**
-  (`DOWNLOAD_ENABLED=0`, `CCI_LICENSE_ACCEPTED=0`); включайте осознанно.
-  Источники можно продублировать зеркалами через `CCI_URL_MIRRORS`,
-  `GFC_URL_MIRRORS`, `MODIS_STAC_URLS`, `MODIS_SIGN_URLS` — при сбое
-  основного сервис переключится на следующее. Локальные данные из
-  `app/data` остаются основой расчёта, провенанс проверяет
-  `scripts/provision_data.py`.
-- При `R ≤ 0` расчёт даёт `Q = 0` (причина — в `status_reason`).
-- SQLite и один экземпляр приложения; горизонтальное масштабирование и
-  конкурентная запись в БД не предусмотрены.
+- Поддержаны 4 именованных AOI: `RU_TVER_01`, `RU_VOLOGDA_02`,
+  `RU_MORDOVIA_03`, `RU_MORDOVIA_04`. Произвольный полигон вне AOI
+  рассчитывается через сетевой конвейер (в пределах покрытия источников).
+- По умолчанию сеть выключена (`DOWNLOAD_ENABLED=0`,
+  `CCI_LICENSE_ACCEPTED=0`): включайте осознанно и только при согласии с
+  лицензией ESA CCI. Зеркала источников задаются переменными
+  `CCI_URL_MIRRORS`, `GFC_URL_MIRRORS`, `MODIS_STAC_URLS`,
+  `MODIS_SIGN_URLS`.
+- Аутентификации по умолчанию нет — сервис рассчитан на доверенный контур.
+  Для прода включите HTTP Basic (`API_AUTH_USER`/`API_AUTH_PASSWORD`) и/или
+  закройте доступ прокси с TLS.
+- При `R ≤ 0` расчёт даёт `Q = 0` (причина указывается в `status_reason`).
+- Используются SQLite и один экземпляр приложения: горизонтальное
+  масштабирование и конкурентная запись в БД не поддерживаются.
+
+## Деплой на сервер
+
+Пошаговая инструкция для VDS (Docker Compose, переменные окружения,
+healthcheck, резервные копии и восстановление БД) — в
+[`docs/deploy.md`](docs/deploy.md).
